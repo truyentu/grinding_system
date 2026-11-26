@@ -229,6 +229,7 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
   const [roughPassesInput, setRoughPassesInput] = useState<string>("2");
   const [finishPassesInput, setFinishPassesInput] = useState<string>("1");
   const [cutFeedInput, setCutFeedInput] = useState<string>("240");
+  const [helixAngleInput, setHelixAngleInput] = useState<string>("35.0");
   const [camSynthesisMode, setCamSynthesisMode] =
     useState<CamSynthesisMode>("endface_m11");
   const [latestSmc600Pkg, setLatestSmc600Pkg] = useState<{
@@ -261,6 +262,7 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
         : "",
     );
     setTargetLandInput(String(recipe.primary_land_width_mm));
+    setHelixAngleInput(String(recipe.helix_angle_deg ?? 35.0));
   }, []);
 
   useEffect(() => {
@@ -293,6 +295,7 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
     setExpanded(defaultExpanded);
     setCompileResult(null);
     setLatestSmc600Pkg(null);
+    setLatestPvtPkg(null);
     setErrorText(null);
     setStatusMessage(null);
     setG54X("0");
@@ -725,6 +728,10 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
       verdict: report.verdict,
       pkg: report.smc600_package ?? null,
     });
+    setLatestPvtPkg({
+      verdict: report.verdict,
+      pvt: report.pvt_package ?? null,
+    });
 
     if (report.compile_result) {
       setCompileResult(report.compile_result);
@@ -817,6 +824,7 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
           roughPassesRaw: roughPassesInput,
           finishPassesRaw: finishPassesInput,
           cutFeedRaw: cutFeedInput,
+          helixAngleRaw: helixAngleInput,
           includeEndGash: true,
         })
       : normalizeEndfaceSynthesisInputs({
@@ -836,6 +844,10 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
       wheel_recipe_id: selectedWheelRecipeId || null,
       ...(isHelical
         ? {
+            helix_angle_deg:
+              typeof tech.helix_angle_deg === "number"
+                ? tech.helix_angle_deg
+                : null,
             cycle_mode: camSynthesisMode,
             include_end_gash: true,
             include_gullet_pass: true,
@@ -891,6 +903,7 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
     camSynthesisMode,
     cutFeedInput,
     finishPassesInput,
+    helixAngleInput,
     machineId,
     onSynthesizeCam,
     onSynthesizeHelicalCam,
@@ -1618,10 +1631,37 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
                   <div
                     style={{
                       display: "grid",
-                      gridTemplateColumns: "repeat(3, 1fr)",
+                      gridTemplateColumns:
+                        camSynthesisMode !== "endface_m11"
+                          ? "repeat(4, 1fr)"
+                          : "repeat(3, 1fr)",
                       gap: 6,
                     }}
                   >
+                    {camSynthesisMode !== "endface_m11" && (
+                      <label
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 2,
+                          fontSize: 10,
+                          color: "#94a3b8",
+                        }}
+                      >
+                        <span>Helix (°)</span>
+                        <input
+                          type="number"
+                          step="0.5"
+                          min="-80"
+                          max="80"
+                          aria-label="Helix Angle deg"
+                          value={helixAngleInput}
+                          disabled={busy || certifying || synthesizing}
+                          onChange={(e) => setHelixAngleInput(e.target.value)}
+                          style={COMPACT_INPUT_STYLE}
+                        />
+                      </label>
+                    )}
                     <label
                       style={{
                         display: "flex",

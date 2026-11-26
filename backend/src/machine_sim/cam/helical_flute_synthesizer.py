@@ -229,6 +229,9 @@ def _calibrate_helical_od_facets(
     target_land_mm: float,
     min_pitch_deg: float,
     include_gullet: bool,
+    max_block_c_deg: float = 5.5,
+    cut_feed_mm_min: float = 240.0,
+    max_steps_per_block: int = 4,
 ) -> Tuple[List[_HelicalFacetPassSpec], float, float]:
     """Calibrate helical peripheral facet setups on a fast 3D Boolean reference slab.
 
@@ -263,10 +266,38 @@ def _calibrate_helical_od_facets(
 
     def _vs_for_alpha(alpha_cmd: float) -> np.ndarray:
         a_rad = math.radians(alpha_cmd)
-        n_wh = e_r + math.tan(a_rad) * e_th + math.tan(a_rad) * math.tan(b_rad) * e_z
+        n_wh = (
+            e_r
+            + math.tan(a_rad) * e_th
+            + float(c_joint_sign) * math.tan(a_rad) * math.tan(b_rad) * e_z
+        )
         n_wl = mat_wh_wl.T @ n_wh
         psi = math.atan2(-float(n_wl[1]), -float(n_wl[0]))
         return _outer_rim_point_on_polygon(wheel_solid, z_front, r_front_outer, psi)
+
+    def _ray_min_radius(loop_xy: Sequence[Sequence[float]], ang_deg: float) -> float:
+        if len(loop_xy) < 3:
+            return r_t
+        ar = math.radians(ang_deg)
+        dx_r = math.cos(ar)
+        dy_r = math.sin(ar)
+        hits: List[float] = []
+        n_l = len(loop_xy)
+        for i_l in range(n_l):
+            x0, y0 = float(loop_xy[i_l][0]), float(loop_xy[i_l][1])
+            x1, y1 = float(loop_xy[(i_l + 1) % n_l][0]), float(loop_xy[(i_l + 1) % n_l][1])
+            sx = x1 - x0
+            sy = y1 - y0
+            det = dx_r * sy - dy_r * sx
+            if abs(det) <= 1e-12:
+                continue
+            t_r = (x0 * sy - y0 * sx) / det
+            u_s = (x0 * dy_r - y0 * dx_r) / det
+            if t_r > 0.0 and -1e-6 <= u_s <= 1.0 + 1e-6:
+                hits.append(t_r)
+        return max(hits) if hits else r_t
+
+    sagitta_64_mm = r_t * (1.0 - math.cos(math.pi / 64.0))
 
     def _run_slab(raw_passes: Sequence[Tuple[float, float, float]]) -> Dict[str, object]:
         slab_h = max(9.0, float(stickout_mm))
@@ -281,23 +312,60 @@ def _calibrate_helical_od_facets(
             }
         )
         dc_tot = compute_helical_delta_c_deg(z_e - z_s, helix_deg, d_eff)
-        n_st = max(8, int(math.ceil(abs(dc_tot) / 2.0)))
+        n_blk_cal = max(4, int(math.ceil(abs(dc_tot) / max(1.5, float(max_block_c_deg)))))
+
+        def _q_at(vs_pt: np.ndarray, u_v: float, d_v: float, z_v: float, c_v: float) -> Dict[str, float]:
+            p_wh_v = (r_t - d_v) * e_r + u_v * e_th + z_v * e_z
+            p_wl_v = r_wl @ vs_pt + t_wl0
+            p_wp_v = r_wh @ p_wh_v + t_wh0
+            xyz_v = np.linalg.solve(jac, p_wp_v - p_wl_v)
+            q_out = {k: round(float(v), 4) for k, v in q_helical_base.items()}
+            q_out["X"] = round(float(xyz_v[0]), 4)
+            q_out["Y"] = round(float(xyz_v[1]), 4)
+            q_out["Z"] = round(float(xyz_v[2]), 4)
+            q_out["C"] = round(float(c_v), 4)
+            return q_out
+
+        def _append_interp(
+            pose_list: List[np.ndarray],
+            q_a: Mapping[str, float],
+            q_b: Mapping[str, float],
+            feed_val: float,
+        ) -> None:
+            lin_d = math.sqrt(
+                sum((float(q_b[ax]) - float(q_a[ax])) ** 2 for ax in ("X", "Y", "Z") if ax in q_a)
+            )
+            rot_d = max(
+                [abs(float(q_b[ax]) - float(q_a[ax])) for ax in ("B", "C") if ax in q_a] or [0.0]
+            )
+            dur_s = 60.0 * lin_d / max(1.0, float(feed_val)) if lin_d > 1e-9 else 0.0
+            st_d = max(1, int(math.ceil(max(lin_d / 1.5, rot_d / 10.0))))
+            st_t = max(1, int(math.ceil(dur_s * 12.0))) if dur_s > 0.0 else 1
+            min_safe = max(1, int(math.ceil(max(lin_d / 5.0, rot_d / 15.0))))
+            n_sub = max(min_safe, min(max(1, int(max_steps_per_block)), max(st_d, st_t)))
+            if not pose_list:
+                pose_list.append(solver.solve(q_a, enforce_limits=False).work_to_tool)
+            for s_i in range(1, n_sub + 1):
+                t_f = float(s_i) / float(n_sub)
+                q_m = {
+                    ax: float(q_a[ax]) + t_f * (float(q_b[ax]) - float(q_a[ax]))
+                    for ax in q_a
+                }
+                pose_list.append(solver.solve(q_m, enforce_limits=False).work_to_tool)
+
         for acmd, u0, d0 in raw_passes:
             vs = _vs_for_alpha(acmd)
-            p_wh = (r_t - d0) * e_r + u0 * e_th
             poses: List[np.ndarray] = []
-            for idx in range(n_st + 1):
-                zc = z_s + (z_e - z_s) * (float(idx) / float(n_st))
+            q_rdy = _q_at(vs, u0, -3.5, z_s, 0.0)
+            q_prev = _q_at(vs, u0, d0, z_s, 0.0)
+            _append_interp(poses, q_rdy, q_prev, 0.5 * float(cut_feed_mm_min))
+            for b_idx in range(1, n_blk_cal + 1):
+                frac_b = float(b_idx) / float(n_blk_cal)
+                zc = z_s + (z_e - z_s) * frac_b
                 dc = compute_helical_delta_c_deg(zc - z_s, helix_deg, d_eff)
-                p_wl0 = r_wl @ vs + t_wl0
-                p_wp0 = r_wh @ (p_wh + zc * e_z) + t_wh0
-                xyz = np.linalg.solve(jac, p_wp0 - p_wl0)
-                qc = dict(q_helical_base)
-                qc["X"] = float(xyz[0])
-                qc["Y"] = float(xyz[1])
-                qc["Z"] = float(xyz[2])
-                qc["C"] = float(dc)
-                poses.append(solver.solve(qc, enforce_limits=False).work_to_tool)
+                q_nxt = _q_at(vs, u0, d0, zc, dc)
+                _append_interp(poses, q_prev, q_nxt, float(cut_feed_mm_min))
+                q_prev = q_nxt
             plug.step_process_sequence(
                 poses,
                 {"spindle_on": True, "is_rapid": False, "defer_mesh_data": True},
@@ -305,19 +373,25 @@ def _calibrate_helical_od_facets(
         z_1 = z_s + 0.30 * (z_e - z_s)
         z_2 = z_s + 0.48 * (z_e - z_s)
         reps: List[Dict[str, object]] = []
+        neighbor_gouged = False
         for zm in (z_1, z_2):
             dc_m = compute_helical_delta_c_deg(zm - z_s, helix_deg, d_eff)
             th_m = (phi_top_deg - c_joint_sign * dc_m) % 360.0
-            reps.append(
-                plug.inspect_radial_cross_section(
-                    {
-                        "z_slice_mm": zm,
-                        "flute_angle_deg": th_m,
-                        "nominal_diameter_mm": d_eff,
-                        "min_land_width_mm": min(0.18, 0.45 * target_land_mm),
-                    }
-                )
+            rep_m = plug.inspect_radial_cross_section(
+                {
+                    "z_slice_mm": zm,
+                    "flute_angle_deg": th_m,
+                    "nominal_diameter_mm": d_eff,
+                    "min_land_width_mm": min(0.18, 0.45 * target_land_mm),
+                    "pitch_span_deg": min_pitch_deg,
+                }
             )
+            loop_xy = rep_m.get("transverse_loop_2d")
+            if isinstance(loop_xy, list) and len(loop_xy) >= 3 and min_pitch_deg < 350.0:
+                for adj_deg in (th_m + min_pitch_deg, th_m - min_pitch_deg):
+                    if _ray_min_radius(loop_xy, adj_deg) < r_t - sagitta_64_mm - 0.008:
+                        neighbor_gouged = True
+            reps.append(rep_m)
         out = dict(reps[0])
         p_vals = [float(r["od_primary_clearance_deg"]) for r in reps if isinstance(r.get("od_primary_clearance_deg"), (int, float))]
         s_vals = [float(r["od_secondary_clearance_deg"]) for r in reps if isinstance(r.get("od_secondary_clearance_deg"), (int, float))]
@@ -325,13 +399,17 @@ def _calibrate_helical_od_facets(
         c_vals = [float(r["core_diameter_mm"]) for r in reps if isinstance(r.get("core_diameter_mm"), (int, float))]
         if p_vals:
             out["od_primary_clearance_deg"] = sum(p_vals) / len(p_vals)
+            out["max_primary_err_deg"] = max(abs(v - target_primary_deg) for v in p_vals)
         if s_vals:
+            s_ref = float(target_secondary_deg) if target_secondary_deg is not None else target_primary_deg
             out["od_secondary_clearance_deg"] = sum(s_vals) / len(s_vals)
+            out["max_secondary_err_deg"] = max(abs(v - s_ref) for v in s_vals)
         if w_vals:
             out["od_land_width_mm"] = sum(w_vals) / len(w_vals)
         if c_vals:
             out["core_diameter_mm"] = sum(c_vals) / len(c_vals)
         out["undercut_detected"] = any(bool(r.get("undercut_detected", False)) for r in reps)
+        out["neighbor_gouged"] = neighbor_gouged
         return out
 
     has_b = "B" in q_helical_base and abs(float(q_helical_base.get("B", 0.0))) > 0.5
@@ -341,11 +419,14 @@ def _calibrate_helical_od_facets(
     a2 = s_tgt
     w1 = float(target_land_mm)
     u1_lead = 0.0
-    d1_lead = 0.0
-    d2 = w1 * math.tan(math.radians(a1))
+    # Shave past 64-gon blank chord sagitta (~10-16 um, << od_tol_mm=80 um) so every axial slice
+    # has a crisp ground cutting edge at u=0 with zero unground polygon chord flat.
+    d1_lead = round(min(0.012, sagitta_64_mm + 0.002), 6) if has_b else 0.0
+    d2 = d1_lead + w1 * math.tan(math.radians(a1))
 
-    for _ in range(4):
-        d1_lead = u1_lead * math.tan(math.radians(target_primary_deg))
+    best_tuple = (a1, a2, d2)
+    best_cost = float("inf")
+    for _ in range(6):
         trial = (
             [(a1, u1_lead, d1_lead), (a2, w1, d2)]
             if has_sec
@@ -355,18 +436,38 @@ def _calibrate_helical_od_facets(
         mp = rk.get("od_primary_clearance_deg")
         ms = rk.get("od_secondary_clearance_deg")
         mw = float(rk.get("od_land_width_mm") or 0.0)
+        ep = (
+            float(rk["max_primary_err_deg"])
+            if isinstance(rk.get("max_primary_err_deg"), (int, float))
+            else 25.0
+        )
+        es = (
+            float(rk["max_secondary_err_deg"])
+            if (has_sec and isinstance(rk.get("max_secondary_err_deg"), (int, float)))
+            else (0.0 if not has_sec else 25.0)
+        )
+        ew = abs(mw - w1) * 5.0 if has_sec else 0.0
+        cost = ep + es + ew + (50.0 if bool(rk.get("undercut_detected", False)) else 0.0)
+        if cost < best_cost:
+            best_cost = cost
+            best_tuple = (a1, a2, d2)
+        if ep <= 0.15 and es <= 0.22 and (not has_sec or abs(mw - w1) <= 0.025):
+            break
+
+        gain = 0.68 if has_b else 0.90
         if isinstance(mp, (int, float)):
-            a1 = max(2.0, min(48.0, a1 + 0.92 * (target_primary_deg - float(mp))))
+            a1 = max(2.0, min(48.0, a1 + gain * (target_primary_deg - float(mp))))
         if has_sec and isinstance(ms, (int, float)):
-            a2 = max(a1 + 2.5, min(62.0, a2 + 0.92 * (s_tgt - float(ms))))
+            a2 = max(a1 + 2.5, min(62.0, a2 + gain * (s_tgt - float(ms))))
         if has_sec and mw > 0.05:
             tan_diff = max(
                 0.08,
                 math.tan(math.radians(s_tgt)) - math.tan(math.radians(target_primary_deg)),
             )
-            d2 = max(0.01, d2 + 0.92 * (mw - w1) * tan_diff)
+            d2 = max(d1_lead + 0.01, d2 + gain * (mw - w1) * tan_diff)
 
-    d1_lead = u1_lead * math.tan(math.radians(target_primary_deg))
+    a1, a2, d2 = best_tuple
+
     final_raw: List[Tuple[Literal["primary", "secondary", "gullet"], float, float, float]] = [
         ("primary", a1, u1_lead, d1_lead),
     ]
@@ -374,24 +475,38 @@ def _calibrate_helical_od_facets(
         final_raw.append(("secondary", a2, w1, d2))
 
     # Bound gullet pass safely inside chord clearance before adjacent flute cutting edge
-    max_safe_u = max(w1 + 0.35, 0.58 * r_t * math.sin(math.radians(min(90.0, min_pitch_deg))))
-    sec_span = max(1.45 if has_b else 1.15, (1.30 if has_b else 1.05) * w1)
+    max_safe_u = max(w1 + 0.35, 0.56 * r_t * math.sin(math.radians(min(90.0, min_pitch_deg))))
+    sec_span = max(1.15, 1.05 * w1)
     u3 = min(max_safe_u, w1 + sec_span)
-    if include_gullet and d_eff > 6.5 and u3 > w1 + 0.85:
-        a3 = min(46.0, max(34.0, s_tgt + 13.0))
-        d3 = d2 + (u3 - w1) * math.tan(math.radians(s_tgt))
-        # Clamp radial gullet depth so core diameter stays >= 48% of D_eff and clear of neighbor edge
-        max_drop = min(0.24 * d_eff, r_t * (1.0 - math.cos(math.radians(0.45 * min_pitch_deg))))
-        d3 = min(d3, max(d2 + 0.04, max_drop))
-        final_raw.append(("gullet", a3, u3, d3))
+    rep_2 = _run_slab([(ac, u0, d0) for _, ac, u0, d0 in final_raw])
+    rep_check = rep_2
 
-    rep_check = _run_slab([(ac, u0, d0) for _, ac, u0, d0 in final_raw])
-    if bool(rep_check.get("undercut_detected", False)) and len(final_raw) == 3:
-        # If steep gullet pass grazed secondary heel on small/high-helix geometry, fall back cleanly
-        rep_2 = _run_slab([(ac, u0, d0) for _, ac, u0, d0 in final_raw[:2]])
-        if not bool(rep_2.get("undercut_detected", False)):
-            final_raw = final_raw[:2]
-            rep_check = rep_2
+    if include_gullet and d_eff > 6.5 and u3 > w1 + 0.70:
+        max_drop = min(0.24 * d_eff, r_t * (1.0 - math.cos(math.radians(0.44 * min_pitch_deg))))
+        for boost_deg, drop_scale in ((13.0, 1.0), (8.5, 0.72)):
+            a3 = min(45.0, max(s_tgt + 5.0, s_tgt + boost_deg))
+            d3_plane = d2 + (u3 - w1) * math.tan(math.radians(s_tgt))
+            d3 = min(d3_plane, max(d2 + 0.03, drop_scale * max_drop))
+            cand_raw = list(final_raw) + [("gullet", a3, u3, d3)]
+            rep_cand = _run_slab([(ac, u0, d0) for _, ac, u0, d0 in cand_raw])
+            mp_c = rep_cand.get("od_primary_clearance_deg")
+            ms_c = rep_cand.get("od_secondary_clearance_deg")
+            mw_c = float(rep_cand.get("od_land_width_mm") or 0.0)
+            p_ok = isinstance(mp_c, (int, float)) and abs(float(mp_c) - target_primary_deg) <= 0.60
+            s_ok = (not has_sec) or (
+                isinstance(ms_c, (int, float)) and abs(float(ms_c) - s_tgt) <= 0.90
+            )
+            w_ok = (not has_sec) or abs(mw_c - w1) <= 0.15
+            if (
+                (not bool(rep_cand.get("undercut_detected", False)))
+                and (not bool(rep_cand.get("neighbor_gouged", False)))
+                and p_ok
+                and s_ok
+                and w_ok
+            ):
+                final_raw = cand_raw
+                rep_check = rep_cand
+                break
 
     cal_core = float(rep_check.get("core_diameter_mm") or (0.85 * d_eff))
     specs = [
@@ -547,6 +662,14 @@ def synthesize_helical_regrind_cam(
     if has_b:
         q_hel_base["B"] = b_helical_deg
 
+    is_sharp_dish = (
+        wheel_recipe is not None and wheel_recipe.wheel_type.upper() in ("12V9", "4A2")
+    )
+    eff_max_block_c = (
+        min(float(cfg.max_helical_block_c_deg), 4.5 if is_sharp_dish else 5.5)
+        if (d_eff < 7.0 or is_sharp_dish)
+        else float(cfg.max_helical_block_c_deg)
+    )
     min_pitch_deg = _min_adjacent_flute_pitch_deg(unwrapped_c)
     helical_specs, phi_top_deg, cal_core_mm = _calibrate_helical_od_facets(
         solver,
@@ -566,6 +689,9 @@ def synthesize_helical_regrind_cam(
         target_land_mm=land_w,
         min_pitch_deg=min_pitch_deg,
         include_gullet=(cfg.include_gullet_pass and (not has_b)),
+        max_block_c_deg=eff_max_block_c,
+        cut_feed_mm_min=float(cfg.cut_feed_mm_min),
+        max_steps_per_block=int(max_steps_per_block),
     )
 
     st_hel0 = solver.solve(q_hel_base, enforce_limits=False)
@@ -827,7 +953,7 @@ def synthesize_helical_regrind_cam(
     dc_stroke_total = compute_helical_delta_c_deg(z_hel_end - z_hel_start, helix_deg, d_eff)
     n_hel_blocks = max(
         4,
-        int(math.ceil(abs(dc_stroke_total) / float(cfg.max_helical_block_c_deg))),
+        int(math.ceil(abs(dc_stroke_total) / eff_max_block_c)),
     )
     z_lift_clear = _clamp_within_limits(
         max(z_home, 45.0), bounds_map.get("Z"), margin=1.0
@@ -850,9 +976,11 @@ def synthesize_helical_regrind_cam(
                 qx_s, qy_s, qz_s = _solve_helical_xyz(
                     spec.wheel_contact_local, spec.u_anchor_mm, d_eff_pass, z_hel_start
                 )
-                qz_ready = _clamp_within_limits(qz_s + 3.5, bounds_map.get("Z"), margin=0.8)
+                qx_rdy, qy_rdy, qz_rdy = _solve_helical_xyz(
+                    spec.wheel_contact_local, spec.u_anchor_mm, -3.5, z_hel_start
+                )
                 qz_retract = _clamp_within_limits(
-                    max(z_lift_clear, qz_s + float(cfg.safe_retract_mm)),
+                    max(z_lift_clear, qz_rdy + float(cfg.safe_retract_mm)),
                     bounds_map.get("Z"),
                     margin=1.0,
                 )
@@ -879,7 +1007,15 @@ def synthesize_helical_regrind_cam(
 
                 _emit_move(
                     gcode_cmd="G0",
-                    target_updates={"X": qx_s, "Y": qy_s, "Z": qz_ready},
+                    target_updates={"X": qx_rdy, "Y": qy_rdy},
+                    phase="pre_approach",
+                    flute_index=fl_idx,
+                    facet_kind=spec.facet_kind,
+                    pass_index=p_idx,
+                )
+                _emit_move(
+                    gcode_cmd="G0",
+                    target_updates={"Z": qz_rdy},
                     phase="pre_approach",
                     flute_index=fl_idx,
                     facet_kind=spec.facet_kind,
@@ -887,7 +1023,7 @@ def synthesize_helical_regrind_cam(
                 )
                 _emit_move(
                     gcode_cmd="G1",
-                    target_updates={"Z": qz_s},
+                    target_updates={"X": qx_s, "Y": qy_s, "Z": qz_s},
                     phase="plunge_approach",
                     feed_mm_min=cfg.plunge_feed_mm_min,
                     flute_index=fl_idx,
@@ -920,6 +1056,19 @@ def synthesize_helical_regrind_cam(
                         helical_coupled=True,
                     )
 
+                if has_b:
+                    qx_po, qy_po, qz_po = _solve_helical_xyz(
+                        spec.wheel_contact_local, spec.u_anchor_mm, -2.5, z_hel_end
+                    )
+                    _emit_move(
+                        gcode_cmd="G1",
+                        target_updates={"X": qx_po, "Y": qy_po, "Z": qz_po},
+                        phase="retract",
+                        feed_mm_min=min(1200.0, cfg.cut_feed_mm_min * 2.5),
+                        flute_index=fl_idx,
+                        facet_kind=spec.facet_kind,
+                        pass_index=p_idx,
+                    )
                 qz_end_lift = _clamp_within_limits(
                     max(z_lift_clear, curr_axes["Z"] + float(cfg.safe_retract_mm)),
                     bounds_map.get("Z"),
@@ -938,10 +1087,11 @@ def synthesize_helical_regrind_cam(
         if cfg.include_end_gash:
             z_gash_start = stickout - 0.65
             z_gash_end = stickout - 0.10 if cfg.cycle_mode == "complete_regrind" else stickout + 0.30
+            gash_offset_deg = min(42.0, 0.46 * min_pitch_deg)
             c_gash_start = round(
                 c_fl_start
                 + compute_helical_delta_c_deg(z_gash_start - z_hel_start, helix_deg, d_eff)
-                - 0.48 * min_pitch_deg,
+                - gash_offset_deg / c_joint_sign,
                 5,
             )
             c_gash_end = round(
@@ -949,9 +1099,18 @@ def synthesize_helical_regrind_cam(
                 5,
             )
             d_gash = 0.18 * r_tool
-            qx_gs, qy_gs, qz_gs = _solve_helical_xyz(gash_bottom_rim, 0.0, d_gash, z_gash_start)
-            qx_ge, qy_ge, qz_ge = _solve_helical_xyz(gash_bottom_rim, 0.0, d_gash, z_gash_end)
-            qz_g_ready = _clamp_within_limits(qz_gs + 3.5, bounds_map.get("Z"), margin=0.8)
+            gash_rim = _outer_rim_point_on_polygon(
+                w_solid,
+                z_front,
+                r_front_outer,
+                math.atan2(
+                    -float(((r_wh_hel.T @ r_wl_hel).T @ e_r_top)[1]),
+                    -float(((r_wh_hel.T @ r_wl_hel).T @ e_r_top)[0]),
+                ),
+            )
+            qx_gs, qy_gs, qz_gs = _solve_helical_xyz(gash_rim, 0.0, d_gash, z_gash_start)
+            qx_ge, qy_ge, qz_ge = _solve_helical_xyz(gash_rim, 0.0, d_gash, z_gash_end)
+            qx_gr, qy_gr, qz_gr = _solve_helical_xyz(gash_rim, 0.0, -3.5, z_gash_start)
 
             if abs(curr_axes.get("C", 0.0) - c_gash_start) > 1e-7:
                 _emit_move(
@@ -963,14 +1122,21 @@ def synthesize_helical_regrind_cam(
                 )
             _emit_move(
                 gcode_cmd="G0",
-                target_updates={"X": qx_gs, "Y": qy_gs, "Z": qz_g_ready},
+                target_updates={"X": qx_gr, "Y": qy_gr},
+                phase="pre_approach",
+                flute_index=fl_idx,
+                facet_kind="gash",
+            )
+            _emit_move(
+                gcode_cmd="G0",
+                target_updates={"Z": qz_gr},
                 phase="pre_approach",
                 flute_index=fl_idx,
                 facet_kind="gash",
             )
             _emit_move(
                 gcode_cmd="G1",
-                target_updates={"Z": qz_gs},
+                target_updates={"X": qx_gs, "Y": qy_gs, "Z": qz_gs},
                 phase="plunge_approach",
                 feed_mm_min=cfg.plunge_feed_mm_min,
                 flute_index=fl_idx,
@@ -985,6 +1151,16 @@ def synthesize_helical_regrind_cam(
                 facet_kind="gash",
                 helical_coupled=True,
             )
+            if has_b:
+                qx_gp, qy_gp, qz_gp = _solve_helical_xyz(gash_rim, 0.0, -2.5, z_gash_end)
+                _emit_move(
+                    gcode_cmd="G1",
+                    target_updates={"X": qx_gp, "Y": qy_gp, "Z": qz_gp},
+                    phase="retract",
+                    feed_mm_min=min(1200.0, cfg.cut_feed_mm_min * 2.5),
+                    flute_index=fl_idx,
+                    facet_kind="gash",
+                )
             qz_g_lift = _clamp_within_limits(
                 max(z_lift_clear, curr_axes["Z"] + float(cfg.safe_retract_mm)),
                 bounds_map.get("Z"),
@@ -1085,13 +1261,29 @@ def synthesize_helical_regrind_cam(
                     qx_cut, qy_cut, qz_cut = _solve_xyz_for_contact(
                         solver, {"B": b_val, "C": 0.0}, ef_wheel_local, p_wh_target
                     )
+                    st_b_ov = solver.solve(
+                        {"X": 0.0, "Y": 0.0, "Z": 0.0, "B": b_val, "C": 0.0},
+                        enforce_limits=False,
+                    )
+                    tw_ov = st_b_ov.mount_poses["workpiece"]
+                    tg_ov = st_b_ov.link_poses["grinding_wheel"]
+                    n_out_w = tg_ov[:3, 2] if use_z_max else (-tg_ov[:3, 2])
+                    wp_verts_ov = wp_solid.trimesh.vertices @ tw_ov[:3, :3].T + tw_ov[:3, 3]
+                    p_tgt_ov = tw_ov[:3, :3] @ p_wh_target + tw_ov[:3, 3]
+                    overhang_mm = max(
+                        0.0,
+                        float(np.max((p_tgt_ov - wp_verts_ov) @ n_out_w)),
+                    )
+
                     qy_start = _clamp_within_limits(qy_cut - 0.5, bounds_map.get("Y"), margin=1.0)
                     qy_end = _clamp_within_limits(
                         qy_cut + y_sweep_span, bounds_map.get("Y"), margin=1.0
                     )
                     qz_safe = _clamp_within_limits(qz_cut, bounds_map.get("Z"), margin=1.0)
                     qx_safe_idx = _clamp_within_limits(
-                        qx_cut - float(cfg.safe_retract_mm), bounds_map.get("X"), margin=1.0
+                        qx_cut - overhang_mm - max(10.0, float(cfg.safe_retract_mm)),
+                        bounds_map.get("X"),
+                        margin=1.0,
                     )
 
                     if curr_axes["X"] > qx_safe_idx + 1e-6:
@@ -1108,6 +1300,18 @@ def synthesize_helical_regrind_cam(
                     if abs(curr_axes.get("C", 0.0) - c_cmd) > 1e-7:
                         rot_upd["C"] = c_cmd
                     if rot_upd:
+                        if (
+                            "B" in rot_upd
+                            and abs(curr_axes.get("B", 0.0) - b_val) > 2.0
+                            and curr_axes["Z"] < z_home - 1.0
+                        ):
+                            _emit_move(
+                                gcode_cmd="G0",
+                                target_updates={"Z": z_home},
+                                phase="retract",
+                                flute_index=fl_idx,
+                                facet_kind=f_kind,
+                            )
                         _emit_move(
                             gcode_cmd="G0",
                             target_updates=rot_upd,
@@ -1132,7 +1336,7 @@ def synthesize_helical_regrind_cam(
                             qx_cut - backoff_mm, bounds_map.get("X"), margin=0.5
                         )
                         qx_ready = _clamp_within_limits(
-                            qx_pass - 2.0, bounds_map.get("X"), margin=0.8
+                            qx_pass - overhang_mm - 2.5, bounds_map.get("X"), margin=0.8
                         )
                         if p_idx > 1:
                             _emit_move(
@@ -1169,23 +1373,25 @@ def synthesize_helical_regrind_cam(
                             facet_kind=f_kind,
                             pass_index=p_idx,
                         )
-                        retract_x = (
-                            qx_safe_idx
-                            if (p_idx == len(ef_sub_sched) and f_idx == len(facet_defs_5ax) - 1)
-                            else _clamp_within_limits(
-                                qx_cut - max(3.5, 0.4 * float(cfg.safe_retract_mm)),
-                                bounds_map.get("X"),
-                                margin=1.0,
-                            )
-                        )
+                        # Feed-retract strictly outside the tilted workpiece envelope before any G0 rapid!
                         _emit_move(
-                            gcode_cmd="G0",
-                            target_updates={"X": retract_x},
+                            gcode_cmd="G1",
+                            target_updates={"X": qx_ready},
                             phase="retract",
+                            feed_mm_min=min(1200.0, cfg.cut_feed_mm_min * 2.5),
                             flute_index=fl_idx,
                             facet_kind=f_kind,
                             pass_index=p_idx,
                         )
+                        if p_idx == len(ef_sub_sched) and f_idx == len(facet_defs_5ax) - 1:
+                            _emit_move(
+                                gcode_cmd="G0",
+                                target_updates={"X": qx_safe_idx},
+                                phase="retract",
+                                flute_index=fl_idx,
+                                facet_kind=f_kind,
+                                pass_index=p_idx,
+                            )
         else:
             phi_wh_ef, c_sign_ef = _infer_4axis_workhead_ref_azimuth_deg(manifest, solver)
             phi_ef_rad = math.radians(phi_wh_ef)
@@ -1309,15 +1515,17 @@ def synthesize_helical_regrind_cam(
                             pass_index=p_idx,
                         )
 
-    # 7. Safe spindle stop & return home
+    # 7. Safe spindle stop & return home (retract XYZ to home BEFORE resetting B=0!)
     _emit_spindle(False)
-    if has_b and abs(curr_axes.get("B", 0.0)) > 1e-7:
-        _emit_move(gcode_cmd="G0", target_updates={"B": 0.0}, phase="rotary_index")
+    if curr_axes["Z"] < z_home - 1e-6:
+        _emit_move(gcode_cmd="G0", target_updates={"Z": z_home}, phase="return_home")
     _emit_move(
         gcode_cmd="G0",
         target_updates={"X": x_home, "Y": y_home, "Z": z_home},
         phase="return_home",
     )
+    if has_b and abs(curr_axes.get("B", 0.0)) > 1e-7:
+        _emit_move(gcode_cmd="G0", target_updates={"B": 0.0}, phase="rotary_index")
     lines.append("M30")
     gcode_text = "\n".join(lines) + "\n"
 

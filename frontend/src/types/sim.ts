@@ -1270,6 +1270,7 @@ export interface CertificationTargetsDTO {
   check_radial_metrology?: boolean;
   radial_z_slices_mm?: number[];
   target_outer_diameter_mm?: number | null;
+  od_tol_mm?: number;
   outer_diameter_tol_mm?: number;
   target_core_diameter_mm?: number | null;
   core_diameter_tol_mm?: number;
@@ -1371,6 +1372,8 @@ export interface RadialFluteSliceResultDTO {
 export interface RadialSliceCertificationSummaryDTO {
   z_slice_mm: number;
   slice_pass: boolean;
+  od_pass?: boolean;
+  core_pass?: boolean;
   measured_outer_diameter_mm: number;
   measured_core_diameter_mm: number;
   flute_results: RadialFluteSliceResultDTO[];
@@ -1501,6 +1504,7 @@ export interface HelicalRegrindParamsDTO extends EndfaceCamParamsDTO {
   cycle_mode: HelicalCycleMode;
   include_end_gash: boolean;
   include_gullet_pass?: boolean;
+  helix_angle_deg?: number | null;
 }
 
 export interface Smc606MotionSegmentDTO {

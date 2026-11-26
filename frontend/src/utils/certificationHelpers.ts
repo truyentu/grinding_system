@@ -243,10 +243,12 @@ export function radialFluteResultToMetrologyReport(
     secondary_clearance_deg: flute.measured_od_secondary_deg,
     land_width_mm: flute.measured_od_land_width_mm,
     undercut_detected: flute.undercut_detected || flute.overcut_detected,
-    undercut_reasons: [
-      ...(flute.undercut_reasons ?? []),
-      ...(flute.overcut_reasons ?? []),
-    ],
+    undercut_reasons: Array.from(
+      new Set([
+        ...(flute.undercut_reasons ?? []),
+        ...(flute.overcut_reasons ?? []),
+      ]),
+    ),
     removed_volume_mm3: subtractive.removed_volume_mm3,
     remaining_volume_mm3: subtractive.remaining_volume_mm3,
     slice_plane: validSlicePlane,
@@ -400,6 +402,7 @@ export function normalizeEndfaceSynthesisInputs(
 export interface RawHelicalSynthesisInputs extends RawEndfaceSynthesisInputs {
   cycleModeRaw?: string;
   includeEndGash?: boolean;
+  helixAngleRaw?: string;
 }
 
 export function normalizeHelicalSynthesisInputs(
@@ -410,10 +413,18 @@ export function normalizeHelicalSynthesisInputs(
     raw.cycleModeRaw === "complete_regrind"
       ? "complete_regrind"
       : "helical_od_gash";
+  let helix_angle_deg: number | null = null;
+  if (raw.helixAngleRaw !== undefined && raw.helixAngleRaw.trim() !== "") {
+    const parsedHelix = Number.parseFloat(raw.helixAngleRaw);
+    if (Number.isFinite(parsedHelix)) {
+      helix_angle_deg = Math.max(-80.0, Math.min(80.0, parsedHelix));
+    }
+  }
   return {
     ...base,
     cycle_mode,
     include_end_gash: raw.includeEndGash ?? true,
     include_gullet_pass: true,
+    ...(helix_angle_deg !== null ? { helix_angle_deg } : {}),
   };
 }

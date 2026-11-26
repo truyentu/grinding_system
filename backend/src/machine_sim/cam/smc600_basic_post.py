@@ -99,6 +99,84 @@ _AXIS_SECOND_ARG_CALLS = frozenset(
     }
 )
 
+# Exact LTSMC BASIC argument counts (CardNo is implicit in controller-side BASIC)
+_BASIC_SMC_EXPECTED_ARITY: Dict[str, int] = {
+    "smccheckdone": 1,
+    "smccheckdonemulticoor": 1,
+    "smcgetpositionunit": 1,
+    "smcgetstopreason": 2,
+    "smcstop": 2,
+    "smcstopmulticoor": 2,
+    "smcsetprofileunit": 6,
+    "smcsetprofileunitacc": 6,
+    "smcsetdecstoptime": 2,
+    "smcpmoveunit": 3,
+    "smcsetvectorprofileunit": 6,
+    "smcsetvectortacc": 3,
+    "smcsetvectorsprofile": 3,
+    "smcsetvectordecstoptime": 2,
+    "smclineunit": 5,
+    "smcarcmoveradiusunit": 8,
+    "smccontisetlookaheadmode": 5,
+    "smccontiopenlist": 3,
+    "smccontiremainspace": 1,
+    "smccontistartlist": 1,
+    "smcconticloselist": 1,
+    "smccontigetrunstate": 1,
+    "smccontistoplist": 2,
+    "smcltcsetmode": 4,
+    "smcltcsetsource": 3,
+    "smcltcreset": 1,
+    "smcltcgetnumber": 3,
+    "smcltcgetvalueunit": 3,
+    "smcsetltcmode": 4,
+    "smcsetlatchmode": 4,
+    "smcresetlatchflag": 1,
+    "smcgetlatchflag": 1,
+    "smcgetlatchvalueunit": 1,
+    "smcsetaxisiomap": 5,
+    "smcsetiodstpmode": 3,
+    "smcpvttableunit": 5,
+    "smcpvtmove": 2,
+}
+
+
+def _iter_smc_calls_with_args(masked_line: str) -> List[Tuple[str, List[str]]]:
+    """Extract `(fn_name, top_level_args)` for every `SMC*(...)` call on a masked BASIC line."""
+    calls: List[Tuple[str, List[str]]] = []
+    open_re = re.compile(r"\b(SMC[A-Za-z0-9_]*)\s*\(", re.IGNORECASE)
+    pos = 0
+    while True:
+        m = open_re.search(masked_line, pos)
+        if not m:
+            break
+        fn_name = m.group(1)
+        open_idx = m.end() - 1
+        depth = 0
+        arg_start = open_idx + 1
+        args: List[str] = []
+        closed = False
+        for i in range(open_idx, len(masked_line)):
+            ch = masked_line[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    tail = masked_line[arg_start:i].strip()
+                    if tail or args:
+                        args.append(tail)
+                    calls.append((fn_name, args))
+                    pos = i + 1
+                    closed = True
+                    break
+            elif ch == "," and depth == 1:
+                args.append(masked_line[arg_start:i].strip())
+                arg_start = i + 1
+        if not closed:
+            pos = m.end()
+    return calls
+
 
 class Smc600SdkSymbolIndex(BaseModel):
     """Read-only `1,014`-symbol PE export index verified against `smc600-sdk-exports.json`."""
@@ -515,12 +593,28 @@ def _check_review_only_guard(masked_lines: Sequence[Tuple[int, str, str]]) -> Tu
     return True, []
 
 
+def _check_smc_call_arities(
+    masked_lines: Sequence[Tuple[int, str, str]],
+) -> List[str]:
+    """Validate exact LTSMC BASIC argument counts on known motion/latch/PVT SDK calls."""
+    violations: List[str] = []
+    for line_no, _raw, masked in masked_lines:
+        for fn_name, args in _iter_smc_calls_with_args(masked):
+            fn_norm = _normalize_sdk_export_name(fn_name)
+            expected = _BASIC_SMC_EXPECTED_ARITY.get(fn_norm)
+            if expected is not None and len(args) != expected:
+                violations.append(
+                    f"Line {line_no}: Invalid BASIC SDK call arity for {fn_name}: "
+                    f"got {len(args)} args, expected {expected}."
+                )
+    return violations
+
+
 def _check_smc604_axis_bounds(
     masked_lines: Sequence[Tuple[int, str, str]],
 ) -> List[str]:
     """Ensure `SMC604-BAS` programs never reference axis indices `>= 4`."""
     violations: List[str] = []
-    call_re = re.compile(r"\b(SMC[A-Za-z0-9_]*)\s*\(([^)]*)\)", re.IGNORECASE)
     axes_decl_re = re.compile(r"\bAxes\s*\(\s*(\d+)\s*\)", re.IGNORECASE)
     for_axis_re = re.compile(
         r"\bFor\s+Axis\s*=\s*(-?\d+)\s+To\s+(-?\d+)\b",
@@ -542,9 +636,8 @@ def _check_smc604_axis_bounds(
                 violations.append(
                     f"Line {line_no}: Axes({idx_val}) exceeds 4-axis SMC604-BAS limit (0..3)."
                 )
-        for m_call in call_re.finditer(masked):
-            fn_norm = _normalize_sdk_export_name(m_call.group(1))
-            args = [a.strip() for a in m_call.group(2).split(",")]
+        for fn_name, args in _iter_smc_calls_with_args(masked):
+            fn_norm = _normalize_sdk_export_name(fn_name)
             arg_idx: Optional[int] = None
             if fn_norm in _AXIS_FIRST_ARG_CALLS and len(args) >= 1:
                 arg_idx = 0
@@ -554,7 +647,7 @@ def _check_smc604_axis_bounds(
                 ax_num = int(args[arg_idx])
                 if ax_num < 0 or ax_num >= 4:
                     violations.append(
-                        f"Line {line_no}: {m_call.group(1)} literal axis={ax_num} out of range 0..3 for SMC604-BAS."
+                        f"Line {line_no}: {fn_name} literal axis={ax_num} out of range 0..3 for SMC604-BAS."
                     )
     return violations
 
@@ -740,6 +833,7 @@ def verify_smc600_basic_source(
             "Forbidden S-profile request (SMCSetVectorSprofile) alongside continuous lookahead mode 1."
         )
 
+    forbidden_violations.extend(_check_smc_call_arities(masked_lines))
     if controller_family == "SMC604-BAS":
         forbidden_violations.extend(_check_smc604_axis_bounds(masked_lines))
 
@@ -815,6 +909,13 @@ def compile_smc600_basic_package(
 
     if latch_family not in ("channel_20170308", "legacy_axis"):
         raise ValueError(f"Unsupported latch_family: {latch_family!r}")
+
+    if any(seg.motion_domain == "xyz_c_helical" for seg in plan.segments):
+        raise ValueError(
+            "Smc606MotionPlan contains simultaneous XYZ+C helical segments ('xyz_c_helical'); "
+            "scalar SMCLineUnit post-processing is forbidden per spec §2.2 — "
+            "use compile_smc600_pvt_package (SMCPvtTableUnit + SMCPvtMove) instead."
+        )
 
     family: ControllerFamily = plan.controller_family
     max_axis_idx = 4 if family == "SMC606-BAS" else 3

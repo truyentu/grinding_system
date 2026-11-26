@@ -1276,7 +1276,7 @@ class GrindingSubtractivePlugin:
             base_mf = parts[0] if len(parts) == 1 else m3d.Manifold.compose(parts)
 
         best_bytes = b""
-        for tol in (1e-3, 5e-3, 1e-2, 2e-2):
+        for tol in (1e-3, 5e-3, 1e-2, 2e-2, 3.5e-2, 5e-2, 8e-2):
             export_mf = base_mf.as_original().simplify(tol)
             if export_mf.is_empty():
                 export_mf = base_mf
@@ -2027,27 +2027,47 @@ class GrindingSubtractivePlugin:
                 )
 
         # Walk CW (`+u` / `+theta`) from `idx_apex` across primary & secondary flank up to gullet valley
+        psi_apex = math.degrees(math.atan2(u_apex, v_apex))
         max_flank_psi_deg = min(75.0, 0.72 * pitch_span_deg)
         flank_chain: List[Tuple[float, float]] = [(u_apex, v_apex)]
         curr_idx = idx_apex
         min_seen_r = r_apex
+        sagitta_64 = r_apex * (1.0 - math.cos(math.pi / 64.0))
         for _ in range(n_pts - 1):
             nxt_idx = (curr_idx + 1) % n_pts
             u_n, v_n = cw_loop[nxt_idx]
             psi_n = math.degrees(math.atan2(u_n, v_n))
-            if psi_n < -2.0 or psi_n > max_flank_psi_deg:
+            if psi_n < min(-2.0, psi_apex - 1.0) or psi_n > max_flank_psi_deg:
                 break
             r_n = math.hypot(u_n, v_n)
-            # Stop at gullet valley minimum before climbing wheel exit arc / adjacent rake face
+            u_p, v_p = flank_chain[-1]
+            r_p = math.hypot(u_p, v_p)
+            # 1. If previous flank dipped inside cutting circle and returned to outer blank cylinder,
+            #    stop before walking onto unground 64-gon OD segments.
+            if (
+                (u_p - u_apex) > max(0.35, min_land_width_mm)
+                and min_seen_r < r_apex - max(0.025, 3.0 * sagitta_64)
+                and r_p >= r_apex - 2.5 * sagitta_64
+                and r_n >= r_apex - 2.5 * sagitta_64
+            ):
+                break
+            # 2. Stop at gullet valley minimum before climbing wheel exit arc / adjacent rake face
             if (
                 (u_n - u_apex) > max(1.15, 2.2 * min_land_width_mm)
                 and min_seen_r < r_apex - max(0.08, 0.025 * r_apex)
                 and r_n > min_seen_r + 0.015
             ):
                 break
+            du_s = u_n - u_p
+            dv_s = v_n - v_p
+            len2_s = du_s * du_s + dv_s * dv_s
+            if len2_s > 1e-18:
+                t_s = max(0.0, min(1.0, -(u_p * du_s + v_p * dv_s) / len2_s))
+                r_seg_min = math.hypot(u_p + t_s * du_s, v_p + t_s * dv_s)
+            else:
+                r_seg_min = r_n
             flank_chain.append((u_n, v_n))
-            if r_n < min_seen_r:
-                min_seen_r = r_n
+            min_seen_r = min(min_seen_r, r_n, r_seg_min)
             curr_idx = nxt_idx
 
         # Geometric overhang, step-up, and polar cutting-circle heel-drag checks
@@ -2073,10 +2093,11 @@ class GrindingSubtractivePlugin:
                 )
                 break
 
+        heel_drag_tol_mm = max(5e-3, 1.8 * sagitta_64)
         for u_pt, v_pt in flank_chain[1:]:
             if (u_pt - u_apex) > 0.02:
                 r_pt = math.hypot(u_pt, v_pt)
-                if r_pt > r_apex + 5e-3:
+                if r_pt > r_apex + heel_drag_tol_mm:
                     undercut_reasons.append(
                         f"radial_heel_drag_exceeds_cutting_circle: r={r_pt:.4f} mm > "
                         f"r_apex={r_apex:.4f} mm at u={u_pt:.3f} mm"
@@ -2085,14 +2106,87 @@ class GrindingSubtractivePlugin:
 
         raw_facets = _extract_facets_from_upper_chain(
             flank_chain,
-            merge_angle_tol_deg=4.2,
-            merge_dist_tol_mm=0.03,
+            merge_angle_tol_deg=3.5,
+            merge_dist_tol_mm=0.025,
         )
         for rf in raw_facets:
             du_f = float(rf["p_end"][0]) - float(rf["p_start"][0])
             dv_f = float(rf["p_end"][1]) - float(rf["p_start"][1])
             if du_f > 1e-6:
                 rf["angle_deg"] = round(math.degrees(math.atan2(-dv_f, du_f)), 4)
+        if (
+            len(raw_facets) >= 2
+            and float(raw_facets[0]["width_mm"]) < min(0.12, 0.55 * max(0.15, min_land_width_mm))
+            and abs(float(raw_facets[0]["angle_deg"])) < 3.5
+            and float(raw_facets[1]["angle_deg"]) >= 4.0
+            and float(raw_facets[1]["width_mm"]) >= min_land_width_mm
+        ):
+            raw_facets = raw_facets[1:]
+            for idx_rf, rf in enumerate(raw_facets):
+                rf["kind"] = (
+                    "primary" if idx_rf == 0 else ("secondary" if idx_rf == 1 else "other")
+                )
+
+        # Merge 96-gon wheel-sector sub-facets (`360/96 = 3.75 deg`) splitting primary or secondary lands
+        for idx_m in (0, 1):
+            for _ in range(2):
+                if len(raw_facets) < idx_m + 2:
+                    break
+                wa_f = float(raw_facets[idx_m]["width_mm"])
+                wb_f = float(raw_facets[idx_m + 1]["width_mm"])
+                aa_f = float(raw_facets[idx_m]["angle_deg"])
+                ab_f = float(raw_facets[idx_m + 1]["angle_deg"])
+                width_ok = (
+                    (wa_f + wb_f) >= min_land_width_mm and (wa_f + wb_f) <= 2.8
+                    if idx_m == 0
+                    else (min(wa_f, wb_f) <= 0.50 and (wa_f + wb_f) <= 2.8)
+                )
+                if not (
+                    aa_f >= 3.5
+                    and ab_f >= 3.5
+                    and abs(aa_f - ab_f) <= 4.5
+                    and width_ok
+                ):
+                    break
+                pa_u, pa_v = (
+                    float(raw_facets[idx_m]["p_start"][0]),
+                    float(raw_facets[idx_m]["p_start"][1]),
+                )
+                pm_u, pm_v = (
+                    float(raw_facets[idx_m]["p_end"][0]),
+                    float(raw_facets[idx_m]["p_end"][1]),
+                )
+                pb_u, pb_v = (
+                    float(raw_facets[idx_m + 1]["p_end"][0]),
+                    float(raw_facets[idx_m + 1]["p_end"][1]),
+                )
+                sp_u = pb_u - pa_u
+                sp_v = pb_v - pa_v
+                sp_len = math.hypot(sp_u, sp_v)
+                sag_join = (
+                    abs((pm_u - pa_u) * sp_v - (pm_v - pa_v) * sp_u) / sp_len
+                    if sp_len > 1e-9
+                    else 1.0
+                )
+                max_sag = 0.022 if idx_m == 0 else 0.020
+                if sag_join > max_sag or sp_u <= 1e-6:
+                    break
+                merged_fm = {
+                    "kind": "primary" if idx_m == 0 else "secondary",
+                    "angle_deg": round(math.degrees(math.atan2(-sp_v, sp_u)), 4),
+                    "width_mm": round(sp_u, 5),
+                    "p_start": raw_facets[idx_m]["p_start"],
+                    "p_end": raw_facets[idx_m + 1]["p_end"],
+                }
+                raw_facets = [
+                    *raw_facets[:idx_m],
+                    merged_fm,
+                    *raw_facets[idx_m + 2 :],
+                ]
+                for idx_rf, rf in enumerate(raw_facets):
+                    rf["kind"] = (
+                        "primary" if idx_rf == 0 else ("secondary" if idx_rf == 1 else "other")
+                    )
         profile_2d = _simplify_collinear_profile(flank_chain, tol_mm=1e-4)
 
         primary_deg: Optional[float] = None

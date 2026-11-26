@@ -190,3 +190,81 @@ test("?embed=true chrome-less behavior remains 100% intact with M13 Helical PVT 
   assert.equal(embed.camera, "FRONT_OPERATOR");
   assert.equal(embed.hud, "none");
 });
+
+test("M13 DTO helpers deduplicate overcut/undercut reasons and clamp helix_angle_deg cleanly", () => {
+  const radialSlice = {
+    z_slice_mm: 15.0,
+    slice_pass: false,
+    measured_outer_diameter_mm: 9.65,
+    measured_core_diameter_mm: 5.98,
+    flute_results: [],
+  };
+  const chippedFlute = {
+    flute_index: 3,
+    z_slice_mm: 15.0,
+    commanded_c_at_slice_deg: 210.0,
+    slice_azimuth_deg: 150.0,
+    measured_outer_diameter_mm: 9.65,
+    od_error_mm: -0.35,
+    od_pass: false,
+    measured_core_diameter_mm: 5.98,
+    core_error_mm: -0.02,
+    core_pass: true,
+    measured_od_primary_deg: 9.0,
+    od_primary_error_deg: 0.0,
+    od_primary_pass: true,
+    measured_od_secondary_deg: 21.0,
+    od_secondary_error_deg: 0.0,
+    od_secondary_pass: true,
+    measured_od_land_width_mm: 0.85,
+    od_land_error_mm: 0.0,
+    od_land_pass: true,
+    undercut_detected: true,
+    undercut_reasons: ["cutting_edge_overcut: edge chipped"],
+    overcut_detected: true,
+    overcut_reasons: ["cutting_edge_overcut: edge chipped"],
+    facets: [],
+    profile_2d: [],
+    slice_plane: {
+      origin: [0, 0, 15.0] as [number, number, number],
+      normal: [0, 0, -1] as [number, number, number],
+      u_axis: [0, 1, 0] as [number, number, number],
+      v_axis: [1, 0, 0] as [number, number, number],
+    },
+    flute_pass: false,
+  };
+  const subtractive = {
+    initial_volume_mm3: 2356.19,
+    removed_volume_mm3: 412.5,
+    remaining_volume_mm3: 1943.69,
+    is_watertight_stl: true,
+  };
+
+  const rep = radialFluteResultToMetrologyReport(
+    radialSlice,
+    chippedFlute,
+    subtractive,
+  );
+  assert.equal(rep.overcut_detected, true);
+  assert.deepEqual(rep.undercut_reasons, [
+    "cutting_edge_overcut: edge chipped",
+  ]);
+
+  const hel = normalizeHelicalSynthesisInputs({
+    cycleModeRaw: "helical_od_gash",
+    roughPassesRaw: "1",
+    finishPassesRaw: "1",
+    cutFeedRaw: "240",
+    helixAngleRaw: "38.5",
+  });
+  assert.equal(hel.helix_angle_deg, 38.5);
+
+  const helClamped = normalizeHelicalSynthesisInputs({
+    cycleModeRaw: "complete_regrind",
+    roughPassesRaw: "1",
+    finishPassesRaw: "1",
+    cutFeedRaw: "240",
+    helixAngleRaw: "95",
+  });
+  assert.equal(helClamped.helix_angle_deg, 80.0);
+});

@@ -1204,6 +1204,32 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
                   3,
                 )}
               </div>
+              {effectiveSliceMode === "radial_od" &&
+                activeRadialFlute &&
+                (activeRadialFlute.od_error_mm ??
+                  activeRadialFlute.outer_diameter_error_mm) != null && (
+                  <div
+                    style={{
+                      fontSize: 9.5,
+                      color:
+                        (activeRadialFlute.od_pass ??
+                          activeRadialFlute.outer_diameter_pass ??
+                          true)
+                          ? "#6ee7b7"
+                          : "#fca5a5",
+                      fontFamily:
+                        "ui-monospace, SFMono-Regular, Menlo, monospace",
+                    }}
+                  >
+                    Δ{" "}
+                    {formatSignedDelta(
+                      activeRadialFlute.od_error_mm ??
+                        activeRadialFlute.outer_diameter_error_mm,
+                      " mm",
+                      3,
+                    )}
+                  </div>
+                )}
             </div>
             <div
               style={{
@@ -1225,6 +1251,32 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
               >
                 {formatMetric(metrologyReport.core_diameter_mm, " mm", 3)}
               </div>
+              {effectiveSliceMode === "radial_od" &&
+                activeRadialFlute &&
+                (activeRadialFlute.core_error_mm ??
+                  activeRadialFlute.core_diameter_error_mm) != null && (
+                  <div
+                    style={{
+                      fontSize: 9.5,
+                      color:
+                        (activeRadialFlute.core_pass ??
+                          activeRadialFlute.core_diameter_pass ??
+                          true)
+                          ? "#6ee7b7"
+                          : "#fca5a5",
+                      fontFamily:
+                        "ui-monospace, SFMono-Regular, Menlo, monospace",
+                    }}
+                  >
+                    Δ{" "}
+                    {formatSignedDelta(
+                      activeRadialFlute.core_error_mm ??
+                        activeRadialFlute.core_diameter_error_mm,
+                      " mm",
+                      3,
+                    )}
+                  </div>
+                )}
             </div>
           </div>
         )}
@@ -1259,16 +1311,38 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
             >
               {formatMetric(metrologyReport?.primary_clearance_deg, "°")}
             </div>
-            {activeCertFlute && (
-              <div
-                style={{
-                  fontSize: 9.5,
-                  color: activeCertFlute.primary_pass ? "#6ee7b7" : "#fca5a5",
-                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-                }}
-              >
-                Δ {formatSignedDelta(activeCertFlute.primary_error_deg, "°")}
-              </div>
+            {effectiveSliceMode === "radial_od" ? (
+              activeRadialFlute && (
+                <div
+                  style={{
+                    fontSize: 9.5,
+                    color: activeRadialFlute.od_primary_pass
+                      ? "#6ee7b7"
+                      : "#fca5a5",
+                    fontFamily:
+                      "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  }}
+                >
+                  Δ{" "}
+                  {formatSignedDelta(
+                    activeRadialFlute.od_primary_error_deg,
+                    "°",
+                  )}
+                </div>
+              )
+            ) : (
+              activeCertFlute && (
+                <div
+                  style={{
+                    fontSize: 9.5,
+                    color: activeCertFlute.primary_pass ? "#6ee7b7" : "#fca5a5",
+                    fontFamily:
+                      "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  }}
+                >
+                  Δ {formatSignedDelta(activeCertFlute.primary_error_deg, "°")}
+                </div>
+              )
             )}
           </div>
 
@@ -1294,7 +1368,30 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
             >
               {formatMetric(metrologyReport?.secondary_clearance_deg, "°")}
             </div>
-            {activeCertFlute &&
+            {effectiveSliceMode === "radial_od" ? (
+              activeRadialFlute &&
+              (certificationReport?.targets.target_od_secondary_clearance_deg ??
+                certificationReport?.targets.target_secondary_clearance_deg) !==
+                null && (
+                <div
+                  style={{
+                    fontSize: 9.5,
+                    color: activeRadialFlute.od_secondary_pass
+                      ? "#6ee7b7"
+                      : "#fca5a5",
+                    fontFamily:
+                      "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  }}
+                >
+                  Δ{" "}
+                  {formatSignedDelta(
+                    activeRadialFlute.od_secondary_error_deg,
+                    "°",
+                  )}
+                </div>
+              )
+            ) : (
+              activeCertFlute &&
               certificationReport?.targets.target_secondary_clearance_deg !==
                 null && (
                 <div
@@ -1310,7 +1407,8 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
                   Δ{" "}
                   {formatSignedDelta(activeCertFlute.secondary_error_deg, "°")}
                 </div>
-              )}
+              )
+            )}
           </div>
 
           <div
@@ -1333,16 +1431,39 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
             >
               {formatMetric(metrologyReport?.land_width_mm, " mm")}
             </div>
-            {activeCertFlute && (
-              <div
-                style={{
-                  fontSize: 9.5,
-                  color: activeCertFlute.land_pass ? "#6ee7b7" : "#fca5a5",
-                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-                }}
-              >
-                Δ {formatSignedDelta(activeCertFlute.land_error_mm, " mm", 3)}
-              </div>
+            {effectiveSliceMode === "radial_od" ? (
+              activeRadialFlute && (
+                <div
+                  style={{
+                    fontSize: 9.5,
+                    color: activeRadialFlute.od_land_pass
+                      ? "#6ee7b7"
+                      : "#fca5a5",
+                    fontFamily:
+                      "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  }}
+                >
+                  Δ{" "}
+                  {formatSignedDelta(
+                    activeRadialFlute.od_land_error_mm,
+                    " mm",
+                    3,
+                  )}
+                </div>
+              )
+            ) : (
+              activeCertFlute && (
+                <div
+                  style={{
+                    fontSize: 9.5,
+                    color: activeCertFlute.land_pass ? "#6ee7b7" : "#fca5a5",
+                    fontFamily:
+                      "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  }}
+                >
+                  Δ {formatSignedDelta(activeCertFlute.land_error_mm, " mm", 3)}
+                </div>
+              )
             )}
           </div>
 

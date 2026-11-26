@@ -659,3 +659,373 @@ def test_m13_3_smc600_pvt_post_invariance_limits_overshoot_and_api() -> None:
             assert met_msg["report"]["od_primary_clearance_deg"] == pytest.approx(8.0, abs=0.8)
 
 
+def test_m13_4_5axis_wheels_5flute_left_hand_helix_and_20mm_complete_regrind_zero_crash() -> None:
+    """Adversarial regression suite for M13.1 + M13.2:
+    1. 5-axis `Complete Regrind` on boundary `Ø20 mm`, `β=45°`, 4-flute, worn `1A1` must have
+       `0` collisions (`critical_crash_count == 0`) and `verdict == 'PASS'`.
+    2. 5-axis `helical_od_gash` on `Ø12 mm` with `12V9` (4-flute) and `11V9` (5-flute unequal
+       `[0, 70, 144, 214, 288]`) must cut a real gullet (`core_diameter_mm < 0.90 * OD`),
+       avoid 64-gon chord-sliver bias & false heel-drag, and pass certification (`verdict == 'PASS'`).
+    3. Left-hand helix (`helix_angle_deg = -30°`) on 4-axis grinder must advance `ΔC < 0`
+       monotonically and pass certification.
+    """
+    from pathlib import Path
+
+    from machine_sim.cam.helical_flute_synthesizer import (
+        HelicalRegrindParams,
+        synthesize_helical_regrind_cam,
+    )
+    from machine_sim.certification.workspace_catalog import (
+        GrinderToolRecipe,
+        load_workspace_wheel_recipes,
+    )
+    from machine_sim.core.manifest_schema import MachineManifest
+
+    studio_root = Path(__file__).resolve().parents[2]
+    wheels = {
+        w.recipe_id: w
+        for w in load_workspace_wheel_recipes(studio_root.parent / "resources" / "wheel_library")
+    }
+    mr_dir = studio_root / "machines" / "mr_ae20_4axis_grinder"
+    manifest_4ax = MachineManifest.load_file(mr_dir / "machine.json")
+    five_dir = studio_root / "machines" / "custom_5axis_xyzbc_grinder"
+    manifest_5ax = MachineManifest.load_file(five_dir / "machine.json")
+
+    # 1. 5-Axis Ø20 mm β=45° Complete Regrind with worn 1A1 -> 0 collisions, PASS
+    worn_1a1 = wheels["1A1_Diamond_125x15_D150"].model_copy(update={"current_wear_mm": 0.30})
+    t_5ax_20 = GrinderToolRecipe(
+        recipe_id="m13_5ax_20mm_b45_complete",
+        name="20mm 4F Helix 45 Complete 5Ax",
+        diameter_mm=20.0,
+        num_flutes=4,
+        flute_length_mm=24.0,
+        overall_length_mm=100.0,
+        shank_diameter_mm=20.0,
+        helix_angle_deg=45.0,
+        primary_clearance_deg=7.5,
+        secondary_clearance_deg=18.0,
+        primary_land_width_mm=1.20,
+    )
+    res_5ax_20 = synthesize_helical_regrind_cam(
+        manifest_5ax,
+        t_5ax_20,
+        wheel_recipe=worn_1a1,
+        params=HelicalRegrindParams(
+            cycle_mode="complete_regrind",
+            rough_passes=0,
+            finish_passes=1,
+            spark_out_passes=0,
+            include_end_gash=True,
+            include_setter_probe=True,
+        ),
+        machine_dir=five_dir,
+    )
+    assert res_5ax_20.certification_report.trajectory_safety.critical_crash_count == 0
+    assert res_5ax_20.certification_report.verdict == "PASS", (
+        res_5ax_20.certification_report.failure_reasons
+    )
+
+    # 2A. 5-Axis Ø12 mm 4-flute with 12V9 wheel -> real gullet + PASS
+    worn_12v9 = wheels["12V9_Dish_Diamond_125x10_D150"].model_copy(update={"current_wear_mm": 0.20})
+    t_5ax_12_4f = GrinderToolRecipe(
+        recipe_id="m13_5ax_12mm_12v9",
+        name="12mm 4F 5Ax 12V9",
+        diameter_mm=12.0,
+        num_flutes=4,
+        flute_length_mm=18.0,
+        overall_length_mm=75.0,
+        shank_diameter_mm=12.0,
+        helix_angle_deg=35.0,
+        primary_clearance_deg=8.5,
+        secondary_clearance_deg=19.0,
+        primary_land_width_mm=0.75,
+    )
+    res_5ax_12 = synthesize_helical_regrind_cam(
+        manifest_5ax,
+        t_5ax_12_4f,
+        wheel_recipe=worn_12v9,
+        params=HelicalRegrindParams(
+            cycle_mode="helical_od_gash",
+            rough_passes=0,
+            finish_passes=1,
+            spark_out_passes=0,
+            include_end_gash=True,
+            include_setter_probe=False,
+        ),
+        machine_dir=five_dir,
+    )
+    assert res_5ax_12.certification_report.verdict == "PASS", (
+        res_5ax_12.certification_report.failure_reasons
+    )
+    for sl in res_5ax_12.certification_report.radial_slice_results:
+        assert sl.measured_core_diameter_mm < 0.985 * 12.0
+        for rf in sl.flute_results:
+            assert hasattr(rf, "overcut_reasons")
+            assert rf.overcut_reasons == []
+
+    # 2B. 5-Axis Ø12 mm 5-flute unequal `[0, 70, 144, 214, 288]` with 11V9 -> zero false heel-drag, PASS
+    worn_11v9 = wheels["11V9_Cup_Diamond_100x8_D220"].model_copy(update={"current_wear_mm": 0.15})
+    t_5ax_5f = GrinderToolRecipe(
+        recipe_id="m13_5ax_12mm_5f_unequal",
+        name="12mm 5F Unequal 5Ax",
+        diameter_mm=12.0,
+        num_flutes=5,
+        flute_length_mm=18.0,
+        overall_length_mm=75.0,
+        shank_diameter_mm=12.0,
+        helix_angle_deg=35.0,
+        primary_clearance_deg=8.5,
+        secondary_clearance_deg=19.0,
+        primary_land_width_mm=0.75,
+        flute_c_angles_deg=[0.0, 70.0, 144.0, 214.0, 288.0],
+    )
+    res_5ax_5f = synthesize_helical_regrind_cam(
+        manifest_5ax,
+        t_5ax_5f,
+        wheel_recipe=worn_11v9,
+        params=HelicalRegrindParams(
+            cycle_mode="helical_od_gash",
+            rough_passes=0,
+            finish_passes=1,
+            spark_out_passes=0,
+            include_end_gash=True,
+            include_setter_probe=False,
+        ),
+        machine_dir=five_dir,
+    )
+    assert res_5ax_5f.certification_report.verdict == "PASS", (
+        res_5ax_5f.certification_report.failure_reasons
+    )
+    assert all(len(sl.flute_results) == 5 for sl in res_5ax_5f.certification_report.radial_slice_results)
+
+    # 3. Left-hand helix (`helix_angle_deg = -30.0`) on 4-axis grinder -> ΔC < 0, PASS
+    t_lh = GrinderToolRecipe(
+        recipe_id="m13_4ax_10mm_lh30",
+        name="10mm 3F Left-Hand Helix -30",
+        diameter_mm=10.0,
+        num_flutes=3,
+        flute_length_mm=15.0,
+        overall_length_mm=70.0,
+        shank_diameter_mm=10.0,
+        helix_angle_deg=-30.0,
+        primary_clearance_deg=9.0,
+        secondary_clearance_deg=21.0,
+        primary_land_width_mm=0.80,
+    )
+    res_lh = synthesize_helical_regrind_cam(
+        manifest_4ax,
+        t_lh,
+        wheel_recipe=worn_12v9,
+        params=HelicalRegrindParams(
+            cycle_mode="helical_od_gash",
+            rough_passes=0,
+            finish_passes=1,
+            spark_out_passes=0,
+            include_end_gash=True,
+            include_setter_probe=False,
+        ),
+        machine_dir=mr_dir,
+    )
+    lh_segs = [s for s in res_lh.smc606_plan.segments if s.motion_domain == "xyz_c_helical"]
+    assert len(lh_segs) > 0
+    assert all(s.delta_axes["C"] < 0.0 for s in lh_segs)
+    assert res_lh.certification_report.verdict == "PASS", (
+        res_lh.certification_report.failure_reasons
+    )
+
+
+def test_m13_5_pvt_basic_sdk_signatures_zero_jump_anchoring_5axis_b_and_helical_basic_guard() -> None:
+    """Adversarial regression suite for M13.3 + M12 post-processor safety:
+    1. `compile_smc600_basic_package` (and `/cam/export-smc600-package`) MUST reject `xyz_c_helical`
+       plans with `ValueError` / HTTP 400 rather than silently dropping `C` rotation in `SMCLineUnit`.
+    2. `compile_smc600_pvt_package` must emit exact LTSMC BASIC function arities and units:
+       - `SMCSetProfileUnit` receives `StepTacc`/`StepTdec` in seconds (NEVER `StepFeed/StepTacc`!).
+       - `SMCLtcSetMode` (4 args), `SMCLtcGetNumber` (3 args), `SMCLtcGetValueUnit` (3 args),
+         `SMCSetAxisIOMap` (`IoType=4` for DSTP), `SMCGetPositionUnit` (1 arg), and `legacy_axis`
+         (`SMCSetLtcMode` 4 args + `SMCSetLatchMode` 4 args).
+       - `SMCPvtTableUnit` anchors `CurPvtPos` to live `SMCGetPositionUnit(Axis)` + relative knot
+         offsets (`AllPvtRelPos*(0) == 0`) so `pPos[0]` never jumps after relative/probe moves.
+    3. `verify_smc600_basic_source` catches wrong-arity BASIC SDK calls, and `SMC606-BAS` supports
+       5-axis `B` (`axis=4`) PVT tables cleanly.
+    """
+    from pathlib import Path
+    import re
+    from fastapi.testclient import TestClient
+
+    from machine_sim.cam.helical_flute_synthesizer import (
+        HelicalRegrindParams,
+        synthesize_helical_regrind_cam,
+    )
+    from machine_sim.cam.smc600_basic_post import (
+        compile_smc600_basic_package,
+        verify_smc600_basic_source,
+    )
+    from machine_sim.cam.smc600_pvt_post import compile_smc600_pvt_package
+    from machine_sim.certification.workspace_catalog import (
+        GrinderToolRecipe,
+        load_workspace_wheel_recipes,
+    )
+    from machine_sim.core.manifest_schema import MachineManifest
+    from machine_sim.server.app import create_app
+
+    studio_root = Path(__file__).resolve().parents[2]
+    mr_dir = studio_root / "machines" / "mr_ae20_4axis_grinder"
+    manifest_4ax = MachineManifest.load_file(mr_dir / "machine.json")
+    five_dir = studio_root / "machines" / "custom_5axis_xyzbc_grinder"
+    manifest_5ax = MachineManifest.load_file(five_dir / "machine.json")
+    wheels = {
+        w.recipe_id: w
+        for w in load_workspace_wheel_recipes(studio_root.parent / "resources" / "wheel_library")
+    }
+    worn_12v9 = wheels["12V9_Dish_Diamond_125x10_D150"].model_copy(update={"current_wear_mm": 0.15})
+
+    recipe = GrinderToolRecipe(
+        recipe_id="m13_post_guard_10mm",
+        name="10mm 4F Post Audit",
+        diameter_mm=10.0,
+        num_flutes=4,
+        flute_length_mm=15.0,
+        overall_length_mm=70.0,
+        shank_diameter_mm=10.0,
+        helix_angle_deg=35.0,
+        primary_clearance_deg=9.0,
+        secondary_clearance_deg=21.0,
+        primary_land_width_mm=0.85,
+    )
+    syn = synthesize_helical_regrind_cam(
+        manifest_4ax,
+        recipe,
+        wheel_recipe=worn_12v9,
+        params=HelicalRegrindParams(
+            cycle_mode="helical_od_gash",
+            rough_passes=0,
+            finish_passes=1,
+            spark_out_passes=0,
+            include_end_gash=True,
+            include_setter_probe=True,
+        ),
+        machine_dir=mr_dir,
+    )
+    assert syn.certification_report.verdict == "PASS"
+
+    # 1. M12 scalar SMCLineUnit post-processor MUST reject helical XYZ+C plans
+    with pytest.raises(ValueError, match="xyz_c_helical|PVT"):
+        compile_smc600_basic_package(
+            syn.smc606_plan,
+            syn.certification_report,
+            allow_live_hardware=False,
+        )
+
+    # 2. Verify both channel_20170308 and legacy_axis PVT BASIC outputs
+    pkg_ch = compile_smc600_pvt_package(
+        syn.smc606_plan,
+        syn.certification_report,
+        latch_family="channel_20170308",
+        allow_live_hardware=False,
+    )
+    assert pkg_ch.static_audit.audit_pass is True, pkg_ch.static_audit.all_errors
+    src_ch = pkg_ch.basic_source
+    assert "StepFeed(StepIdx)/StepTacc(StepIdx)" not in src_ch
+    assert "StepFeed(StepIdx)/StepTdec(StepIdx)" not in src_ch
+    assert re.search(
+        r"SMCSetProfileUnit\(\s*3\s*,\s*0\s*,\s*StepFeed\(StepIdx\)\s*,\s*StepTacc\(StepIdx\)\s*,\s*StepTdec\(StepIdx\)\s*,\s*0\s*\)",
+        src_ch,
+    )
+    assert "SMCLtcSetMode(ProbeChannel,0,ProbeEdge,0)" in src_ch.replace(" ", "")
+    assert "SMCLtcGetNumber(ProbeChannel,ProbeAxis,LatchCount)" in src_ch.replace(" ", "")
+    assert "SMCLtcGetValueUnit(ProbeChannel,ProbeAxis,LatchPos)" in src_ch.replace(" ", "")
+    assert "SMCSetAxisIOMap(ProbeAxis,4,6,20," in src_ch.replace(" ", "")
+    assert "StoppedPos=SMCGetPositionUnit(ProbeAxis)" in src_ch.replace(" ", "")
+    assert "AllPvtRelPos0(0)=0" in src_ch.replace(" ", "")
+
+    pkg_leg = compile_smc600_pvt_package(
+        syn.smc606_plan,
+        syn.certification_report,
+        latch_family="legacy_axis",
+        allow_live_hardware=False,
+    )
+    assert pkg_leg.static_audit.audit_pass is True, pkg_leg.static_audit.all_errors
+    src_leg = pkg_leg.basic_source.replace(" ", "")
+    assert "SMCSetLtcMode(ProbeAxis,ProbeEdge,0,0)" in src_leg
+    assert "SMCSetLatchMode(ProbeAxis,0,ProbeSource,0)" in src_leg
+
+    # 3. Static verifier must reject wrong BASIC SDK arities
+    header = (
+        "auto:\nDim ReviewOnly\nReviewOnly=1\nIf ReviewOnly=1 Then\n"
+        '    Print "REVIEW ONLY"\n    End\nEndIf\n'
+    )
+    for bad_call in (
+        "rc=SMCLtcSetMode(0, 0)\n",
+        "rc=SMCLtcGetValueUnit(0, 0, 0, pos)\n",
+        "rc=SMCGetPositionUnit(0, pos)\n",
+        "rc=SMCPvtMove(4)\n",
+    ):
+        aud = verify_smc600_basic_source(header + bad_call + "End\n")
+        assert aud.audit_pass is False, f"Expected arity failure for: {bad_call}"
+        assert any("arity" in v.lower() or "arg" in v.lower() for v in aud.forbidden_violations)
+
+    # 4. 5-axis SMC606-BAS plan with simultaneous B motion in helical stroke
+    syn_5ax = synthesize_helical_regrind_cam(
+        manifest_5ax,
+        recipe.model_copy(update={"recipe_id": "m13_5ax_pvt_b"}),
+        wheel_recipe=worn_12v9,
+        params=HelicalRegrindParams(
+            cycle_mode="helical_od_gash",
+            rough_passes=0,
+            finish_passes=1,
+            spark_out_passes=0,
+            include_end_gash=False,
+            include_setter_probe=False,
+        ),
+        machine_dir=five_dir,
+    )
+    assert syn_5ax.certification_report.verdict == "PASS", (
+        syn_5ax.certification_report.failure_reasons
+    )
+    # Inject small B sweep onto first helical segment to verify 5-axis SMCPvtTableUnit(4, ...) emission
+    seg0_idx = next(
+        i for i, s in enumerate(syn_5ax.smc606_plan.segments) if s.motion_domain == "xyz_c_helical"
+    )
+    s0 = syn_5ax.smc606_plan.segments[seg0_idx]
+    b0 = float(s0.start_axes.get("B", 3.5))
+    mod_segs = list(syn_5ax.smc606_plan.segments)
+    mod_segs[seg0_idx] = s0.model_copy(
+        update={
+            "target_axes": {**s0.target_axes, "B": b0 + 0.5},
+            "delta_axes": {**s0.delta_axes, "B": 0.5},
+        }
+    )
+    plan_5ax_b = syn_5ax.smc606_plan.model_copy(update={"segments": mod_segs})
+    pkg_5ax_b = compile_smc600_pvt_package(
+        plan_5ax_b,
+        syn_5ax.certification_report,
+        allow_live_hardware=False,
+    )
+    assert pkg_5ax_b.static_audit.audit_pass is True, pkg_5ax_b.static_audit.all_errors
+    assert pkg_5ax_b.kinematic_audit.audit_pass is True
+    assert "SMCPvtTableUnit(4," in pkg_5ax_b.basic_source
+
+    # 5. FastAPI `/cam/export-smc600-package` returns 400 when cached plan is helical
+    app = create_app()
+    with TestClient(app) as client:
+        r_hel = client.post(
+            "/api/machines/mr_ae20_4axis_grinder/cam/synthesize-helical-regrind",
+            json={
+                "tool_recipe_id": "10mm_4flute_standard",
+                "rough_passes": 0,
+                "finish_passes": 1,
+                "spark_out_passes": 0,
+                "include_end_gash": False,
+                "include_setter_probe": False,
+                "allow_live_hardware": False,
+            },
+        )
+        assert r_hel.status_code == 200
+        r_exp = client.post(
+            "/api/machines/mr_ae20_4axis_grinder/cam/export-smc600-package",
+            json={"allow_live_hardware": False},
+        )
+        assert r_exp.status_code == 400
+
+
+

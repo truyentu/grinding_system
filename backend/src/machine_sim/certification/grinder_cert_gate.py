@@ -90,7 +90,7 @@ class CertificationTargets(BaseModel):
     radial_z_slices_mm: List[float] = Field(default_factory=list)
     radial_flute_c_at_z_start_deg: List[float] = Field(default_factory=list)
     radial_z_start_mm: float = Field(default=7.0, ge=0.0)
-    radial_helix_angle_deg: Optional[float] = Field(default=None, ge=0.0, lt=85.0)
+    radial_helix_angle_deg: Optional[float] = Field(default=None, gt=-85.0, lt=85.0)
     radial_workhead_top_azimuth_deg: float = Field(default=180.0)
     target_outer_diameter_mm: Optional[float] = Field(default=None, gt=0.0)
     od_tol_mm: float = Field(default=0.08, gt=0.0)
@@ -209,6 +209,7 @@ class RadialFluteSliceResult(BaseModel):
     undercut_detected: bool
     overcut_detected: bool = False
     undercut_reasons: List[str] = Field(default_factory=list)
+    overcut_reasons: List[str] = Field(default_factory=list)
     facets: List[Dict[str, Any]] = Field(default_factory=list)
     profile_2d: List[List[float]] = Field(default_factory=list)
     slice_plane: Dict[str, Any] = Field(default_factory=dict)
@@ -727,6 +728,14 @@ def evaluate_radial_slices_for_plugin(
         else float(resolved_targets.target_land_width_mm)
     )
 
+    if len(c_start_list) <= 1:
+        min_pitch_deg = 180.0
+    else:
+        rems_p = sorted((float(c) % 360.0) for c in c_start_list)
+        gaps_p = [rems_p[i + 1] - rems_p[i] for i in range(len(rems_p) - 1)]
+        gaps_p.append(360.0 - rems_p[-1] + rems_p[0])
+        min_pitch_deg = max(25.0, min(gaps_p))
+
     out_slices: List[RadialSliceCertificationSummary] = []
     for z_sl in z_slices:
         dc_slice = (
@@ -745,7 +754,8 @@ def evaluate_radial_slices_for_plugin(
                     "flute_angle_deg": theta_deg,
                     "nominal_diameter_mm": tgt_od,
                     "min_land_width_mm": resolved_targets.min_od_land_width_mm,
-                    "od_tol_mm": resolved_targets.od_tol_mm,
+                    "max_od_overcut_mm": resolved_targets.od_tol_mm,
+                    "pitch_span_deg": min_pitch_deg,
                 }
             )
             m_od = float(met.get("measured_outer_diameter_mm", 0.0))
@@ -756,6 +766,7 @@ def evaluate_radial_slices_for_plugin(
             undercut = bool(met.get("undercut_detected", False))
             overcut = bool(met.get("overcut_detected", False))
             u_reasons = [str(r) for r in met.get("undercut_reasons", [])]
+            o_reasons = [str(r) for r in met.get("overcut_reasons", [])]
 
             measured_ods.append(m_od)
             measured_cores.append(m_core)
@@ -820,6 +831,7 @@ def evaluate_radial_slices_for_plugin(
                     undercut_detected=undercut,
                     overcut_detected=overcut,
                     undercut_reasons=u_reasons,
+                    overcut_reasons=o_reasons,
                     facets=list(met.get("facets", [])),
                     profile_2d=list(met.get("profile_2d", [])),
                     slice_plane=dict(met.get("slice_plane", {})),
