@@ -1340,3 +1340,97 @@ export interface GrinderCertificationRunRequestDTO {
   sync_to_session?: boolean;
   allow_live_hardware?: false;
 }
+
+// ---------------------------------------------------------------------------
+// M11 Parametric End-Face Grinder CAM Synthesizer & SMC604/606 DTOs
+// ---------------------------------------------------------------------------
+
+export const CAM_SYNTHESIS_ARTIFACT_KINDS = [
+  "nc",
+  "smc606",
+  "json",
+  "markdown",
+  "stl",
+] as const;
+export type CamSynthesisArtifactKind =
+  (typeof CAM_SYNTHESIS_ARTIFACT_KINDS)[number];
+
+export interface EndfaceCamParamsDTO {
+  rough_stock_mm: number;
+  rough_passes: number;
+  finish_passes: number;
+  spark_out_passes: number;
+  cut_feed_mm_min: number;
+  plunge_feed_mm_min: number;
+  safe_retract_mm: number;
+  include_setter_probe: boolean;
+  [key: string]: unknown;
+}
+
+export interface Smc606MotionSegmentDTO {
+  segment_index: number;
+  phase: string;
+  motion_domain: "stationary" | "xyz_linear_mm" | "rotary_deg";
+  flute_index?: number | null;
+  facet_kind?: "primary" | "secondary" | null;
+  pass_index?: number | null;
+  start_axes: Record<string, number>;
+  target_axes: Record<string, number>;
+  delta_axes: Record<string, number>;
+  distance_mm: number;
+  rotary_span_deg: number;
+  segment_time_s: number;
+  spindle_on: boolean;
+  is_rapid: boolean;
+  arm_probe: boolean;
+  latch_mode?: "single_shot_in20" | null;
+  gcode_line?: number | null;
+  [key: string]: unknown;
+}
+
+export interface Smc606MotionPlanDTO {
+  schema_version: string;
+  controller_family: "SMC604-BAS" | "SMC606-BAS";
+  machine_id: string;
+  program_name: string;
+  allow_live_hardware: false;
+  latch_mode: "single_shot_in20";
+  feed_metric_policy: "per_domain_no_mixed_mm_deg";
+  c0_datum_deg: number;
+  unwrapped_flute_c_deg: number[];
+  total_segments: number;
+  total_cycle_time_s: number;
+  segments: Smc606MotionSegmentDTO[];
+  [key: string]: unknown;
+}
+
+export interface GrinderCamSynthesizeRequestDTO {
+  program_name?: string | null;
+  tool_recipe_id?: string | null;
+  tool_recipe?: Record<string, unknown> | null;
+  flute_c_angles_deg?: number[] | null;
+  c0_datum_deg?: number | null;
+  wheel_recipe_id?: string | null;
+  wheel_wear_mm?: number | null;
+  rough_stock_mm?: number;
+  rough_passes?: number;
+  finish_passes?: number;
+  spark_out_passes?: number;
+  cut_feed_mm_min?: number;
+  plunge_feed_mm_min?: number | null;
+  safe_retract_mm?: number;
+  include_setter_probe?: boolean;
+  targets?: Partial<CertificationTargetsDTO> | null;
+  max_steps_per_block?: number;
+  sync_to_session?: boolean;
+  run_sil_verification?: boolean;
+  allow_live_hardware?: false;
+}
+
+export interface GrinderCamSynthesizeResponseDTO
+  extends GrinderCertificationReportDTO {
+  gcode_text: string;
+  smc606_plan: Smc606MotionPlanDTO;
+  synthesis_params: EndfaceCamParamsDTO;
+  sil_report?: Record<string, unknown>;
+}

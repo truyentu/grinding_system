@@ -101,7 +101,14 @@ class GrinderToolRecipe(BaseModel):
         if self.stickout_mm is None:
             eff_len = self.effective_length_mm
             self.stickout_mm = round(
-                min(eff_len, max(self.flute_length_mm + 10.0, min(eff_len * 0.5, 35.0))),
+                min(
+                    eff_len,
+                    max(
+                        self.flute_length_mm + 10.0,
+                        eff_len - 44.0,
+                        min(eff_len * 0.5, 35.0),
+                    ),
+                ),
                 4,
             )
         return self

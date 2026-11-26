@@ -7,6 +7,7 @@ import type {
   MetrologyReportDTO,
 } from "../types/sim.ts";
 import {
+  buildCamSynthesisArtifactUrl,
   buildCertificationArtifactUrl,
   formatSignedDelta,
 } from "../utils/certificationHelpers.ts";
@@ -24,6 +25,7 @@ export interface MetrologyPanelProps {
   onInspectMetrology: (query: MetrologyQueryDTO) => void;
   onResetStock: () => void;
   certificationReport?: GrinderCertificationReportDTO | null;
+  hasSynthesizedCam?: boolean;
   selectedFluteIndex?: number;
   certifying?: boolean;
   onCertifyActiveCam?: () => void;
@@ -53,6 +55,7 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
   onInspectMetrology,
   onResetStock,
   certificationReport = null,
+  hasSynthesizedCam = false,
   selectedFluteIndex = 1,
   certifying = false,
   onCertifyActiveCam,
@@ -361,9 +364,53 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
               </div>
             )}
 
-            {/* 1-Click Artifact Downloads (.cert.json / .cert.md / _ground.stl) */}
+            {/* 1-Click Artifact Downloads (.nc / .smc606.json / .cert.json / .cert.md / _ground.stl) */}
             {machineId && (
-              <div style={{ display: "flex", gap: 5 }}>
+              <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                <a
+                  href={buildCamSynthesisArtifactUrl(machineId, "nc")}
+                  download
+                  style={{
+                    flex: 1,
+                    minWidth: 48,
+                    textAlign: "center",
+                    textDecoration: "none",
+                    padding: "4px 5px",
+                    borderRadius: 4,
+                    background: "#0f172a",
+                    border: "1px solid #334155",
+                    color: "#38bdf8",
+                    fontSize: 10,
+                    fontWeight: 600,
+                    fontFamily:
+                      "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  }}
+                >
+                  .nc
+                </a>
+                {hasSynthesizedCam && (
+                  <a
+                    href={buildCamSynthesisArtifactUrl(machineId, "smc606")}
+                    download
+                    style={{
+                      flex: 1,
+                      minWidth: 74,
+                      textAlign: "center",
+                      textDecoration: "none",
+                      padding: "4px 5px",
+                      borderRadius: 4,
+                      background: "#0f172a",
+                      border: "1px solid #334155",
+                      color: "#c084fc",
+                      fontSize: 10,
+                      fontWeight: 600,
+                      fontFamily:
+                        "ui-monospace, SFMono-Regular, Menlo, monospace",
+                    }}
+                  >
+                    .smc606.json
+                  </a>
+                )}
                 <a
                   href={buildCertificationArtifactUrl(machineId, "json")}
                   download

@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet("M0", "M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9", "M10", "All")]
+    [ValidateSet("M0", "M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9", "M10", "M11", "All")]
     [string]$Milestone = "M0",
     [string]$StudioRoot = "",
     [switch]$CheckGitCleanOutsideStudio
@@ -244,7 +244,8 @@ function Test-OutsideStudioWorkspaceClean {
                 Where-Object {
                     $_.Name -like "*.cert.json" -or
                     $_.Name -like "*.cert.md" -or
-                    $_.Name -like "*_ground.stl"
+                    $_.Name -like "*_ground.stl" -or
+                    $_.Name -like "*.smc606.json"
                 }
             )
             if ($leaked.Count -gt 0) {
@@ -789,6 +790,58 @@ function Test-GateM10 {
     }
 }
 
+function Test-GateM11 {
+    Write-Host "`n=== Gate Check: M11 (Parametric End-Face Grinder CAM Synthesizer & SMC604/606 Closed-Loop SIL) ===" -ForegroundColor Cyan
+    $required = @(
+        "docs\plans\M11-PARAMETRIC-ENDFACE-CAM-AND-SMC606-SIL-PLAN.md",
+        "backend\src\machine_sim\cam\__init__.py",
+        "backend\src\machine_sim\cam\endface_synthesizer.py",
+        "backend\src\machine_sim\cam\smc606_sil_runner.py",
+        "backend\tests\test_m11_endface_cam_and_smc606_sil.py",
+        "frontend\tests\m11CamSynthesizerUx.test.ts"
+    )
+    $allPresent = $true
+    foreach ($f in $required) {
+        if ($null -eq (Assert-NonEmptyFile -RelativePath $f)) { $allPresent = $false }
+    }
+
+    $studioGitDir = Join-Path $StudioRoot ".git"
+    if (Test-Path -LiteralPath $studioGitDir -PathType Container) {
+        $gitCmd = Get-Command "git" -ErrorAction SilentlyContinue
+        if ($null -ne $gitCmd) {
+            $tagCommit = (& git -C $StudioRoot rev-parse -q --verify "refs/tags/v1.1.0-hardened^{commit}" 2>$null)
+            if ($LASTEXITCODE -eq 0 -and (-not [string]::IsNullOrWhiteSpace([string]$tagCommit))) {
+                $shortHash = ([string]$tagCommit).Trim().Substring(0, 7)
+                if ($shortHash -eq "4534a66") {
+                    Add-Pass "Git baseline tag 'v1.1.0-hardened' intact at 4534a66"
+                } else {
+                    Add-Fail "Git baseline tag 'v1.1.0-hardened' drifted from 4534a66 to $shortHash"
+                }
+                $frozenDiff = @(& git -C $StudioRoot diff --name-only "v1.1.0-hardened" -- "docs/contracts" "backend/src/machine_sim/core" 2>$null)
+                $nonEmptyDiff = @($frozenDiff | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+                if ($nonEmptyDiff.Count -eq 0) {
+                    Add-Pass "Frozen v1.1 contracts and core/*.py 100% unmodified since v1.1.0-hardened"
+                } else {
+                    Add-Fail "Frozen v1.1 contracts or core/*.py modified: $($nonEmptyDiff[0])"
+                }
+            } else {
+                Add-Fail "Git baseline tag 'v1.1.0-hardened' missing inside machine_sim_studio/.git"
+            }
+        }
+    }
+
+    if ($Milestone -eq "M11" -and $CheckGitCleanOutsideStudio) {
+        Test-GitBoundaryClean
+    } else {
+        Test-OutsideStudioWorkspaceClean
+    }
+
+    if ($allPresent) {
+        Invoke-BackendPytest -TestSelector "tests" -Label "M11 Parametric End-Face CAM & SMC606 SIL"
+        Invoke-FrontendBuild
+    }
+}
+
 switch ($Milestone) {
     "M0" { Test-GateM0 }
     "M1" { Test-GateM1 }
@@ -801,6 +854,7 @@ switch ($Milestone) {
     "M8" { Test-GateM8 }
     "M9" { Test-GateM9 }
     "M10" { Test-GateM10 }
+    "M11" { Test-GateM11 }
     "All" {
         Test-GateM0
         Test-GateM1
@@ -813,6 +867,7 @@ switch ($Milestone) {
         Test-GateM8
         Test-GateM9
         Test-GateM10
+        Test-GateM11
     }
 }
 

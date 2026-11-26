@@ -6,6 +6,8 @@ import type {
   GcodeCompileResponseDTO,
   GcodeDialect,
   GcodeLineMapDTO,
+  GrinderCamSynthesizeRequestDTO,
+  GrinderCamSynthesizeResponseDTO,
   GrinderCertificationReportDTO,
   GrinderCertificationRunRequestDTO,
   GrinderToolRecipeDTO,
@@ -21,6 +23,7 @@ import {
   buildTargetsFromRecipe,
   detectPitchMode,
   formatFluteAnglesCsv,
+  normalizeEndfaceSynthesisInputs,
   parseFluteAnglesCsv,
 } from "../utils/certificationHelpers.ts";
 import {
@@ -45,9 +48,13 @@ export interface GcodeDebuggerPanelProps {
   onStepFrame: (frameIndex: number) => void;
   onProgramLoaded?: () => void;
   certifying?: boolean;
+  synthesizing?: boolean;
   onRunCertification?: (
     req: GrinderCertificationRunRequestDTO,
   ) => Promise<GrinderCertificationReportDTO | null>;
+  onSynthesizeCam?: (
+    req: GrinderCamSynthesizeRequestDTO,
+  ) => Promise<GrinderCamSynthesizeResponseDTO | null>;
   onRegisterQuickCertify?: (trigger: (() => Promise<void>) | null) => void;
 }
 
@@ -167,7 +174,9 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
   onStepFrame,
   onProgramLoaded,
   certifying = false,
+  synthesizing = false,
   onRunCertification,
+  onSynthesizeCam,
   onRegisterQuickCertify,
 }) => {
   const defaultExpanded =
@@ -203,6 +212,9 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
   const [certDatumMode, setCertDatumMode] = useState<CertificationDatumMode>(
     "auto_probe_and_touch_off",
   );
+  const [roughPassesInput, setRoughPassesInput] = useState<string>("2");
+  const [finishPassesInput, setFinishPassesInput] = useState<string>("1");
+  const [cutFeedInput, setCutFeedInput] = useState<string>("240");
 
   const [compileResult, setCompileResult] =
     useState<GcodeCompileResponseDTO | null>(null);
@@ -713,6 +725,113 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
     parsedFluteAngles,
     programName,
     selectedSample,
+    selectedToolRecipeId,
+    selectedWheelRecipeId,
+    targetLandInput,
+    targetPrimaryInput,
+    targetSecondaryInput,
+    wsTools,
+  ]);
+
+  const handleSynthesizeAndCertifyCam = useCallback(async () => {
+    if (!onSynthesizeCam) return;
+    if (!parsedFluteAngles.valid) {
+      setErrorText(parsedFluteAngles.error ?? "Invalid flute C angles.");
+      return;
+    }
+
+    const matchedRecipe = wsTools.find(
+      (t) => t.recipe_id === selectedToolRecipeId,
+    );
+    const primVal = parseFloat(targetPrimaryInput);
+    const secTrimmed = targetSecondaryInput.trim();
+    const secVal = secTrimmed.length > 0 ? parseFloat(secTrimmed) : null;
+    const landVal = parseFloat(targetLandInput);
+
+    const baseTargets = matchedRecipe
+      ? buildTargetsFromRecipe(matchedRecipe)
+      : {
+          target_primary_clearance_deg: 8.0,
+          primary_tol_deg: 0.5,
+          target_secondary_clearance_deg: 20.0,
+          secondary_tol_deg: 0.8,
+          target_land_width_mm: 1.0,
+          land_tol_mm: 0.15,
+          min_land_width_mm: 0.3,
+          max_apex_drop_mm: 0.25,
+        };
+
+    const targetsPayload = {
+      ...baseTargets,
+      target_primary_clearance_deg:
+        Number.isFinite(primVal) && primVal > 0
+          ? primVal
+          : baseTargets.target_primary_clearance_deg,
+      target_secondary_clearance_deg:
+        secVal === null
+          ? null
+          : Number.isFinite(secVal) && secVal > 0
+            ? secVal
+            : baseTargets.target_secondary_clearance_deg,
+      target_land_width_mm:
+        Number.isFinite(landVal) && landVal > 0
+          ? landVal
+          : baseTargets.target_land_width_mm,
+    };
+
+    const tech = normalizeEndfaceSynthesisInputs({
+      roughPassesRaw: roughPassesInput,
+      finishPassesRaw: finishPassesInput,
+      cutFeedRaw: cutFeedInput,
+    });
+
+    const reqPayload: GrinderCamSynthesizeRequestDTO = {
+      program_name: `m11_${machineId}_${selectedToolRecipeId || "endmill"}.nc`,
+      tool_recipe_id: selectedToolRecipeId || "10mm_4flute_standard",
+      flute_c_angles_deg:
+        parsedFluteAngles.angles.length > 0 ? parsedFluteAngles.angles : null,
+      c0_datum_deg: parseFiniteOrZero(c0DatumInput),
+      wheel_recipe_id: selectedWheelRecipeId || null,
+      rough_stock_mm: tech.rough_stock_mm,
+      rough_passes: tech.rough_passes,
+      finish_passes: tech.finish_passes,
+      spark_out_passes: tech.spark_out_passes,
+      cut_feed_mm_min: tech.cut_feed_mm_min,
+      plunge_feed_mm_min: tech.plunge_feed_mm_min,
+      safe_retract_mm: tech.safe_retract_mm,
+      include_setter_probe: true,
+      targets: targetsPayload,
+      max_steps_per_block: 4,
+      sync_to_session: true,
+      allow_live_hardware: false,
+    };
+
+    setErrorText(null);
+    setStatusMessage(null);
+    const resp = await onSynthesizeCam(reqPayload);
+    if (!resp) return;
+
+    setProgramName(resp.program_name);
+    setGcodeText(resp.gcode_text);
+    setCertDatumMode("raw_wcs");
+    setG54X("0");
+    setG54Y("0");
+    setG54Z("0");
+    if (resp.compile_result) {
+      setCompileResult(resp.compile_result);
+      setViewMode("debugger");
+    }
+    setStatusMessage(
+      `[${resp.verdict}] Synthesized ${resp.program_name} · ${resp.smc606_plan.controller_family} (${resp.smc606_plan.total_segments} segs, ${resp.smc606_plan.total_cycle_time_s.toFixed(1)}s)`,
+    );
+  }, [
+    c0DatumInput,
+    cutFeedInput,
+    finishPassesInput,
+    machineId,
+    onSynthesizeCam,
+    parsedFluteAngles,
+    roughPassesInput,
     selectedToolRecipeId,
     selectedWheelRecipeId,
     targetLandInput,
@@ -1390,6 +1509,130 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
                   />
                 </label>
               </div>
+
+              {onSynthesizeCam && (
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 5,
+                    paddingTop: 4,
+                    borderTop: "1px solid #1e293b",
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(3, 1fr)",
+                      gap: 6,
+                    }}
+                  >
+                    <label
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 2,
+                        fontSize: 10,
+                        color: "#94a3b8",
+                      }}
+                    >
+                      <span>Rough Passes</span>
+                      <input
+                        type="number"
+                        step="1"
+                        min="0"
+                        max="25"
+                        aria-label="Rough Passes"
+                        value={roughPassesInput}
+                        disabled={busy || certifying || synthesizing}
+                        onChange={(e) => setRoughPassesInput(e.target.value)}
+                        style={COMPACT_INPUT_STYLE}
+                      />
+                    </label>
+                    <label
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 2,
+                        fontSize: 10,
+                        color: "#94a3b8",
+                      }}
+                    >
+                      <span>Finish Passes</span>
+                      <input
+                        type="number"
+                        step="1"
+                        min="1"
+                        max="15"
+                        aria-label="Finish Passes"
+                        value={finishPassesInput}
+                        disabled={busy || certifying || synthesizing}
+                        onChange={(e) => setFinishPassesInput(e.target.value)}
+                        style={COMPACT_INPUT_STYLE}
+                      />
+                    </label>
+                    <label
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 2,
+                        fontSize: 10,
+                        color: "#94a3b8",
+                      }}
+                    >
+                      <span>Feed (mm/min)</span>
+                      <input
+                        type="number"
+                        step="10"
+                        min="10"
+                        max="5000"
+                        aria-label="Feed mm/min"
+                        value={cutFeedInput}
+                        disabled={busy || certifying || synthesizing}
+                        onChange={(e) => setCutFeedInput(e.target.value)}
+                        style={COMPACT_INPUT_STYLE}
+                      />
+                    </label>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={
+                      busy ||
+                      certifying ||
+                      synthesizing ||
+                      !parsedFluteAngles.valid
+                    }
+                    onClick={() => void handleSynthesizeAndCertifyCam()}
+                    style={{
+                      width: "100%",
+                      padding: "7px 10px",
+                      borderRadius: 6,
+                      border: "1px solid #38bdf8",
+                      background:
+                        busy ||
+                        certifying ||
+                        synthesizing ||
+                        !parsedFluteAngles.valid
+                          ? "#334155"
+                          : "#0284c7",
+                      color: "#ffffff",
+                      fontSize: 11.5,
+                      fontWeight: 700,
+                      cursor:
+                        busy || certifying || synthesizing
+                          ? "wait"
+                          : !parsedFluteAngles.valid
+                            ? "not-allowed"
+                            : "pointer",
+                    }}
+                  >
+                    {synthesizing
+                      ? "Synthesizing Multi-Pass CAM & SMC604/606..."
+                      : "Synthesize & Certify CAM (PASS)"}
+                  </button>
+                </div>
+              )}
 
               <label
                 style={{

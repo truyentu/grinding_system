@@ -1,6 +1,8 @@
 import type {
+  CamSynthesisArtifactKind,
   CertificationArtifactKind,
   CertificationTargetsDTO,
+  EndfaceCamParamsDTO,
   FluteCertificationResultDTO,
   GrinderToolRecipeDTO,
   MetrologyReportDTO,
@@ -197,7 +199,76 @@ export function fluteResultToMetrologyReport(
 
 export function buildCertificationArtifactUrl(
   machineId: string,
-  kind: CertificationArtifactKind,
+  kind: CertificationArtifactKind | CamSynthesisArtifactKind,
 ): string {
   return `/api/machines/${encodeURIComponent(machineId)}/certification/latest/${kind}`;
+}
+
+export function buildCamSynthesisArtifactUrl(
+  machineId: string,
+  kind: CamSynthesisArtifactKind,
+): string {
+  return `/api/machines/${encodeURIComponent(machineId)}/cam/latest/${kind}`;
+}
+
+export interface RawEndfaceSynthesisInputs {
+  roughPassesRaw: string;
+  finishPassesRaw: string;
+  cutFeedRaw: string;
+  sparkOutPassesRaw?: string;
+  roughStockRaw?: string;
+  safeRetractRaw?: string;
+}
+
+export function normalizeEndfaceSynthesisInputs(
+  raw: RawEndfaceSynthesisInputs,
+): EndfaceCamParamsDTO {
+  const rp = Number.parseInt(raw.roughPassesRaw, 10);
+  const rough_passes = Number.isFinite(rp)
+    ? Math.max(0, Math.min(25, rp))
+    : 2;
+
+  const fp = Number.parseInt(raw.finishPassesRaw, 10);
+  const finish_passes = Number.isFinite(fp)
+    ? Math.max(1, Math.min(15, fp))
+    : 1;
+
+  const sp =
+    raw.sparkOutPassesRaw !== undefined
+      ? Number.parseInt(raw.sparkOutPassesRaw, 10)
+      : 1;
+  const spark_out_passes = Number.isFinite(sp)
+    ? Math.max(0, Math.min(10, sp))
+    : 1;
+
+  const rs =
+    raw.roughStockRaw !== undefined ? Number.parseFloat(raw.roughStockRaw) : 0.1;
+  const rough_stock_mm =
+    Number.isFinite(rs) && rs >= 0 ? Math.min(2.0, rs) : 0.1;
+
+  const cf = Number.parseFloat(raw.cutFeedRaw);
+  const cut_feed_mm_min =
+    Number.isFinite(cf) && cf > 1.0 ? Math.min(10000, cf) : 240.0;
+  const plunge_feed_mm_min = Math.max(
+    25.0,
+    Math.round(0.5 * cut_feed_mm_min * 100) / 100,
+  );
+
+  const sr =
+    raw.safeRetractRaw !== undefined
+      ? Number.parseFloat(raw.safeRetractRaw)
+      : 12.0;
+  const safe_retract_mm =
+    Number.isFinite(sr) && sr >= 2.0 ? Math.min(80.0, sr) : 12.0;
+
+  return {
+    rough_stock_mm,
+    rough_passes,
+    finish_passes,
+    spark_out_passes,
+    cut_feed_mm_min,
+    plunge_feed_mm_min,
+    safe_retract_mm,
+    include_setter_probe: true,
+  };
 }

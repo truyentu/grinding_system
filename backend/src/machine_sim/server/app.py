@@ -57,6 +57,11 @@ from machine_sim.builder import (
     import_cad_bytes,
     import_msim_archive,
 )
+from machine_sim.cam import (
+    EndfaceCamParams,
+    run_smc606_closed_loop_sil,
+    synthesize_endface_cam,
+)
 from machine_sim.certification import (
     CertificationTargets,
     DEFAULT_WORKSPACE_TOOL_LIB_DIR,
@@ -354,16 +359,45 @@ class GrinderCertificationRunRequest(BaseModel):
     allow_live_hardware: bool = False
 
 
+class GrinderCamSynthesizeRequest(BaseModel):
+    """Request body for `POST /api/machines/{machine_id}/cam/synthesize-endface` (M11.3)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    program_name: Optional[str] = None
+    tool_recipe_id: Optional[str] = "10mm_4flute_standard"
+    tool_recipe: Optional[Dict[str, Any]] = None
+    flute_c_angles_deg: Optional[List[float]] = None
+    c0_datum_deg: Optional[float] = None
+    wheel_recipe_id: Optional[str] = None
+    wheel_wear_mm: Optional[float] = Field(default=None, ge=0.0, le=20.0)
+    rough_stock_mm: float = Field(default=0.10, ge=0.0, le=2.0)
+    rough_passes: int = Field(default=2, ge=0, le=25)
+    finish_passes: int = Field(default=1, ge=1, le=15)
+    spark_out_passes: int = Field(default=1, ge=0, le=10)
+    cut_feed_mm_min: float = Field(default=240.0, gt=1.0, le=10000.0)
+    plunge_feed_mm_min: Optional[float] = Field(default=None, gt=1.0, le=5000.0)
+    safe_retract_mm: float = Field(default=12.0, ge=2.0, le=80.0)
+    include_setter_probe: bool = True
+    targets: Optional[Dict[str, Any]] = None
+    max_steps_per_block: int = Field(default=4, ge=1, le=200)
+    sync_to_session: bool = True
+    run_sil_verification: bool = False
+    allow_live_hardware: bool = False
+
+
 @dataclass
 class _CachedCertificationArtifacts:
     program_stem: str
     json_bytes: bytes
     markdown_bytes: bytes
     stl_bytes: bytes
+    nc_bytes: bytes = b""
+    smc606_bytes: bytes = b""
 
 
 class CertificationArtifactCache:
-    """Thread-safe per-machine cache of latest `.cert.json`, `.cert.md`, and `_ground.stl`."""
+    """Thread-safe per-machine cache of latest `.nc`, `.smc606.json`, `.cert.json`, `.cert.md`, and `_ground.stl`."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -377,6 +411,8 @@ class CertificationArtifactCache:
         json_bytes: bytes,
         markdown_bytes: bytes,
         stl_bytes: bytes,
+        nc_bytes: bytes = b"",
+        smc606_bytes: bytes = b"",
     ) -> None:
         raw_stem = Path(program_name).stem or "program"
         safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_stem).strip("_") or "program"
@@ -386,6 +422,8 @@ class CertificationArtifactCache:
                 json_bytes=json_bytes,
                 markdown_bytes=markdown_bytes,
                 stl_bytes=stl_bytes,
+                nc_bytes=nc_bytes,
+                smc606_bytes=smc606_bytes,
             )
 
     def get(self, machine_id: str) -> Optional[_CachedCertificationArtifacts]:
@@ -4642,12 +4680,18 @@ def create_app(
         except (ValueError, ValidationError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+        raw_nc_bytes = (
+            bytes(gcode_source)
+            if isinstance(gcode_source, (bytes, bytearray))
+            else str(gcode_source).encode("utf-8")
+        )
         cert_artifact_cache.put(
             bundle.machine_id,
             program_name=resolved_prog_name,
             json_bytes=report.model_dump_json(indent=2).encode("utf-8"),
             markdown_bytes=md_text.encode("utf-8"),
             stl_bytes=stl_bytes,
+            nc_bytes=raw_nc_bytes,
         )
 
         if body.sync_to_session:
@@ -4715,23 +4759,252 @@ def create_app(
         payload["compile_result"] = compile_res.model_dump()
         return payload
 
-    @app.get("/api/machines/{machine_id}/certification/latest/{artifact_kind}")
-    def get_latest_certification_artifact(
+    @app.post("/api/machines/{machine_id}/cam/synthesize-endface")
+    async def post_synthesize_grinder_endface_cam(
         machine_id: str,
-        artifact_kind: str,
-    ) -> Response:
+        body: GrinderCamSynthesizeRequest,
+    ) -> Dict[str, Any]:
+        if body.allow_live_hardware:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Live hardware execution is strictly locked off "
+                    "(allow_live_hardware=False required)."
+                ),
+            )
         bundle = store.get_bundle(machine_id)
-        kind = artifact_kind.strip().lower()
-        if kind not in ("json", "markdown", "md", "stl"):
+        base_manifest = bundle.base_manifest or bundle.manifest
+        if base_manifest.machine_category != "grinder" or not any(
+            lk.id == "grinding_wheel" for lk in base_manifest.links
+        ):
             raise HTTPException(
                 status_code=400,
-                detail=f"Unsupported artifact_kind '{artifact_kind}'. Expected json, markdown, or stl.",
+                detail=f"Machine '{bundle.machine_id}' is not a grinder package",
+            )
+
+        cert_like_req = GrinderCertificationRunRequest(
+            program_name=body.program_name,
+            tool_recipe_id=body.tool_recipe_id,
+            tool_recipe=body.tool_recipe,
+            flute_c_angles_deg=body.flute_c_angles_deg,
+            c0_datum_deg=body.c0_datum_deg,
+            wheel_recipe_id=body.wheel_recipe_id,
+            targets=body.targets,
+            datum_mode="raw_wcs",
+            max_steps_per_block=body.max_steps_per_block,
+            sync_to_session=body.sync_to_session,
+            allow_live_hardware=False,
+        )
+        resolved_tool = _resolve_cert_tool_recipe(cert_like_req)
+        resolved_wheel = _resolve_cert_wheel_recipe(body.wheel_recipe_id)
+        if resolved_wheel is not None:
+            if body.wheel_wear_mm is not None:
+                resolved_wheel = resolved_wheel.model_copy(
+                    update={"current_wear_mm": float(body.wheel_wear_mm)}
+                )
+            synced = sync_workspace_wheels_to_store(resolved_wheel_lib_dir, tool_library)
+            synced_wheel_tool_ids_set.update(t.tool_id for t in synced)
+            if body.wheel_wear_mm is not None:
+                w_worn_def = wheel_recipe_to_tool_definition(resolved_wheel)
+                tool_library.upsert_tool(w_worn_def)
+                synced_wheel_tool_ids_set.add(w_worn_def.tool_id)
+
+        try:
+            base_targets = CertificationTargets.from_tool_recipe(resolved_tool).model_dump()
+            if body.targets is not None:
+                for k, v in body.targets.items():
+                    if k == "target_secondary_clearance_deg" or v is not None:
+                        base_targets[k] = v
+            resolved_targets = CertificationTargets.model_validate(base_targets)
+        except (ValidationError, ValueError, TypeError) as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid certification targets: {exc}",
+            ) from exc
+
+        plunge_feed = (
+            float(body.plunge_feed_mm_min)
+            if body.plunge_feed_mm_min is not None
+            else max(25.0, round(0.5 * float(body.cut_feed_mm_min), 3))
+        )
+        cam_params = EndfaceCamParams(
+            rough_stock_mm=body.rough_stock_mm,
+            rough_passes=body.rough_passes,
+            finish_passes=body.finish_passes,
+            spark_out_passes=body.spark_out_passes,
+            cut_feed_mm_min=body.cut_feed_mm_min,
+            plunge_feed_mm_min=plunge_feed,
+            safe_retract_mm=body.safe_retract_mm,
+            include_setter_probe=body.include_setter_probe,
+        )
+        resolved_prog_name = (
+            (body.program_name or "").strip()
+            or f"m11_{bundle.machine_id}_{resolved_tool.recipe_id}.nc"
+        )
+
+        def _exec_synthesize() -> Tuple[
+            Any,
+            Any,
+            LinkSolid,
+            Optional[ToolDefinition],
+            Optional[Any],
+        ]:
+            syn_res = synthesize_endface_cam(
+                base_manifest,
+                resolved_tool,
+                wheel_recipe=resolved_wheel,
+                params=cam_params,
+                targets=resolved_targets,
+                machine_dir=bundle.machine_dir,
+                program_name=resolved_prog_name,
+                max_steps_per_block=body.max_steps_per_block,
+                output_dir=None,
+                wheel_library_dir=resolved_wheel_lib_dir,
+            )
+            wp_solid = build_workpiece_blank_solid(
+                diameter_mm=resolved_tool.effective_diameter_mm,
+                length_mm=resolved_tool.effective_length_mm,
+                stickout_mm=resolved_tool.effective_stickout_mm,
+            )
+            wheel_def_opt = (
+                wheel_recipe_to_tool_definition(resolved_wheel)
+                if resolved_wheel is not None
+                else None
+            )
+            active_wheel_solid = (
+                build_tool_link_solid(wheel_def_opt)
+                if wheel_def_opt is not None
+                else (bundle.base_solids or bundle.solids).get("grinding_wheel")
+            )
+            compile_res_obj, _ = compile_gcode_to_frames(
+                syn_res.gcode_text,
+                base_manifest,
+                program_name=resolved_prog_name,
+                touch_off_workpiece_tip=False,
+                max_steps_per_block=body.max_steps_per_block,
+                tool_solid=active_wheel_solid,
+                workpiece_solid=wp_solid,
+            )
+            sil_rep = (
+                run_smc606_closed_loop_sil(
+                    syn_res.smc606_plan,
+                    base_manifest,
+                    tool_recipe=syn_res.certification_report.tool_recipe,
+                    wheel_recipe=resolved_wheel,
+                    targets=resolved_targets,
+                    host="127.0.0.1",
+                    allow_live_hardware=False,
+                    machine_dir=bundle.machine_dir,
+                )
+                if body.run_sil_verification
+                else None
+            )
+            return syn_res, compile_res_obj, wp_solid, wheel_def_opt, sil_rep
+
+        try:
+            syn_res, compile_res, wp_solid, wheel_def_opt, sil_rep = await asyncio.to_thread(
+                _exec_synthesize
+            )
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        report = syn_res.certification_report
+        cert_artifact_cache.put(
+            bundle.machine_id,
+            program_name=resolved_prog_name,
+            json_bytes=report.model_dump_json(indent=2).encode("utf-8"),
+            markdown_bytes=syn_res.markdown_report.encode("utf-8"),
+            stl_bytes=syn_res.stl_bytes,
+            nc_bytes=syn_res.gcode_text.encode("utf-8"),
+            smc606_bytes=syn_res.smc606_plan.model_dump_json(indent=2).encode("utf-8"),
+        )
+
+        if body.sync_to_session:
+            bundle.workpiece_solid = wp_solid
+            bundle.glb_cache.pop(WORKPIECE_ID, None)
+            if wheel_def_opt is not None:
+                tooling_manager.mount_tool_on_bundle(
+                    bundle.machine_id,
+                    tool_id=wheel_def_opt.tool_id,
+                    target_link_id="grinding_wheel",
+                )
+            program_manager.set_program(
+                bundle.machine_id,
+                compile_res.msteps_doc,
+                syn_res.frames,
+                resolved_prog_name,
+            )
+
+            fallback_probe: Optional[ProbeTriggerEvent] = None
+            if report.datum_summary.probe_events:
+                pe0 = report.datum_summary.probe_events[-1]
+                fallback_probe = ProbeTriggerEvent(
+                    sensor_id=str(pe0.get("sensor_id", "LTC0_TOOL_SETTER")),
+                    plc_input=str(pe0.get("plc_input", "IN20")),
+                    fraction_t=float(pe0.get("fraction_t", 0.5)),
+                    latched_axes={
+                        str(k): float(v)
+                        for k, v in dict(pe0.get("latched_axes", {})).items()
+                    },
+                    overtravel_mm=float(pe0.get("overtravel_mm", 0.0)),
+                    overtravel_exceeded=bool(pe0.get("overtravel_exceeded", False)),
+                    fault_code=pe0.get("fault_code"),
+                    bisection_iterations=int(pe0.get("bisection_iterations", 14)),
+                )
+
+            sessions = session_registry.sessions_for_machine(bundle.machine_id)
+            bcast_frame: Optional[Dict[str, Any]] = None
+            bcast_mesh: Optional[bytes] = None
+            for idx_s, sess in enumerate(sessions):
+                s_frame, s_mesh = await asyncio.to_thread(
+                    sess.sync_certified_run,
+                    frames=syn_res.frames,
+                    cert_plugin=syn_res.plugin,
+                    tool_recipe=report.tool_recipe,
+                    wheel_def=wheel_def_opt,
+                    workpiece_solid=wp_solid,
+                    program_name=resolved_prog_name,
+                    verdict=report.verdict,
+                    initial_axes=compile_res.msteps_doc.initial_axes or None,
+                    fallback_latch=fallback_probe,
+                )
+                if idx_s == 0:
+                    bcast_frame = s_frame
+                    bcast_mesh = s_mesh
+
+            if bcast_frame is not None:
+                await sim_subscribers.broadcast(
+                    bundle.machine_id,
+                    bcast_frame,
+                    bcast_mesh,
+                    throttle_mesh=False,
+                )
+
+        payload = report.model_dump()
+        payload["gcode_text"] = syn_res.gcode_text
+        payload["smc606_plan"] = syn_res.smc606_plan.model_dump()
+        payload["synthesis_params"] = syn_res.params.model_dump()
+        payload["compile_result"] = compile_res.model_dump()
+        if sil_rep is not None:
+            payload["sil_report"] = sil_rep.model_dump()
+        return payload
+
+    def _serve_cached_grinder_artifact(machine_id: str, artifact_kind: str) -> Response:
+        bundle = store.get_bundle(machine_id)
+        kind = artifact_kind.strip().lower()
+        if kind not in ("json", "markdown", "md", "stl", "nc", "gcode", "smc606"):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Unsupported artifact_kind '{artifact_kind}'. "
+                    "Expected nc, smc606, json, markdown, or stl."
+                ),
             )
         cached = cert_artifact_cache.get(bundle.machine_id)
         if cached is None:
             raise HTTPException(
                 status_code=404,
-                detail=f"No certification run cached for machine '{bundle.machine_id}'",
+                detail=f"No certification/CAM run cached for machine '{bundle.machine_id}'",
             )
         if kind == "json":
             return Response(
@@ -4749,6 +5022,29 @@ def create_app(
                     "Content-Disposition": f'attachment; filename="{cached.program_stem}.cert.md"'
                 },
             )
+        if kind in ("nc", "gcode"):
+            if not cached.nc_bytes:
+                raise HTTPException(status_code=404, detail="G-code (.nc) artifact unavailable.")
+            return Response(
+                content=cached.nc_bytes,
+                media_type="text/plain; charset=utf-8",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{cached.program_stem}.nc"'
+                },
+            )
+        if kind == "smc606":
+            if not cached.smc606_bytes:
+                raise HTTPException(
+                    status_code=404,
+                    detail="SMC604/606 motion plan (.smc606.json) unavailable for this run.",
+                )
+            return Response(
+                content=cached.smc606_bytes,
+                media_type="application/json",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{cached.program_stem}.smc606.json"'
+                },
+            )
         if not cached.stl_bytes:
             raise HTTPException(
                 status_code=404,
@@ -4761,6 +5057,20 @@ def create_app(
                 "Content-Disposition": f'attachment; filename="{cached.program_stem}_ground.stl"'
             },
         )
+
+    @app.get("/api/machines/{machine_id}/certification/latest/{artifact_kind}")
+    def get_latest_certification_artifact(
+        machine_id: str,
+        artifact_kind: str,
+    ) -> Response:
+        return _serve_cached_grinder_artifact(machine_id, artifact_kind)
+
+    @app.get("/api/machines/{machine_id}/cam/latest/{artifact_kind}")
+    def get_latest_cam_artifact(
+        machine_id: str,
+        artifact_kind: str,
+    ) -> Response:
+        return _serve_cached_grinder_artifact(machine_id, artifact_kind)
 
     @app.websocket("/ws/telemetry")
     async def ws_telemetry(

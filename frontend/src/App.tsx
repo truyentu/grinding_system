@@ -15,6 +15,8 @@ import type {
   CollisionLevel,
   DecodedWorkpieceMesh,
   GizmoMode,
+  GrinderCamSynthesizeRequestDTO,
+  GrinderCamSynthesizeResponseDTO,
   GrinderCertificationReportDTO,
   GrinderCertificationRunRequestDTO,
   MachineManifestDTO,
@@ -118,9 +120,11 @@ export const App: React.FC = () => {
   const [breakpoints, setBreakpoints] = useState<Set<number>>(() => new Set());
   const [certificationReport, setCertificationReport] =
     useState<GrinderCertificationReportDTO | null>(null);
+  const [hasSynthesizedCam, setHasSynthesizedCam] = useState<boolean>(false);
   const [selectedCertFluteIndex, setSelectedCertFluteIndex] =
     useState<number>(1);
   const [certifyingCam, setCertifyingCam] = useState<boolean>(false);
+  const [synthesizingCam, setSynthesizingCam] = useState<boolean>(false);
   const quickCertifyTriggerRef = useRef<(() => Promise<void>) | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -201,8 +205,10 @@ export const App: React.FC = () => {
         setMetrologyReport(null);
         setMetrologyInspecting(false);
         setCertificationReport(null);
+        setHasSynthesizedCam(false);
         setSelectedCertFluteIndex(1);
         setCertifyingCam(false);
+        setSynthesizingCam(false);
         setBuilderPickMode("none");
         setMeasureP1(null);
         setMeasureP2(null);
@@ -768,6 +774,7 @@ export const App: React.FC = () => {
     setMetrologyReport(null);
     setMetrologyInspecting(false);
     setCertificationReport(null);
+    setHasSynthesizedCam(false);
     sendWsCommand({ cmd: "reset_stock" });
   }, [sendWsCommand]);
 
@@ -823,6 +830,7 @@ export const App: React.FC = () => {
 
         const report = (await res.json()) as GrinderCertificationReportDTO;
         setCertificationReport(report);
+        setHasSynthesizedCam(false);
         const firstFlute = report.flute_results[0] ?? null;
         setSelectedCertFluteIndex(firstFlute?.flute_index ?? 1);
         if (firstFlute) {
@@ -853,6 +861,87 @@ export const App: React.FC = () => {
         return null;
       } finally {
         setCertifyingCam(false);
+      }
+    },
+    [emitHostError, sendWsCommand],
+  );
+
+  const handleSynthesizeCam = useCallback(
+    async (
+      req: GrinderCamSynthesizeRequestDTO,
+    ): Promise<GrinderCamSynthesizeResponseDTO | null> => {
+      const targetMachineId =
+        manifestRef.current?.machine_id ?? selectedMachineIdRef.current;
+      if (!targetMachineId) return null;
+
+      if (playingRef.current) {
+        playingRef.current = false;
+        setPlaying(false);
+        sendWsCommand({ cmd: "pause" });
+      }
+
+      setSynthesizingCam(true);
+      setErrorBanner(null);
+      try {
+        const res = await fetch(
+          `/api/machines/${encodeURIComponent(targetMachineId)}/cam/synthesize-endface`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              ...req,
+              sync_to_session: true,
+              allow_live_hardware: false,
+            }),
+          },
+        );
+        if (!res.ok) {
+          let detail = `HTTP ${res.status}`;
+          try {
+            const parsedErr = (await res.json()) as { detail?: unknown };
+            if (typeof parsedErr.detail === "string") {
+              detail = parsedErr.detail;
+            }
+          } catch {
+            // keep status fallback
+          }
+          emitHostError("CAM_SYNTHESIS_FAILED", detail);
+          return null;
+        }
+
+        const synResp = (await res.json()) as GrinderCamSynthesizeResponseDTO;
+        setCertificationReport(synResp);
+        setHasSynthesizedCam(true);
+        const firstFlute = synResp.flute_results[0] ?? null;
+        setSelectedCertFluteIndex(firstFlute?.flute_index ?? 1);
+        if (firstFlute) {
+          setMetrologyReport(
+            fluteResultToMetrologyReport(
+              firstFlute,
+              synResp.subtractive_summary,
+            ),
+          );
+        }
+        setMetrologyInspecting(false);
+
+        if (synResp.active_wheel_tool_id) {
+          void fetch(
+            `/api/machines/${encodeURIComponent(targetMachineId)}`,
+          ).then(async (mRes) => {
+            if (!mRes.ok) return;
+            const dto = (await mRes.json()) as MachineManifestDTO;
+            if (selectedMachineIdRef.current === dto.machine_id) {
+              setManifest(dto);
+            }
+          });
+        }
+        return synResp;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        emitHostError("CAM_SYNTHESIS_ERROR", msg);
+        return null;
+      } finally {
+        setSynthesizingCam(false);
       }
     },
     [emitHostError, sendWsCommand],
@@ -1842,7 +1931,9 @@ export const App: React.FC = () => {
                 onStepFrame={handleStepFrame}
                 onProgramLoaded={handleGcodeProgramLoaded}
                 certifying={certifyingCam}
+                synthesizing={synthesizingCam}
                 onRunCertification={handleRunCertification}
+                onSynthesizeCam={handleSynthesizeCam}
                 onRegisterQuickCertify={handleRegisterQuickCertify}
               />
             )}
@@ -1969,6 +2060,7 @@ export const App: React.FC = () => {
               onInspectMetrology={handleInspectMetrology}
               onResetStock={handleResetStock}
               certificationReport={certificationReport}
+              hasSynthesizedCam={hasSynthesizedCam}
               selectedFluteIndex={selectedCertFluteIndex}
               certifying={certifyingCam}
               onCertifyActiveCam={handleCertifyActiveCam}

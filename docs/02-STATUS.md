@@ -1,9 +1,9 @@
 # 02 — Project Status & Environment Baseline
 
 - **Last Updated:** 2026-11-26
-- **Active Milestone:** `M10` — Git Baseline (`v1.1.0-hardened`) & Closed-Loop Grinder CAM Certification Gate (`PASSED`)
-- **Current State:** `M10_ALL_GATES_PASSED_SMC604_606_CERTIFICATION_GATE_READY`
-- **Active Milestone Plan:** *(None — `M0` through `M10` completed & verified)*
+- **Active Milestone:** `M11` — Parametric End-Face Grinder CAM Synthesizer & `SMC604/606` Closed-Loop SIL Verification (`PASSED`)
+- **Current State:** `M11_ALL_GATES_PASSED_PARAMETRIC_CAM_AND_SMC606_SIL_VERIFIED`
+- **Active Milestone Plan:** *(None — `M0` through `M11` completed & verified)*
 - **Completed Milestone Plans:**
   - `docs/plans/M1-CORE-ENGINE-PLAN.md`
   - `docs/plans/M2-STUDIO-AND-GRINDERS-PLAN.md`
@@ -15,7 +15,8 @@
   - `docs/plans/M8-GCODE-STEPS-AND-TOOLING-PLAN.md`
   - `docs/plans/M9-PLC-CONFIG-EDITOR-AND-PRODUCTION-PLAN.md`
   - `docs/plans/M10-GIT-BASELINE-AND-CAM-CERTIFICATION-PLAN.md`
-- **Next Action:** Synthesize `M10`-certified collision-free CAM post-processor & bench-ready `SMC604/606` (`XYZ+C`) motion/probe generator on top of the verified closed-loop gate.
+  - `docs/plans/M11-PARAMETRIC-ENDFACE-CAM-AND-SMC606-SIL-PLAN.md`
+- **Next Action:** Synthesize `M12` Helical Flute / Gash & Ball/Corner-Radius Tool Grinding CAM + Offline `SMC604/606` BASIC (`ReviewOnly=1`) Export & Bench Evidence Harness on top of the verified `M11` closed-loop SIL stack.
 
 ---
 
@@ -35,6 +36,7 @@
 | **M9** | Live PLC/CNC Variable Mapper (`ConfigEditor`) & 1-Click Production Launcher | `PASSED` *(User Approved)* | `verify_gate.ps1 -Milestone M9` (`6/6`, `128/128 pytest`, `npm run build` 0 errors, `53/53` FE tests, `start_studio.ps1 -DryRun` exit 0, `-Milestone All` M0–M9 PASSED) |
 | **Post-M9** | Adversarial Audit Remediation (`P0 + P1 + P2`) & `ADR-008` Core Helper Hardening | `PASSED` *(Verified)* | `verify_gate.ps1 -Milestone All` (`332/332`, `147/147 pytest`, `54/54` FE tests, `npm run build` 0 errors, `start_studio.ps1 -DryRun` exit 0) |
 | **M10** | Internal Git Baseline (`v1.1.0-hardened` = `4534a66`) & Closed-Loop Grinder CAM Certification Gate | `PASSED` *(Verified)* | `verify_gate.ps1 -Milestone All -CheckGitCleanOutsideStudio` (`355/355`, `151/151 pytest`, `59/59` FE tests, `npm run build` 0 errors, 3 real `output/*.nc` audited, `2,483` outside-studio files intact) |
+| **M11** | Parametric Multi-Pass End-Face Grinder CAM Synthesizer & `SMC604/606` Closed-Loop SIL Verification | `PASSED` *(Verified)* | `verify_gate.ps1 -Milestone All -CheckGitCleanOutsideStudio` (`369/369`, `157/157 pytest`, `62/62` FE tests, `npm run build` 0 errors, 4-axis/5-axis `Ø4–20 mm` equal & unequal flutes + `127.0.0.1` SIL verified, `2,483` outside-studio files intact) |
 
 ---
 
