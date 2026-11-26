@@ -59,9 +59,15 @@ from machine_sim.builder import (
 )
 from machine_sim.cam import (
     EndfaceCamParams,
+    Smc606MotionPlan,
+    compile_smc600_basic_package,
+    render_smc600_bench_sil_markdown,
+    run_smc600_bench_sil_qualification,
     run_smc606_closed_loop_sil,
     synthesize_endface_cam,
 )
+from machine_sim.cam.smc600_basic_post import LatchFamily
+from machine_sim.certification.grinder_cert_gate import GrinderCertificationReport
 from machine_sim.certification import (
     CertificationTargets,
     DEFAULT_WORKSPACE_TOOL_LIB_DIR,
@@ -383,6 +389,19 @@ class GrinderCamSynthesizeRequest(BaseModel):
     max_steps_per_block: int = Field(default=4, ge=1, le=200)
     sync_to_session: bool = True
     run_sil_verification: bool = False
+    include_smc600_package: bool = True
+    latch_family: LatchFamily = "channel_20170308"
+    allow_live_hardware: bool = False
+
+
+class Smc600ExportPackageRequest(BaseModel):
+    """Request body for `POST /api/machines/{machine_id}/cam/export-smc600-package` (M12.3)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    latch_family: LatchFamily = "channel_20170308"
+    smc606_plan: Optional[Dict[str, Any]] = None
+    certification_report: Optional[Dict[str, Any]] = None
     allow_live_hardware: bool = False
 
 
@@ -394,10 +413,14 @@ class _CachedCertificationArtifacts:
     stl_bytes: bytes
     nc_bytes: bytes = b""
     smc606_bytes: bytes = b""
+    bas_bytes: bytes = b""
+    hmi_recipe_bytes: bytes = b""
+    bench_sil_json_bytes: bytes = b""
+    bench_sil_md_bytes: bytes = b""
 
 
 class CertificationArtifactCache:
-    """Thread-safe per-machine cache of latest `.nc`, `.smc606.json`, `.cert.json`, `.cert.md`, and `_ground.stl`."""
+    """Thread-safe per-machine cache of latest CAM, certification, and SMC600 BASIC/SIL artifacts."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -413,6 +436,10 @@ class CertificationArtifactCache:
         stl_bytes: bytes,
         nc_bytes: bytes = b"",
         smc606_bytes: bytes = b"",
+        bas_bytes: bytes = b"",
+        hmi_recipe_bytes: bytes = b"",
+        bench_sil_json_bytes: bytes = b"",
+        bench_sil_md_bytes: bytes = b"",
     ) -> None:
         raw_stem = Path(program_name).stem or "program"
         safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_stem).strip("_") or "program"
@@ -424,7 +451,30 @@ class CertificationArtifactCache:
                 stl_bytes=stl_bytes,
                 nc_bytes=nc_bytes,
                 smc606_bytes=smc606_bytes,
+                bas_bytes=bas_bytes,
+                hmi_recipe_bytes=hmi_recipe_bytes,
+                bench_sil_json_bytes=bench_sil_json_bytes,
+                bench_sil_md_bytes=bench_sil_md_bytes,
             )
+
+    def update_smc600_package(
+        self,
+        machine_id: str,
+        *,
+        bas_bytes: bytes,
+        hmi_recipe_bytes: bytes,
+        bench_sil_json_bytes: bytes,
+        bench_sil_md_bytes: bytes,
+    ) -> bool:
+        with self._lock:
+            cur = self._items.get(machine_id)
+            if cur is None:
+                return False
+            cur.bas_bytes = bas_bytes
+            cur.hmi_recipe_bytes = hmi_recipe_bytes
+            cur.bench_sil_json_bytes = bench_sil_json_bytes
+            cur.bench_sil_md_bytes = bench_sil_md_bytes
+            return True
 
     def get(self, machine_id: str) -> Optional[_CachedCertificationArtifacts]:
         with self._lock:
@@ -4842,12 +4892,32 @@ def create_app(
             or f"m11_{bundle.machine_id}_{resolved_tool.recipe_id}.nc"
         )
 
+        def _build_smc600_summary(compiled_pkg: Any, bench_rep: Any) -> Dict[str, Any]:
+            return {
+                "controller_family": compiled_pkg.controller_family,
+                "review_only": int(compiled_pkg.review_only),
+                "allow_live_hardware": False,
+                "hardware_connected": False,
+                "latch_family": compiled_pkg.latch_family,
+                "basic_sha256": compiled_pkg.basic_sha256,
+                "static_audit_pass": bool(compiled_pkg.static_audit.audit_pass),
+                "sdk_export_count": int(compiled_pkg.static_audit.sdk_export_count),
+                "verified_smc_symbol_count": len(compiled_pkg.static_audit.verified_smc_symbols),
+                "hmi_total_steps": int(compiled_pkg.hmi_recipe.total_steps),
+                "bench_sil_status": bench_rep.qualification_status,
+                "bench_sil_passed_cases": int(bench_rep.passed_cases),
+                "bench_sil_total_cases": int(bench_rep.total_cases),
+            }
+
         def _exec_synthesize() -> Tuple[
             Any,
             Any,
             LinkSolid,
             Optional[ToolDefinition],
             Optional[Any],
+            Optional[Any],
+            Optional[Any],
+            str,
         ]:
             syn_res = synthesize_endface_cam(
                 base_manifest,
@@ -4899,12 +4969,52 @@ def create_app(
                 if body.run_sil_verification
                 else None
             )
-            return syn_res, compile_res_obj, wp_solid, wheel_def_opt, sil_rep
+            smc_pkg_opt: Optional[Any] = None
+            bench_sil_opt: Optional[Any] = None
+            bench_sil_md_str = ""
+            if (
+                body.include_smc600_package
+                and syn_res.certification_report.verdict == "PASS"
+                and syn_res.certification_report.smc604_606_release_authorized
+            ):
+                smc_pkg_opt = compile_smc600_basic_package(
+                    syn_res.smc606_plan,
+                    syn_res.certification_report,
+                    latch_family=body.latch_family,
+                    allow_live_hardware=False,
+                )
+                bench_sil_opt = run_smc600_bench_sil_qualification(
+                    plan=syn_res.smc606_plan,
+                    manifest=base_manifest,
+                    tool_recipe=syn_res.certification_report.tool_recipe,
+                    wheel_recipe=resolved_wheel,
+                    host="127.0.0.1",
+                    allow_live_hardware=False,
+                    machine_dir=bundle.machine_dir,
+                )
+                bench_sil_md_str = render_smc600_bench_sil_markdown(bench_sil_opt)
+            return (
+                syn_res,
+                compile_res_obj,
+                wp_solid,
+                wheel_def_opt,
+                sil_rep,
+                smc_pkg_opt,
+                bench_sil_opt,
+                bench_sil_md_str,
+            )
 
         try:
-            syn_res, compile_res, wp_solid, wheel_def_opt, sil_rep = await asyncio.to_thread(
-                _exec_synthesize
-            )
+            (
+                syn_res,
+                compile_res,
+                wp_solid,
+                wheel_def_opt,
+                sil_rep,
+                smc_pkg_opt,
+                bench_sil_opt,
+                bench_sil_md_str,
+            ) = await asyncio.to_thread(_exec_synthesize)
         except (ValueError, ValidationError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -4917,6 +5027,20 @@ def create_app(
             stl_bytes=syn_res.stl_bytes,
             nc_bytes=syn_res.gcode_text.encode("utf-8"),
             smc606_bytes=syn_res.smc606_plan.model_dump_json(indent=2).encode("utf-8"),
+            bas_bytes=smc_pkg_opt.basic_source.encode("utf-8") if smc_pkg_opt is not None else b"",
+            hmi_recipe_bytes=(
+                smc_pkg_opt.hmi_recipe.model_dump_json(indent=2).encode("utf-8")
+                if smc_pkg_opt is not None
+                else b""
+            ),
+            bench_sil_json_bytes=(
+                bench_sil_opt.model_dump_json(indent=2).encode("utf-8")
+                if bench_sil_opt is not None
+                else b""
+            ),
+            bench_sil_md_bytes=(
+                bench_sil_md_str.encode("utf-8") if bench_sil_opt is not None else b""
+            ),
         )
 
         if body.sync_to_session:
@@ -4985,19 +5109,168 @@ def create_app(
         payload["smc606_plan"] = syn_res.smc606_plan.model_dump()
         payload["synthesis_params"] = syn_res.params.model_dump()
         payload["compile_result"] = compile_res.model_dump()
+        payload["smc600_package"] = (
+            _build_smc600_summary(smc_pkg_opt, bench_sil_opt)
+            if (smc_pkg_opt is not None and bench_sil_opt is not None)
+            else None
+        )
         if sil_rep is not None:
             payload["sil_report"] = sil_rep.model_dump()
         return payload
 
+    @app.post("/api/machines/{machine_id}/cam/export-smc600-package")
+    async def post_export_smc600_package(
+        machine_id: str,
+        body: Smc600ExportPackageRequest,
+    ) -> Dict[str, Any]:
+        if body.allow_live_hardware:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Live hardware execution is strictly locked off "
+                    "(allow_live_hardware=False required)."
+                ),
+            )
+        bundle = store.get_bundle(machine_id)
+        base_manifest = bundle.base_manifest or bundle.manifest
+        if base_manifest.machine_category != "grinder" or not any(
+            lk.id == "grinding_wheel" for lk in base_manifest.links
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Machine '{bundle.machine_id}' is not a grinder package",
+            )
+
+        cached = cert_artifact_cache.get(bundle.machine_id)
+        if body.smc606_plan is not None and body.certification_report is not None:
+            try:
+                plan_obj = Smc606MotionPlan.model_validate(body.smc606_plan)
+                cert_obj = GrinderCertificationReport.model_validate(body.certification_report)
+            except (ValidationError, ValueError, TypeError) as exc:
+                raise HTTPException(
+                    status_code=400, detail=f"Invalid SMC600 export input: {exc}"
+                ) from exc
+        else:
+            if cached is None or (not cached.smc606_bytes) or (not cached.json_bytes):
+                raise HTTPException(
+                    status_code=404,
+                    detail=(
+                        f"No synthesized SMC606 CAM run cached for machine '{bundle.machine_id}'. "
+                        "Synthesize & certify CAM first."
+                    ),
+                )
+            try:
+                plan_obj = Smc606MotionPlan.model_validate_json(cached.smc606_bytes)
+                cert_obj = GrinderCertificationReport.model_validate_json(cached.json_bytes)
+            except (ValidationError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=400, detail=f"Cached CAM run invalid for SMC600 export: {exc}"
+                ) from exc
+
+        resolved_wheel = (
+            _resolve_cert_wheel_recipe(cert_obj.wheel_recipe_id)
+            if cert_obj.wheel_recipe_id
+            else None
+        )
+
+        def _exec_export() -> Tuple[Any, Any, str]:
+            pkg = compile_smc600_basic_package(
+                plan_obj,
+                cert_obj,
+                latch_family=body.latch_family,
+                allow_live_hardware=False,
+            )
+            bench_rep = run_smc600_bench_sil_qualification(
+                plan=plan_obj,
+                manifest=base_manifest,
+                tool_recipe=cert_obj.tool_recipe,
+                wheel_recipe=resolved_wheel,
+                host="127.0.0.1",
+                allow_live_hardware=False,
+                machine_dir=bundle.machine_dir,
+            )
+            bench_md = render_smc600_bench_sil_markdown(bench_rep)
+            return pkg, bench_rep, bench_md
+
+        try:
+            pkg_obj, bench_rep_obj, bench_md_str = await asyncio.to_thread(_exec_export)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        bas_b = pkg_obj.basic_source.encode("utf-8")
+        hmi_b = pkg_obj.hmi_recipe.model_dump_json(indent=2).encode("utf-8")
+        bs_json_b = bench_rep_obj.model_dump_json(indent=2).encode("utf-8")
+        bs_md_b = bench_md_str.encode("utf-8")
+
+        if not cert_artifact_cache.update_smc600_package(
+            bundle.machine_id,
+            bas_bytes=bas_b,
+            hmi_recipe_bytes=hmi_b,
+            bench_sil_json_bytes=bs_json_b,
+            bench_sil_md_bytes=bs_md_b,
+        ):
+            cert_artifact_cache.put(
+                bundle.machine_id,
+                program_name=plan_obj.program_name,
+                json_bytes=cert_obj.model_dump_json(indent=2).encode("utf-8"),
+                markdown_bytes=b"",
+                stl_bytes=b"",
+                smc606_bytes=plan_obj.model_dump_json(indent=2).encode("utf-8"),
+                bas_bytes=bas_b,
+                hmi_recipe_bytes=hmi_b,
+                bench_sil_json_bytes=bs_json_b,
+                bench_sil_md_bytes=bs_md_b,
+            )
+
+        summary = {
+            "controller_family": pkg_obj.controller_family,
+            "review_only": int(pkg_obj.review_only),
+            "allow_live_hardware": False,
+            "hardware_connected": False,
+            "latch_family": pkg_obj.latch_family,
+            "basic_sha256": pkg_obj.basic_sha256,
+            "static_audit_pass": bool(pkg_obj.static_audit.audit_pass),
+            "sdk_export_count": int(pkg_obj.static_audit.sdk_export_count),
+            "verified_smc_symbol_count": len(pkg_obj.static_audit.verified_smc_symbols),
+            "hmi_total_steps": int(pkg_obj.hmi_recipe.total_steps),
+            "bench_sil_status": bench_rep_obj.qualification_status,
+            "bench_sil_passed_cases": int(bench_rep_obj.passed_cases),
+            "bench_sil_total_cases": int(bench_rep_obj.total_cases),
+        }
+        return {
+            "machine_id": bundle.machine_id,
+            "program_name": plan_obj.program_name,
+            "smc600_package": summary,
+            "static_audit": pkg_obj.static_audit.model_dump(),
+            "hmi_recipe": pkg_obj.hmi_recipe.model_dump(),
+            "bench_sil_report": bench_rep_obj.model_dump(),
+        }
+
     def _serve_cached_grinder_artifact(machine_id: str, artifact_kind: str) -> Response:
         bundle = store.get_bundle(machine_id)
         kind = artifact_kind.strip().lower()
-        if kind not in ("json", "markdown", "md", "stl", "nc", "gcode", "smc606"):
+        if kind not in (
+            "json",
+            "markdown",
+            "md",
+            "stl",
+            "nc",
+            "gcode",
+            "smc606",
+            "bas",
+            "basic",
+            "hmi_recipe",
+            "bench_sil_json",
+            "bench_sil",
+            "bench_sil_md",
+        ):
             raise HTTPException(
                 status_code=400,
                 detail=(
                     f"Unsupported artifact_kind '{artifact_kind}'. "
-                    "Expected nc, smc606, json, markdown, or stl."
+                    "Expected nc, smc606, bas, hmi_recipe, bench_sil_json, bench_sil_md, json, markdown, or stl."
                 ),
             )
         cached = cert_artifact_cache.get(bundle.machine_id)
@@ -5043,6 +5316,58 @@ def create_app(
                 media_type="application/json",
                 headers={
                     "Content-Disposition": f'attachment; filename="{cached.program_stem}.smc606.json"'
+                },
+            )
+        if kind in ("bas", "basic"):
+            if not cached.bas_bytes:
+                raise HTTPException(
+                    status_code=404,
+                    detail="SMC600 BASIC (.bas) artifact unavailable (requires certified PASS run).",
+                )
+            return Response(
+                content=cached.bas_bytes,
+                media_type="text/plain; charset=utf-8",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{cached.program_stem}.bas"'
+                },
+            )
+        if kind == "hmi_recipe":
+            if not cached.hmi_recipe_bytes:
+                raise HTTPException(
+                    status_code=404,
+                    detail="SMC600 HMI recipe (.hmi_recipe.json) unavailable (requires certified PASS run).",
+                )
+            return Response(
+                content=cached.hmi_recipe_bytes,
+                media_type="application/json",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{cached.program_stem}.hmi_recipe.json"'
+                },
+            )
+        if kind in ("bench_sil_json", "bench_sil"):
+            if not cached.bench_sil_json_bytes:
+                raise HTTPException(
+                    status_code=404,
+                    detail="SMC600 SIL bench JSON (.bench_sil.json) unavailable.",
+                )
+            return Response(
+                content=cached.bench_sil_json_bytes,
+                media_type="application/json",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{cached.program_stem}.bench_sil.json"'
+                },
+            )
+        if kind == "bench_sil_md":
+            if not cached.bench_sil_md_bytes:
+                raise HTTPException(
+                    status_code=404,
+                    detail="SMC600 SIL bench Markdown (.bench_sil.md) unavailable.",
+                )
+            return Response(
+                content=cached.bench_sil_md_bytes,
+                media_type="text/markdown; charset=utf-8",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{cached.program_stem}.bench_sil.md"'
                 },
             )
         if not cached.stl_bytes:

@@ -2,12 +2,16 @@ import type {
   CamSynthesisArtifactKind,
   CertificationArtifactKind,
   CertificationTargetsDTO,
+  CertificationVerdict,
   EndfaceCamParamsDTO,
   FluteCertificationResultDTO,
   GrinderToolRecipeDTO,
+  MachineCategory,
   MetrologyReportDTO,
   MetrologySlicePlaneDTO,
   PitchMode,
+  Smc600PackageArtifactKind,
+  Smc600PackageSummaryDTO,
   SubtractiveSummaryDTO,
 } from "../types/sim.ts";
 
@@ -199,16 +203,48 @@ export function fluteResultToMetrologyReport(
 
 export function buildCertificationArtifactUrl(
   machineId: string,
-  kind: CertificationArtifactKind | CamSynthesisArtifactKind,
+  kind:
+    | CertificationArtifactKind
+    | CamSynthesisArtifactKind
+    | Smc600PackageArtifactKind,
 ): string {
   return `/api/machines/${encodeURIComponent(machineId)}/certification/latest/${kind}`;
 }
 
 export function buildCamSynthesisArtifactUrl(
   machineId: string,
-  kind: CamSynthesisArtifactKind,
+  kind: CamSynthesisArtifactKind | Smc600PackageArtifactKind,
 ): string {
   return `/api/machines/${encodeURIComponent(machineId)}/cam/latest/${kind}`;
+}
+
+export function buildSmc600PackageArtifactUrl(
+  machineId: string,
+  kind: Smc600PackageArtifactKind,
+): string {
+  return `/api/machines/${encodeURIComponent(machineId)}/cam/latest/${kind}`;
+}
+
+export function isSmc600PackageReadyForExport(
+  machineCategory?: MachineCategory,
+  verdict?: CertificationVerdict | null,
+  pkg?: Smc600PackageSummaryDTO | null,
+): boolean {
+  if (machineCategory !== "grinder" || verdict !== "PASS" || !pkg) {
+    return false;
+  }
+  return (
+    pkg.review_only === 1 &&
+    pkg.allow_live_hardware === false &&
+    pkg.static_audit_pass === true &&
+    pkg.bench_sil_status === "SIL_SIMULATED_PASS" &&
+    pkg.bench_sil_passed_cases === pkg.bench_sil_total_cases &&
+    pkg.bench_sil_total_cases > 0
+  );
+}
+
+export function formatSmc600PackageBadge(pkg: Smc600PackageSummaryDTO): string {
+  return `SMC600 BASIC (ReviewOnly=${pkg.review_only}) + ${pkg.bench_sil_passed_cases}/${pkg.bench_sil_total_cases} SIL Bench Cases`;
 }
 
 export interface RawEndfaceSynthesisInputs {

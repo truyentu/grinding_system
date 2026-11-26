@@ -1322,6 +1322,7 @@ export interface GrinderCertificationReportDTO {
   failure_reasons: string[];
   elapsed_wall_s: number;
   compile_result?: GcodeCompileResponseDTO;
+  smc600_package?: Smc600PackageSummaryDTO | null;
 }
 
 export interface GrinderCertificationRunRequestDTO {
@@ -1354,6 +1355,33 @@ export const CAM_SYNTHESIS_ARTIFACT_KINDS = [
 ] as const;
 export type CamSynthesisArtifactKind =
   (typeof CAM_SYNTHESIS_ARTIFACT_KINDS)[number];
+
+export const SMC600_PACKAGE_ARTIFACT_KINDS = [
+  "bas",
+  "hmi_recipe",
+  "bench_sil_json",
+  "bench_sil_md",
+] as const;
+export type Smc600PackageArtifactKind =
+  (typeof SMC600_PACKAGE_ARTIFACT_KINDS)[number];
+
+export type Smc600LatchFamily = "channel_20170308" | "legacy_axis";
+
+export interface Smc600PackageSummaryDTO {
+  controller_family: "SMC604-BAS" | "SMC606-BAS";
+  review_only: 1;
+  allow_live_hardware: false;
+  hardware_connected: false;
+  latch_family: Smc600LatchFamily;
+  basic_sha256: string;
+  static_audit_pass: boolean;
+  sdk_export_count: number;
+  verified_smc_symbol_count: number;
+  hmi_total_steps: number;
+  bench_sil_status: "SIL_SIMULATED_PASS" | "SIL_SIMULATED_FAIL";
+  bench_sil_passed_cases: number;
+  bench_sil_total_cases: number;
+}
 
 export interface EndfaceCamParamsDTO {
   rough_stock_mm: number;
@@ -1424,6 +1452,8 @@ export interface GrinderCamSynthesizeRequestDTO {
   max_steps_per_block?: number;
   sync_to_session?: boolean;
   run_sil_verification?: boolean;
+  include_smc600_package?: boolean;
+  latch_family?: Smc600LatchFamily;
   allow_live_hardware?: false;
 }
 
@@ -1432,5 +1462,6 @@ export interface GrinderCamSynthesizeResponseDTO
   gcode_text: string;
   smc606_plan: Smc606MotionPlanDTO;
   synthesis_params: EndfaceCamParamsDTO;
+  smc600_package?: Smc600PackageSummaryDTO | null;
   sil_report?: Record<string, unknown>;
 }

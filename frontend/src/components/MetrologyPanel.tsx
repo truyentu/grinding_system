@@ -9,7 +9,10 @@ import type {
 import {
   buildCamSynthesisArtifactUrl,
   buildCertificationArtifactUrl,
+  buildSmc600PackageArtifactUrl,
   formatSignedDelta,
+  formatSmc600PackageBadge,
+  isSmc600PackageReadyForExport,
 } from "../utils/certificationHelpers.ts";
 import { CrossSectionView } from "./CrossSectionView.tsx";
 
@@ -492,6 +495,158 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
                 )}
               </div>
             )}
+
+            {/* M12.3 SMC600 Stand-Alone BASIC (ReviewOnly=1) + 9/9 SIL Bench Cases Export Bar */}
+            {machineId &&
+              certificationReport.smc600_package &&
+              isSmc600PackageReadyForExport(
+                machineCategory,
+                certificationReport.verdict,
+                certificationReport.smc600_package,
+              ) && (
+                <div
+                  style={{
+                    padding: "6px 8px",
+                    borderRadius: 5,
+                    background: "rgba(8, 47, 73, 0.72)",
+                    border: "1px solid #38bdf8",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 5,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 4,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <span
+                      style={{
+                        fontSize: 9.8,
+                        fontWeight: 800,
+                        color: "#7dd3fc",
+                        fontFamily:
+                          "ui-monospace, SFMono-Regular, Menlo, monospace",
+                      }}
+                    >
+                      {formatSmc600PackageBadge(
+                        certificationReport.smc600_package,
+                      )}
+                    </span>
+                    <span
+                      style={{
+                        fontSize: 9,
+                        color: "#a7f3d0",
+                        fontFamily:
+                          "ui-monospace, SFMono-Regular, Menlo, monospace",
+                      }}
+                    >
+                      {certificationReport.smc600_package.controller_family} ·{" "}
+                      {certificationReport.smc600_package.sdk_export_count} SDK
+                      OK · SIL_SIMULATED_PASS
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                    <a
+                      href={buildSmc600PackageArtifactUrl(machineId, "bas")}
+                      download
+                      style={{
+                        flex: 1,
+                        minWidth: 52,
+                        textAlign: "center",
+                        textDecoration: "none",
+                        padding: "4px 5px",
+                        borderRadius: 4,
+                        background: "#0f172a",
+                        border: "1px solid #38bdf8",
+                        color: "#38bdf8",
+                        fontSize: 10,
+                        fontWeight: 700,
+                        fontFamily:
+                          "ui-monospace, SFMono-Regular, Menlo, monospace",
+                      }}
+                    >
+                      .bas
+                    </a>
+                    <a
+                      href={buildSmc600PackageArtifactUrl(
+                        machineId,
+                        "hmi_recipe",
+                      )}
+                      download
+                      style={{
+                        flex: 1,
+                        minWidth: 88,
+                        textAlign: "center",
+                        textDecoration: "none",
+                        padding: "4px 5px",
+                        borderRadius: 4,
+                        background: "#0f172a",
+                        border: "1px solid #c084fc",
+                        color: "#e9d5ff",
+                        fontSize: 10,
+                        fontWeight: 700,
+                        fontFamily:
+                          "ui-monospace, SFMono-Regular, Menlo, monospace",
+                      }}
+                    >
+                      .hmi_recipe.json
+                    </a>
+                    <a
+                      href={buildSmc600PackageArtifactUrl(
+                        machineId,
+                        "bench_sil_md",
+                      )}
+                      download
+                      style={{
+                        flex: 1,
+                        minWidth: 80,
+                        textAlign: "center",
+                        textDecoration: "none",
+                        padding: "4px 5px",
+                        borderRadius: 4,
+                        background: "#0f172a",
+                        border: "1px solid #10b981",
+                        color: "#6ee7b7",
+                        fontSize: 10,
+                        fontWeight: 700,
+                        fontFamily:
+                          "ui-monospace, SFMono-Regular, Menlo, monospace",
+                      }}
+                    >
+                      .bench_sil.md
+                    </a>
+                    <a
+                      href={buildSmc600PackageArtifactUrl(
+                        machineId,
+                        "bench_sil_json",
+                      )}
+                      download
+                      style={{
+                        flex: 1,
+                        minWidth: 84,
+                        textAlign: "center",
+                        textDecoration: "none",
+                        padding: "4px 5px",
+                        borderRadius: 4,
+                        background: "#0f172a",
+                        border: "1px solid #334155",
+                        color: "#bae6fd",
+                        fontSize: 10,
+                        fontWeight: 600,
+                        fontFamily:
+                          "ui-monospace, SFMono-Regular, Menlo, monospace",
+                      }}
+                    >
+                      .bench_sil.json
+                    </a>
+                  </div>
+                </div>
+              )}
           </div>
         )}
 

@@ -1,4 +1,4 @@
-"""Parametric End-Face Grinder CAM Synthesizer & SMC604/606 Closed-Loop SIL Runner (M11)."""
+"""Parametric End-Face Grinder CAM Synthesizer, SMC600 BASIC Post & SIL Bench Suite (M11/M12)."""
 
 from machine_sim.cam.endface_synthesizer import (
     AxisMotionLimits,
@@ -12,6 +12,28 @@ from machine_sim.cam.endface_synthesizer import (
     synthesize_endface_cam,
     unwrap_flute_c_angles_deg,
 )
+from machine_sim.cam.smc600_basic_post import (
+    Smc600BasicStaticAuditReport,
+    Smc600CompiledPackage,
+    Smc600HmiRecipePackage,
+    Smc600HmiRegisterContract,
+    Smc600HmiStepPayload,
+    Smc600SdkSymbolIndex,
+    compile_smc600_basic_package,
+    load_smc600_sdk_symbol_index,
+    verify_smc600_basic_source,
+)
+from machine_sim.cam.smc600_bench_sil import (
+    Smc600BenchSilCaseResult,
+    Smc600BenchSilReport,
+    Smc600ContiLookaheadSimulator,
+    Smc600HmiJobPayload,
+    Smc600HmiModbusClient,
+    Smc600HmiStatusSnapshot,
+    Smc600LoopbackBenchHarness,
+    render_smc600_bench_sil_markdown,
+    run_smc600_bench_sil_qualification,
+)
 from machine_sim.cam.smc606_sil_runner import (
     Smc606SilVerificationReport,
     run_smc606_closed_loop_sil,
@@ -21,13 +43,31 @@ __all__ = [
     "AxisMotionLimits",
     "EndfaceCamParams",
     "EndfaceCamSynthesisResult",
+    "Smc600BasicStaticAuditReport",
+    "Smc600BenchSilCaseResult",
+    "Smc600BenchSilReport",
+    "Smc600CompiledPackage",
+    "Smc600ContiLookaheadSimulator",
+    "Smc600HmiJobPayload",
+    "Smc600HmiModbusClient",
+    "Smc600HmiRecipePackage",
+    "Smc600HmiRegisterContract",
+    "Smc600HmiStatusSnapshot",
+    "Smc600HmiStepPayload",
+    "Smc600LoopbackBenchHarness",
+    "Smc600SdkSymbolIndex",
     "Smc606MotionPlan",
     "Smc606MotionSegment",
     "Smc606SilVerificationReport",
     "TProfileTiming",
+    "compile_smc600_basic_package",
     "compute_t_profile_timing",
     "default_axis_limits_for_manifest",
+    "load_smc600_sdk_symbol_index",
+    "render_smc600_bench_sil_markdown",
+    "run_smc600_bench_sil_qualification",
     "run_smc606_closed_loop_sil",
     "synthesize_endface_cam",
     "unwrap_flute_c_angles_deg",
+    "verify_smc600_basic_source",
 ]

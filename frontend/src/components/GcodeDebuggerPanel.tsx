@@ -14,15 +14,19 @@ import type {
   GrinderWheelRecipeDTO,
   MachineCategory,
   SimStateFrame,
+  Smc600PackageSummaryDTO,
   WorkspaceGcodeSampleContentDTO,
   WorkspaceGcodeSampleDTO,
   WorkspaceGrinderLibraryDTO,
 } from "../types/sim.ts";
 import { CERTIFICATION_DATUM_MODES, GCODE_DIALECTS } from "../types/sim.ts";
 import {
+  buildSmc600PackageArtifactUrl,
   buildTargetsFromRecipe,
   detectPitchMode,
   formatFluteAnglesCsv,
+  formatSmc600PackageBadge,
+  isSmc600PackageReadyForExport,
   normalizeEndfaceSynthesisInputs,
   parseFluteAnglesCsv,
 } from "../utils/certificationHelpers.ts";
@@ -215,6 +219,10 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
   const [roughPassesInput, setRoughPassesInput] = useState<string>("2");
   const [finishPassesInput, setFinishPassesInput] = useState<string>("1");
   const [cutFeedInput, setCutFeedInput] = useState<string>("240");
+  const [latestSmc600Pkg, setLatestSmc600Pkg] = useState<{
+    verdict: "PASS" | "FAIL";
+    pkg: Smc600PackageSummaryDTO | null;
+  } | null>(null);
 
   const [compileResult, setCompileResult] =
     useState<GcodeCompileResponseDTO | null>(null);
@@ -268,6 +276,7 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
   useEffect(() => {
     setExpanded(defaultExpanded);
     setCompileResult(null);
+    setLatestSmc600Pkg(null);
     setErrorText(null);
     setStatusMessage(null);
     setG54X("0");
@@ -696,6 +705,10 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
     setStatusMessage(null);
     const report = await onRunCertification(reqPayload);
     if (!report) return;
+    setLatestSmc600Pkg({
+      verdict: report.verdict,
+      pkg: report.smc600_package ?? null,
+    });
 
     if (report.compile_result) {
       setCompileResult(report.compile_result);
@@ -803,6 +816,7 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
       targets: targetsPayload,
       max_steps_per_block: 4,
       sync_to_session: true,
+      include_smc600_package: true,
       allow_live_hardware: false,
     };
 
@@ -810,6 +824,10 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
     setStatusMessage(null);
     const resp = await onSynthesizeCam(reqPayload);
     if (!resp) return;
+    setLatestSmc600Pkg({
+      verdict: resp.verdict,
+      pkg: resp.smc600_package ?? null,
+    });
 
     setProgramName(resp.program_name);
     setGcodeText(resp.gcode_text);
@@ -1631,6 +1649,105 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
                       ? "Synthesizing Multi-Pass CAM & SMC604/606..."
                       : "Synthesize & Certify CAM (PASS)"}
                   </button>
+
+                  {latestSmc600Pkg?.pkg &&
+                    isSmc600PackageReadyForExport(
+                      machineCategory,
+                      latestSmc600Pkg.verdict,
+                      latestSmc600Pkg.pkg,
+                    ) && (
+                      <div
+                        style={{
+                          padding: "5px 7px",
+                          borderRadius: 5,
+                          background: "rgba(8, 47, 73, 0.65)",
+                          border: "1px solid #0284c7",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 4,
+                        }}
+                      >
+                        <span
+                          style={{
+                            fontSize: 9.5,
+                            fontWeight: 700,
+                            color: "#7dd3fc",
+                            fontFamily:
+                              "ui-monospace, SFMono-Regular, Menlo, monospace",
+                          }}
+                        >
+                          {formatSmc600PackageBadge(latestSmc600Pkg.pkg)}
+                        </span>
+                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                          <a
+                            href={buildSmc600PackageArtifactUrl(machineId, "bas")}
+                            download
+                            style={{
+                              flex: 1,
+                              textAlign: "center",
+                              textDecoration: "none",
+                              padding: "3px 5px",
+                              borderRadius: 4,
+                              background: "#0f172a",
+                              border: "1px solid #38bdf8",
+                              color: "#38bdf8",
+                              fontSize: 9.5,
+                              fontWeight: 700,
+                              fontFamily:
+                                "ui-monospace, SFMono-Regular, Menlo, monospace",
+                            }}
+                          >
+                            .bas
+                          </a>
+                          <a
+                            href={buildSmc600PackageArtifactUrl(
+                              machineId,
+                              "hmi_recipe",
+                            )}
+                            download
+                            style={{
+                              flex: 1,
+                              textAlign: "center",
+                              textDecoration: "none",
+                              padding: "3px 5px",
+                              borderRadius: 4,
+                              background: "#0f172a",
+                              border: "1px solid #c084fc",
+                              color: "#e9d5ff",
+                              fontSize: 9.5,
+                              fontWeight: 700,
+                              fontFamily:
+                                "ui-monospace, SFMono-Regular, Menlo, monospace",
+                            }}
+                          >
+                            .hmi_recipe.json
+                          </a>
+                          <a
+                            href={buildSmc600PackageArtifactUrl(
+                              machineId,
+                              "bench_sil_md",
+                            )}
+                            download
+                            style={{
+                              flex: 1,
+                              textAlign: "center",
+                              textDecoration: "none",
+                              padding: "3px 5px",
+                              borderRadius: 4,
+                              background: "#0f172a",
+                              border: "1px solid #10b981",
+                              color: "#6ee7b7",
+                              fontSize: 9.5,
+                              fontWeight: 700,
+                              fontFamily:
+                                "ui-monospace, SFMono-Regular, Menlo, monospace",
+                            }}
+                          >
+                            .bench_sil.md
+                          </a>
+                        </div>
+                      </div>
+                    )}
                 </div>
               )}
 
