@@ -1,0 +1,495 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kamira.local/machine_sim_studio/contracts/wire-protocol.v1.1.schema.json",
+  "title": "Universal Machine Sim Studio Wire Protocol v1.1",
+  "description": "Frozen v1.1 REST/WebSocket/Embed DTO schema aligned with Pressbrake.Contracts v1.2.0 and Grinding Studio.",
+  "type": "object",
+  "$defs": {
+    "CollisionLevel": {
+      "type": "string",
+      "enum": ["CRITICAL", "ADVISORY", "PROCESS", "GUARD_TRIP"]
+    },
+    "ShellVisibilityMode": {
+      "type": "string",
+      "enum": ["SOLID", "XRAY_GHOST", "HIDDEN"]
+    },
+    "CameraPreset": {
+      "type": "string",
+      "enum": [
+        "ISO_FRONT_RIGHT",
+        "FRONT_OPERATOR",
+        "SIDE_THROAT_CUTAWAY",
+        "REAR_BACKGAUGE",
+        "TOP_DRIVETRAIN"
+      ]
+    },
+    "CyclePhase": {
+      "type": "string",
+      "enum": [
+        "Idle",
+        "Preparing",
+        "Positioning",
+        "FastApproach",
+        "MuteTransition",
+        "Bending",
+        "Dwell",
+        "Decompression",
+        "Returning",
+        "Completed",
+        "StopRequested",
+        "Stopped",
+        "FaultStopped",
+        "Homing"
+      ]
+    },
+    "PedalState": {
+      "type": "string",
+      "enum": ["Released", "ReadyMid", "DownBend", "EmergencyStop"]
+    },
+    "TelemetryAxisSample": {
+      "type": "object",
+      "required": ["axisId", "commandMm", "encoderMm", "quality"],
+      "properties": {
+        "axisId": {
+          "type": "string",
+          "enum": ["Y1", "Y2", "X", "R", "Z1", "Z2", "CROWN"]
+        },
+        "commandMm": {
+          "type": "number"
+        },
+        "encoderMm": {
+          "type": "number"
+        },
+        "quality": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    "TelemetryFrame": {
+      "type": "object",
+      "description": "Canonical live telemetry frame matching Pressbrake.Contracts v1.2.0 camelCase wire contract.",
+      "required": [
+        "bootCounter",
+        "sequence",
+        "sourceMonoMs",
+        "clockQuality",
+        "cyclePhase",
+        "stoppedEvidence",
+        "pedal",
+        "safetyStoLatched",
+        "y1Y2SkewMm",
+        "activeFaultCodes",
+        "axes"
+      ],
+      "properties": {
+        "bootCounter": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sourceMonoMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "clockQuality": {
+          "type": "string"
+        },
+        "cyclePhase": {
+          "$ref": "#/$defs/CyclePhase"
+        },
+        "stoppedEvidence": {
+          "type": "boolean"
+        },
+        "pedal": {
+          "$ref": "#/$defs/PedalState"
+        },
+        "safetyStoLatched": {
+          "type": "boolean"
+        },
+        "y1Y2SkewMm": {
+          "type": "number"
+        },
+        "activeFaultCodes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "axes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/TelemetryAxisSample"
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "MachineDriveAxisDto": {
+      "type": "object",
+      "required": [
+        "axisId",
+        "enabled",
+        "channel",
+        "motorPulsesPerRev",
+        "gearboxNum",
+        "gearboxDenom",
+        "pulleyTeethMotor",
+        "pulleyTeethScrew",
+        "screwLeadUm",
+        "invertPulseDir"
+      ],
+      "properties": {
+        "axisId": { "type": "string" },
+        "enabled": { "type": "boolean" },
+        "channel": { "type": "string" },
+        "motorPulsesPerRev": { "type": "integer", "minimum": 1 },
+        "gearboxNum": { "type": "number", "exclusiveMinimum": 0 },
+        "gearboxDenom": { "type": "number", "exclusiveMinimum": 0 },
+        "pulleyTeethMotor": { "type": "number", "exclusiveMinimum": 0 },
+        "pulleyTeethScrew": { "type": "number", "exclusiveMinimum": 0 },
+        "screwLeadUm": { "type": "number", "exclusiveMinimum": 0 },
+        "invertPulseDir": { "type": "boolean" }
+      },
+      "additionalProperties": true
+    },
+    "MachineDriveConfigDto": {
+      "type": "object",
+      "required": [
+        "schemaId",
+        "revision",
+        "ramTopology",
+        "bendingLengthMm",
+        "screwCenterDistanceMm",
+        "scaleCenterDistanceMm",
+        "maxDaylightMm",
+        "maxStrokeMm",
+        "yFeedbackMode",
+        "aopdLaserGuardInstalled",
+        "axes"
+      ],
+      "properties": {
+        "schemaId": { "type": "string", "const": "MACHINE_DRIVE/1" },
+        "revision": { "type": "integer", "minimum": 1 },
+        "ramTopology": { "type": "string", "enum": ["DualScrewY1Y2"] },
+        "bendingLengthMm": { "type": "number" },
+        "screwCenterDistanceMm": { "type": "number" },
+        "scaleCenterDistanceMm": { "type": "number" },
+        "maxDaylightMm": { "type": "number" },
+        "maxStrokeMm": { "type": "number" },
+        "yFeedbackMode": {
+          "type": "string",
+          "enum": ["WithLinearScale", "WithoutLinearScaleServoOaOb"]
+        },
+        "yScaleResolutionUm": { "type": "number" },
+        "aopdLaserGuardInstalled": { "type": "boolean" },
+        "forceTier": { "type": "string" },
+        "servoRatedRpm": { "type": "number" },
+        "servoMaxRpm": { "type": "number" },
+        "servoRatedTorqueNm": { "type": "number" },
+        "servoMaxPeakTorquePercent": { "type": "number" },
+        "axes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/MachineDriveAxisDto" }
+        }
+      },
+      "additionalProperties": true
+    },
+    "MachineCalibrationLimitsDto": {
+      "type": "object",
+      "required": [
+        "schemaId",
+        "revision",
+        "noScaleComplianceMmPerTon",
+        "maxCompensationCapMm",
+        "maxMotorToScaleSlipMm",
+        "fastApproachSpeedMmS",
+        "defaultMuteOffsetMm",
+        "maxWorkingSpeedMmS",
+        "decompressionDistanceMm",
+        "decompressionSpeedMmS",
+        "fastReturnSpeedMmS",
+        "ramAccMmS2",
+        "ramDecMmS2",
+        "eStopDecMmS2",
+        "sCurveJerkMs",
+        "maxMachineTonnageTon",
+        "maxAllowedTiltMm",
+        "dynamicSkewWarningMm",
+        "criticalSkewTripMm"
+      ],
+      "properties": {
+        "schemaId": { "type": "string", "const": "MACHINE_CALIB/1" },
+        "revision": { "type": "integer", "minimum": 1 },
+        "noScaleComplianceMmPerTon": { "type": "number" },
+        "maxCompensationCapMm": { "type": "number" },
+        "maxMotorToScaleSlipMm": { "type": "number" },
+        "fastApproachSpeedMmS": { "type": "number" },
+        "defaultMuteOffsetMm": { "type": "number" },
+        "maxWorkingSpeedMmS": { "type": "number" },
+        "decompressionDistanceMm": { "type": "number" },
+        "decompressionSpeedMmS": { "type": "number" },
+        "fastReturnSpeedMmS": { "type": "number" },
+        "ramAccMmS2": { "type": "number" },
+        "ramDecMmS2": { "type": "number" },
+        "eStopDecMmS2": { "type": "number" },
+        "sCurveJerkMs": { "type": "number" },
+        "maxMachineTonnageTon": { "type": "number" },
+        "maxAllowedTiltMm": { "type": "number" },
+        "dynamicSkewWarningMm": { "type": "number" },
+        "criticalSkewTripMm": { "type": "number" }
+      },
+      "additionalProperties": true
+    },
+    "BendStepDto": {
+      "type": "object",
+      "required": [
+        "bendIndex",
+        "targetAngleDeg",
+        "bendLengthMm",
+        "backgaugeXMm",
+        "backgaugeRMm",
+        "fingerZ1Mm",
+        "fingerZ2Mm",
+        "openingMm",
+        "speedMmPerSec",
+        "dwellMs"
+      ],
+      "properties": {
+        "bendIndex": { "type": "integer", "minimum": 1 },
+        "targetAngleDeg": { "type": "number" },
+        "bendLengthMm": { "type": "number" },
+        "backgaugeXMm": { "type": "number" },
+        "backgaugeRMm": { "type": "number" },
+        "fingerZ1Mm": { "type": "number" },
+        "fingerZ2Mm": { "type": "number" },
+        "openingMm": { "type": "number" },
+        "speedMmPerSec": { "type": "number" },
+        "dwellMs": { "type": "number" },
+        "y1IndepCorrMm": { "type": "number" },
+        "y2IndepCorrMm": { "type": "number" },
+        "calculation": {
+          "type": "object",
+          "properties": {
+            "status": { "type": "string" },
+            "unloadedAngleDeg": { "type": "number" },
+            "penetrationDepthMm": { "type": "number" },
+            "targetYLeftMm": { "type": "number" },
+            "targetYRightMm": { "type": "number" },
+            "crowningMm": { "type": "number" }
+          },
+          "additionalProperties": true
+        }
+      },
+      "additionalProperties": true
+    },
+    "PartProgramDto": {
+      "type": "object",
+      "required": ["partId", "name", "materialId", "thicknessMm", "punchId", "dieId", "bends"],
+      "properties": {
+        "partId": { "type": "string" },
+        "name": { "type": "string" },
+        "materialId": { "type": "string" },
+        "thicknessMm": { "type": "number", "exclusiveMinimum": 0 },
+        "punchId": { "type": "string" },
+        "dieId": { "type": "string" },
+        "bends": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/BendStepDto" }
+        }
+      },
+      "additionalProperties": true
+    },
+    "PunchDto": {
+      "type": "object",
+      "required": ["punchId", "heightMm", "radiusMm", "angleDeg", "maxLoadTonPerMeter"],
+      "properties": {
+        "punchId": { "type": "string" },
+        "heightMm": { "type": "number", "exclusiveMinimum": 0 },
+        "radiusMm": { "type": "number", "minimum": 0 },
+        "angleDeg": { "type": "number", "exclusiveMinimum": 0 },
+        "maxLoadTonPerMeter": { "type": "number", "exclusiveMinimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "DieDto": {
+      "type": "object",
+      "required": ["dieId", "vOpeningMm", "heightMm", "radiusMm", "angleDeg", "maxLoadTonPerMeter"],
+      "properties": {
+        "dieId": { "type": "string" },
+        "vOpeningMm": { "type": "number", "exclusiveMinimum": 0 },
+        "heightMm": { "type": "number", "exclusiveMinimum": 0 },
+        "radiusMm": { "type": "number", "minimum": 0 },
+        "angleDeg": { "type": "number", "exclusiveMinimum": 0 },
+        "maxLoadTonPerMeter": { "type": "number", "exclusiveMinimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "CollisionEventDto": {
+      "type": "object",
+      "required": ["a", "b", "level"],
+      "properties": {
+        "a": { "type": "string" },
+        "b": { "type": "string" },
+        "level": { "$ref": "#/$defs/CollisionLevel" },
+        "severity": { "type": "string" },
+        "overlap_volume_mm3": { "type": "number" },
+        "point": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": { "type": "number" }
+        },
+        "message": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "SimStateFrame": {
+      "type": "object",
+      "description": "60 Hz WebSocket simulation state frame sent on /ws/sim.",
+      "required": [
+        "schema_version",
+        "type",
+        "machine_id",
+        "world_up",
+        "label",
+        "axes",
+        "spindle_on",
+        "has_fatal_crash",
+        "events",
+        "clearances",
+        "probe_latch",
+        "total_frames",
+        "frame_index",
+        "link_matrices"
+      ],
+      "properties": {
+        "schema_version": { "type": "string", "const": "1.1" },
+        "type": { "type": "string", "const": "sim_state" },
+        "machine_id": { "type": "string" },
+        "world_up": { "type": "string", "enum": ["+Z", "+Y"] },
+        "label": { "type": "string" },
+        "axes": {
+          "type": "object",
+          "additionalProperties": { "type": "number" }
+        },
+        "spindle_on": { "type": "boolean" },
+        "has_fatal_crash": { "type": "boolean" },
+        "events": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/CollisionEventDto" }
+        },
+        "clearances": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["a", "b", "distance_mm"],
+            "properties": {
+              "a": { "type": "string" },
+              "b": { "type": "string" },
+              "distance_mm": { "type": "number" }
+            },
+            "additionalProperties": true
+          }
+        },
+        "probe_latch": {
+          "type": ["object", "null"],
+          "properties": {
+            "sensor_id": { "type": "string" },
+            "plc_input": { "type": "string" },
+            "latched_axes": {
+              "type": "object",
+              "additionalProperties": { "type": "number" }
+            },
+            "overtravel_mm": { "type": "number" },
+            "overtravel_exceeded": { "type": "boolean" }
+          },
+          "additionalProperties": true
+        },
+        "total_frames": { "type": "integer", "minimum": 0 },
+        "frame_index": { "type": "integer", "minimum": 0 },
+        "link_matrices": {
+          "type": "object",
+          "description": "Column-major 16-float rigid 4x4 matrices for THREE.Matrix4.fromArray().",
+          "additionalProperties": {
+            "type": "array",
+            "minItems": 16,
+            "maxItems": 16,
+            "items": { "type": "number" }
+          }
+        },
+        "link_scales": {
+          "type": "object",
+          "description": "Optional non-rigid scale vectors [sx, sy, sz] for linear_stretch links.",
+          "additionalProperties": {
+            "type": "array",
+            "minItems": 3,
+            "maxItems": 3,
+            "items": { "type": "number" }
+          }
+        },
+        "cycle_phase": {
+          "$ref": "#/$defs/CyclePhase"
+        },
+        "pressbrake_state": {
+          "type": "object",
+          "properties": {
+            "pedal": { "$ref": "#/$defs/PedalState" },
+            "safety_sto_latched": { "type": "boolean" },
+            "y1_y2_skew_mm": { "type": "number" },
+            "aopd_blocked": { "type": "boolean" },
+            "crowning_mm": { "type": "number" },
+            "active_fault_codes": {
+              "type": "array",
+              "items": { "type": "string" }
+            }
+          },
+          "additionalProperties": true
+        },
+        "workpiece_deform": {
+          "type": "object",
+          "properties": {
+            "hinge_angles_deg": {
+              "type": "array",
+              "items": { "type": "number" }
+            },
+            "bend_radius_mm": { "type": "number" },
+            "penetration_depth_mm": { "type": "number" },
+            "punch_tip_y_mm": { "type": "number" }
+          },
+          "additionalProperties": true
+        }
+      },
+      "additionalProperties": true
+    },
+    "EmbedPostMessage": {
+      "type": "object",
+      "required": ["channel", "type"],
+      "properties": {
+        "channel": { "type": "string", "const": "machine_sim_studio" },
+        "type": {
+          "type": "string",
+          "enum": [
+            "sim:set_camera",
+            "sim:set_visibility",
+            "sim:select_machine",
+            "sim:push_telemetry",
+            "sim:ready",
+            "sim:collision_alert",
+            "sim:error"
+          ]
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

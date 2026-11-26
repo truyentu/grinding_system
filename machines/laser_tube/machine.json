@@ -1,0 +1,304 @@
+{
+  "schema_version": "1.1",
+  "machine_id": "laser_tube",
+  "display_name": "Fiber Laser Tube Cutter (X/Y/Z + Dual Sync Chucks A1/A2 + U)",
+  "machine_category": "laser_tube",
+  "world_up": "+Z",
+  "units": {
+    "length": "mm",
+    "angle": "deg"
+  },
+  "links": [
+    {
+      "id": "laser_bed",
+      "geometry": {
+        "type": "box",
+        "size": [700.0, 2200.0, 120.0],
+        "color_hex": "#1e293b"
+      },
+      "visibility_group": "SHELL_FRAME",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "laser_safety_enclosure",
+      "geometry": {
+        "type": "extruded_profile",
+        "profile_xy": [
+          [-460.0, 65.0],
+          [-440.0, 65.0],
+          [-440.0, 680.0],
+          [440.0, 680.0],
+          [440.0, 65.0],
+          [460.0, 65.0],
+          [460.0, 700.0],
+          [-460.0, 700.0]
+        ],
+        "extrude_depth": 560.0,
+        "color_hex": "#94a3b8"
+      },
+      "visibility_group": "SHELL_HOOD",
+      "default_visibility": "XRAY_GHOST",
+      "xray_alpha": 0.18
+    },
+    {
+      "id": "gantry_bridge",
+      "geometry": {
+        "type": "extruded_profile",
+        "profile_xy": [
+          [-340.0, 60.0],
+          [-280.0, 60.0],
+          [-280.0, 500.0],
+          [280.0, 500.0],
+          [280.0, 60.0],
+          [340.0, 60.0],
+          [340.0, 560.0],
+          [-340.0, 560.0]
+        ],
+        "extrude_depth": 80.0,
+        "color_hex": "#334155"
+      },
+      "visibility_group": "SHELL_FRAME",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "x_gantry",
+      "geometry": {
+        "type": "box",
+        "size": [130.0, 76.0, 80.0],
+        "color_hex": "#475569"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "z_cutting_head",
+      "geometry": {
+        "type": "box",
+        "size": [68.0, 68.0, 120.0],
+        "color_hex": "#0f172a"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "laser_nozzle",
+      "geometry": {
+        "type": "revolved_profile",
+        "profile_rz": [
+          [0.8, 0.0],
+          [3.0, 0.0],
+          [14.0, 24.0],
+          [16.0, 30.0],
+          [0.8, 30.0]
+        ],
+        "sections": 48,
+        "color_hex": "#d97706"
+      },
+      "visibility_group": "TOOLING",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "y_feed_carriage",
+      "geometry": {
+        "type": "box",
+        "size": [240.0, 140.0, 100.0],
+        "color_hex": "#475569"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "chuck_a1_spindle",
+      "geometry": {
+        "type": "box",
+        "size": [180.0, 70.0, 180.0],
+        "color_hex": "#0284c7"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "chuck_a2_front",
+      "geometry": {
+        "type": "box",
+        "size": [200.0, 70.0, 200.0],
+        "color_hex": "#0369a1"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "u_support_rest",
+      "geometry": {
+        "type": "box",
+        "size": [140.0, 90.0, 110.0],
+        "color_hex": "#64748b"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    }
+  ],
+  "joints": [
+    {
+      "id": "J_Enclosure_Mount",
+      "type": "fixed",
+      "parent": "laser_bed",
+      "child": "laser_safety_enclosure",
+      "origin_xyz": [0.0, 220.0, 0.0],
+      "origin_rpy": [90.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_Gantry_Bridge_Mount",
+      "type": "fixed",
+      "parent": "laser_bed",
+      "child": "gantry_bridge",
+      "origin_xyz": [0.0, 350.0, 0.0],
+      "origin_rpy": [90.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_X",
+      "type": "prismatic",
+      "parent": "laser_bed",
+      "child": "x_gantry",
+      "origin_xyz": [0.0, 260.0, 520.0],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "axis": [1.0, 0.0, 0.0],
+      "limits": [-150.0, 150.0],
+      "home": 0.0
+    },
+    {
+      "id": "J_Z",
+      "type": "prismatic",
+      "parent": "x_gantry",
+      "child": "z_cutting_head",
+      "origin_xyz": [0.0, 0.0, -170.0],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "axis": [0.0, 0.0, 1.0],
+      "limits": [0.0, 140.0],
+      "home": 80.0
+    },
+    {
+      "id": "J_Nozzle_Mount",
+      "type": "fixed",
+      "parent": "z_cutting_head",
+      "child": "laser_nozzle",
+      "origin_xyz": [0.0, 0.0, -90.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_Y",
+      "type": "prismatic",
+      "parent": "laser_bed",
+      "child": "y_feed_carriage",
+      "origin_xyz": [0.0, -700.0, 110.0],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "axis": [0.0, 1.0, 0.0],
+      "limits": [0.0, 600.0],
+      "home": 0.0
+    },
+    {
+      "id": "J_A1",
+      "type": "revolute",
+      "parent": "y_feed_carriage",
+      "child": "chuck_a1_spindle",
+      "origin_xyz": [0.0, 90.0, 150.0],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "axis": [0.0, 1.0, 0.0],
+      "continuous": true,
+      "home": 0.0
+    },
+    {
+      "id": "J_A2",
+      "type": "revolute",
+      "parent": "laser_bed",
+      "child": "chuck_a2_front",
+      "origin_xyz": [0.0, 120.0, 260.0],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "axis": [0.0, 1.0, 0.0],
+      "continuous": true,
+      "home": 0.0,
+      "mimic": {
+        "joint": "J_A1",
+        "multiplier": 1.0,
+        "offset": 0.0
+      }
+    },
+    {
+      "id": "J_U",
+      "type": "prismatic",
+      "parent": "laser_bed",
+      "child": "u_support_rest",
+      "origin_xyz": [0.0, 650.0, 150.0],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "axis": [0.0, 0.0, 1.0],
+      "limits": [-40.0, 80.0],
+      "home": 0.0
+    }
+  ],
+  "axis_mapping": {
+    "X": "J_X",
+    "Y": "J_Y",
+    "Z": "J_Z",
+    "A1": "J_A1",
+    "U": "J_U"
+  },
+  "mounts": {
+    "workpiece": {
+      "parent_link": "chuck_a1_spindle",
+      "origin_xyz": [0.0, 35.0, 0.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    "tool": {
+      "parent_link": "laser_nozzle",
+      "origin_xyz": [0.0, 0.0, 0.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    "active_tool": {
+      "parent_link": "laser_nozzle",
+      "origin_xyz": [0.0, 0.0, 0.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    }
+  },
+  "virtual_sensors": [
+    {
+      "id": "capacitive_height_sensor",
+      "type": "capacitive_height",
+      "sensor_link": "laser_nozzle",
+      "target_group": "WORKPIECE",
+      "plc_input": "ENC5",
+      "overtravel_limit_mm": 0.25
+    },
+    {
+      "id": "tip_touch_latch",
+      "type": "contact_probe",
+      "sensor_link": "laser_nozzle",
+      "target_group": "WORKPIECE",
+      "plc_input": "IN20",
+      "overtravel_limit_mm": 1.5
+    }
+  ],
+  "collision_rules": {
+    "default": "CRITICAL",
+    "ignore_adjacent": true,
+    "advisory_threshold_mm": 0.5,
+    "watchlist": [
+      ["laser_nozzle", "WORKPIECE_STOCK"],
+      ["chuck_a1_spindle", "chuck_a2_front"]
+    ],
+    "pairs": [
+      {
+        "a": "chuck_a2_front",
+        "b": "WORKPIECE_STOCK",
+        "policy": "IGNORE"
+      },
+      {
+        "a": "laser_nozzle",
+        "b": "WORKPIECE_STOCK",
+        "policy": "PROCESS_WHEN_PROBE_ARMED"
+      }
+    ]
+  },
+  "runtime_options": {
+    "default_camera_preset": "ISO_FRONT_RIGHT"
+  }
+}

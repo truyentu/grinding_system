@@ -1,0 +1,726 @@
+[CmdletBinding()]
+param(
+    [ValidateSet("M0", "M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9", "All")]
+    [string]$Milestone = "M0",
+    [string]$StudioRoot = "",
+    [switch]$CheckGitCleanOutsideStudio
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+if ([string]::IsNullOrWhiteSpace($StudioRoot)) {
+    $StudioRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+} else {
+    if (Test-Path -LiteralPath $StudioRoot) {
+        $StudioRoot = (Resolve-Path -LiteralPath $StudioRoot).Path
+    }
+}
+
+$script:Failures = New-Object System.Collections.Generic.List[string]
+$script:Passes = New-Object System.Collections.Generic.List[string]
+
+function Add-Pass {
+    param([string]$Message)
+    $script:Passes.Add($Message) | Out-Null
+    Write-Host "[PASS] $Message" -ForegroundColor Green
+}
+
+function Add-Fail {
+    param([string]$Message)
+    $script:Failures.Add($Message) | Out-Null
+    Write-Host "[FAIL] $Message" -ForegroundColor Red
+}
+
+function Assert-NonEmptyFile {
+    param([string]$RelativePath)
+    $fullPath = Join-Path $StudioRoot $RelativePath
+    if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
+        Add-Fail "Missing required file: $RelativePath"
+        return $null
+    }
+    $item = Get-Item -LiteralPath $fullPath
+    if ($item.Length -le 0) {
+        Add-Fail "File is empty: $RelativePath"
+        return $null
+    }
+    Add-Pass "Exists and non-empty: $RelativePath"
+    return $fullPath
+}
+
+function Assert-FileContainsTokens {
+    param(
+        [string]$RelativePath,
+        [string[]]$Tokens
+    )
+    $fullPath = Assert-NonEmptyFile -RelativePath $RelativePath
+    if ($null -eq $fullPath) {
+        return
+    }
+    $raw = Get-Content -LiteralPath $fullPath -Raw -Encoding UTF8
+    foreach ($token in $Tokens) {
+        if ($raw.IndexOf($token, [System.StringComparison]::Ordinal) -lt 0) {
+            Add-Fail "Token '$token' missing in $RelativePath"
+        } else {
+            Add-Pass "Token '$token' present in $RelativePath"
+        }
+    }
+}
+
+function Assert-JsonContainsValues {
+    param(
+        [object]$Collection,
+        [string[]]$ExpectedValues,
+        [string]$ContextLabel
+    )
+    if ($null -eq $Collection) {
+        Add-Fail "Missing collection for $ContextLabel"
+        return
+    }
+    $items = @($Collection)
+    foreach ($val in $ExpectedValues) {
+        if ($items -contains $val) {
+            Add-Pass "${ContextLabel} includes '$val'"
+        } else {
+            Add-Fail "${ContextLabel} missing '$val'"
+        }
+    }
+}
+
+function Assert-ObjectHasProperties {
+    param(
+        [object]$Obj,
+        [string[]]$PropertyNames,
+        [string]$ContextLabel
+    )
+    if ($null -eq $Obj) {
+        Add-Fail "Missing object for $ContextLabel"
+        return
+    }
+    $existing = @($Obj.PSObject.Properties | ForEach-Object { $_.Name })
+    foreach ($prop in $PropertyNames) {
+        if ($existing -contains $prop) {
+            Add-Pass "${ContextLabel} defines property '$prop'"
+        } else {
+            Add-Fail "${ContextLabel} missing property '$prop'"
+        }
+    }
+}
+
+function Get-SafePropertyValue {
+    param(
+        [object]$Obj,
+        [string]$PropertyName
+    )
+    if ($null -eq $Obj) {
+        return $null
+    }
+    $prop = $Obj.PSObject.Properties[$PropertyName]
+    if ($null -eq $prop) {
+        return $null
+    }
+    return $prop.Value
+}
+
+function Get-SafeNestedProperty {
+    param(
+        [object]$Obj,
+        [string[]]$Path
+    )
+    $current = $Obj
+    foreach ($segment in $Path) {
+        if ($null -eq $current) {
+            return $null
+        }
+        $current = Get-SafePropertyValue -Obj $current -PropertyName $segment
+    }
+    return $current
+}
+
+function Collect-JsonSchemaRefs {
+    param(
+        [object]$Node,
+        [string]$CurrentPath,
+        [System.Collections.Generic.List[object]]$Results
+    )
+    if ($null -eq $Node) {
+        return
+    }
+    if ($Node -is [System.Array]) {
+        for ($i = 0; $i -lt $Node.Length; $i++) {
+            Collect-JsonSchemaRefs -Node $Node[$i] -CurrentPath "${CurrentPath}[$i]" -Results $Results
+        }
+        return
+    }
+    if ($Node -is [System.Management.Automation.PSCustomObject]) {
+        foreach ($prop in $Node.PSObject.Properties) {
+            $childPath = "${CurrentPath}.$($prop.Name)"
+            if ($prop.Name -eq '$ref' -and ($prop.Value -is [string])) {
+                $Results.Add([PSCustomObject]@{
+                    Path = $CurrentPath
+                    Ref  = $prop.Value
+                }) | Out-Null
+            } else {
+                Collect-JsonSchemaRefs -Node $prop.Value -CurrentPath $childPath -Results $Results
+            }
+        }
+    }
+}
+
+function Assert-SchemaRefsValid {
+    param(
+        [object]$Schema,
+        [string]$SchemaLabel
+    )
+    if ($null -eq $Schema) {
+        Add-Fail "${SchemaLabel}: cannot validate `$ref pointers because schema is null"
+        return
+    }
+    $defsObj = Get-SafePropertyValue -Obj $Schema -PropertyName '$defs'
+    if ($null -eq $defsObj) {
+        Add-Fail "${SchemaLabel}: missing '`$defs' object for `$ref resolution"
+        return
+    }
+    $defNames = @($defsObj.PSObject.Properties | ForEach-Object { $_.Name })
+    $refs = New-Object 'System.Collections.Generic.List[object]'
+    Collect-JsonSchemaRefs -Node $Schema -CurrentPath '$' -Results $refs
+    if ($refs.Count -eq 0) {
+        Add-Fail "${SchemaLabel}: expected at least one '`$ref' pointer, found 0"
+        return
+    }
+    $danglingCount = 0
+    foreach ($entry in $refs) {
+        $refStr = [string]$entry.Ref
+        if ($refStr -match '^#/\$defs/([^/]+)$') {
+            $defName = $Matches[1]
+            if (-not ($defNames -contains $defName)) {
+                $danglingCount++
+                Add-Fail "${SchemaLabel}: dangling `$ref '$refStr' at $($entry.Path) (not found in `$defs)"
+            }
+        } elseif ($refStr.StartsWith('#/$defs/', [System.StringComparison]::Ordinal)) {
+            $danglingCount++
+            Add-Fail "${SchemaLabel}: unsupported or dangling `$ref '$refStr' at $($entry.Path)"
+        } else {
+            $danglingCount++
+            Add-Fail "${SchemaLabel}: non-local or malformed `$ref '$refStr' at $($entry.Path)"
+        }
+    }
+    if ($danglingCount -eq 0) {
+        Add-Pass "${SchemaLabel}: all $($refs.Count) `$ref pointers resolve in `$defs"
+    }
+}
+
+function Parse-JsonFile {
+    param([string]$RelativePath)
+    $fullPath = Assert-NonEmptyFile -RelativePath $RelativePath
+    if ($null -eq $fullPath) {
+        return $null
+    }
+    try {
+        $raw = Get-Content -LiteralPath $fullPath -Raw -Encoding UTF8
+        $parsed = $raw | ConvertFrom-Json
+        Add-Pass "Parsed valid JSON: $RelativePath"
+        return $parsed
+    } catch {
+        Add-Fail "Invalid JSON in ${RelativePath}: $($_.Exception.Message)"
+        return $null
+    }
+}
+
+function Test-GitBoundaryClean {
+    if (-not $CheckGitCleanOutsideStudio) {
+        return
+    }
+    $gitCmd = Get-Command "git" -ErrorAction SilentlyContinue
+    if ($null -eq $gitCmd) {
+        Write-Host "[WARN] -CheckGitCleanOutsideStudio requested, but 'git' is not installed on host; skipping git status." -ForegroundColor Yellow
+        return
+    }
+    $workspaceRoot = Split-Path -Path $StudioRoot -Parent
+    $gitDir = Join-Path $workspaceRoot ".git"
+    if (-not (Test-Path -LiteralPath $gitDir)) {
+        Write-Host "[WARN] No .git repository found at $workspaceRoot; skipping git status." -ForegroundColor Yellow
+        return
+    }
+    $statusLines = & git -C $workspaceRoot status --porcelain
+    foreach ($line in $statusLines) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        $rel = $line.Substring(3).Trim()
+        if (-not ($rel -like "machine_sim_studio*")) {
+            Add-Fail "Git modification detected outside machine_sim_studio/: $line"
+        }
+    }
+    Add-Pass "Git boundary check completed"
+}
+
+function Test-GateM0 {
+    Write-Host "`n=== Gate Check: M0 (Governance, Frozen Contracts v1.1, Verify Harness) ===" -ForegroundColor Cyan
+
+    if (-not (Test-Path -LiteralPath $StudioRoot -PathType Container)) {
+        Add-Fail "StudioRoot does not exist: $StudioRoot"
+        return
+    }
+
+    # 1. Governance Docs
+    Assert-FileContainsTokens -RelativePath "docs\00-AGENT-PROTOCOL.md" -Tokens @(
+        "Carbon", "Neon", "TDD", "contracts", "verify_gate.ps1"
+    )
+    Assert-FileContainsTokens -RelativePath "docs\01-ROADMAP-AND-MILESTONES.md" -Tokens @(
+        "M0", "M1", "M2", "M3", "M4", "M5", "M6", "Exit Gate",
+        "mr_ae20_4axis_grinder", "custom_5axis_xyzbc_grinder",
+        "GrindingSubtractivePlugin", "SMC606-IEC", "E01..E26", "laser_tube", "welder_3p2r", "painter_3p2r"
+    )
+    Assert-FileContainsTokens -RelativePath "docs\02-STATUS.md" -Tokens @(
+        "uv", "Node.js", "Git", "2,483"
+    )
+    Assert-FileContainsTokens -RelativePath "docs\03-DECISIONS.md" -Tokens @(
+        "ADR-001", "manifold3d", "world_up", "dual_gantry_coupled", "drivetrain_ratio", "linear_stretch", "PowerShell 5.1"
+    )
+
+    # 2. Contracts Index & Normative Markdown Specs
+    Assert-FileContainsTokens -RelativePath "docs\contracts\README.md" -Tokens @(
+        "1.1", "FROZEN"
+    )
+    Assert-FileContainsTokens -RelativePath "docs\contracts\kinematics-and-frames.v1.1.md" -Tokens @(
+        "+Z", "+Y", "dual_gantry_coupled", "Y1", "Y2", "tilt_sign = -1", "drivetrain_ratio", "linear_stretch"
+    )
+    Assert-FileContainsTokens -RelativePath "docs\contracts\collision-and-safety.v1.1.md" -Tokens @(
+        "CRITICAL", "ADVISORY", "PROCESS", "GUARD_TRIP", "SOLID", "XRAY_GHOST", "HIDDEN", "0.18", "< 0.1 um"
+    )
+    Assert-FileContainsTokens -RelativePath "docs\contracts\wire-protocol.v1.1.md" -Tokens @(
+        "/api/machines", "/ws/sim", "/ws/telemetry", "TelemetryFrame", "SimStateFrame", "Float32Array", "Uint32Array"
+    )
+    Assert-FileContainsTokens -RelativePath "docs\contracts\embed-mode.v1.1.md" -Tokens @(
+        "?embed=true", "ISO_FRONT_RIGHT", "FRONT_OPERATOR", "SIDE_THROAT_CUTAWAY", "REAR_BACKGAUGE", "TOP_DRIVETRAIN", "postMessage"
+    )
+
+    # 3. machine-manifest.v1.1.schema.json structural validation
+    $manifestSchema = Parse-JsonFile -RelativePath "docs\contracts\machine-manifest.v1.1.schema.json"
+    if ($null -ne $manifestSchema) {
+        # BS-2: Recursive $ref -> $defs resolution
+        Assert-SchemaRefsValid -Schema $manifestSchema -SchemaLabel "manifest"
+
+        # BS-4: UnitsSpec length=mm, angle=deg
+        $unitsRequired = Get-SafeNestedProperty -Obj $manifestSchema -Path @('$defs', 'UnitsSpec', 'required')
+        Assert-JsonContainsValues -Collection $unitsRequired -ExpectedValues @("length", "angle") -ContextLabel "manifest.UnitsSpec.required"
+        $unitsLengthEnum = Get-SafeNestedProperty -Obj $manifestSchema -Path @('$defs', 'UnitsSpec', 'properties', 'length', 'enum')
+        Assert-JsonContainsValues -Collection $unitsLengthEnum -ExpectedValues @("mm") -ContextLabel "manifest.UnitsSpec.properties.length.enum"
+        $unitsAngleEnum = Get-SafeNestedProperty -Obj $manifestSchema -Path @('$defs', 'UnitsSpec', 'properties', 'angle', 'enum')
+        Assert-JsonContainsValues -Collection $unitsAngleEnum -ExpectedValues @("deg") -ContextLabel "manifest.UnitsSpec.properties.angle.enum"
+
+        $manifestWorldUpEnum = Get-SafeNestedProperty -Obj $manifestSchema -Path @('properties', 'world_up', 'enum')
+        Assert-JsonContainsValues -Collection $manifestWorldUpEnum -ExpectedValues @("+Z", "+Y") -ContextLabel "manifest.world_up.enum"
+        $jointTypeEnum = Get-SafeNestedProperty -Obj $manifestSchema -Path @('$defs', 'JointSpec', 'properties', 'type', 'enum')
+        Assert-JsonContainsValues -Collection $jointTypeEnum -ExpectedValues @("fixed", "prismatic", "revolute", "dual_gantry_coupled", "linear_stretch") -ContextLabel "manifest.JointSpec.type.enum"
+
+        $dualGantryProps = Get-SafeNestedProperty -Obj $manifestSchema -Path @('$defs', 'DualGantryCoupledSpec', 'properties')
+        Assert-ObjectHasProperties -Obj $dualGantryProps -PropertyNames @("primary_axis", "secondary_axis", "span_mm", "tilt_sign", "skew_warning_mm", "skew_trip_mm", "max_tilt_mm") -ContextLabel "manifest.DualGantryCoupledSpec"
+        # BS-1: DualGantryCoupledSpec.properties.tilt_sign.default == -1 (safe PSObject.Properties access)
+        $tiltSignSpec = Get-SafePropertyValue -Obj $dualGantryProps -PropertyName "tilt_sign"
+        if ($null -ne $tiltSignSpec) {
+            Assert-ObjectHasProperties -Obj $tiltSignSpec -PropertyNames @("default") -ContextLabel "manifest.DualGantryCoupledSpec.tilt_sign"
+            $tiltDefault = Get-SafePropertyValue -Obj $tiltSignSpec -PropertyName "default"
+            if ($null -ne $tiltDefault) {
+                try {
+                    if ([double]$tiltDefault -eq -1) {
+                        Add-Pass "manifest.DualGantryCoupledSpec.tilt_sign.default == -1"
+                    } else {
+                        Add-Fail "manifest.DualGantryCoupledSpec.tilt_sign.default must be -1 (got '$tiltDefault')"
+                    }
+                } catch {
+                    Add-Fail "manifest.DualGantryCoupledSpec.tilt_sign.default is not numeric: '$tiltDefault'"
+                }
+            }
+        }
+
+        $drivetrainProps = Get-SafeNestedProperty -Obj $manifestSchema -Path @('$defs', 'DrivetrainRatioSpec', 'properties')
+        Assert-ObjectHasProperties -Obj $drivetrainProps -PropertyNames @("master_axis", "gearbox_num", "gearbox_denom", "pulley_teeth_motor", "pulley_teeth_screw", "screw_lead_mm", "stage") -ContextLabel "manifest.DrivetrainRatioSpec"
+        $linearStretchProps = Get-SafeNestedProperty -Obj $manifestSchema -Path @('$defs', 'LinearStretchSpec', 'properties')
+        Assert-ObjectHasProperties -Obj $linearStretchProps -PropertyNames @("anchor_parent_link", "anchor_target_link", "stretch_axis", "rest_length_mm") -ContextLabel "manifest.LinearStretchSpec"
+        $manifestShellEnum = Get-SafeNestedProperty -Obj $manifestSchema -Path @('$defs', 'ShellVisibilityMode', 'enum')
+        Assert-JsonContainsValues -Collection $manifestShellEnum -ExpectedValues @("SOLID", "XRAY_GHOST", "HIDDEN") -ContextLabel "manifest.ShellVisibilityMode.enum"
+        $manifestCollisionEnum = Get-SafeNestedProperty -Obj $manifestSchema -Path @('$defs', 'CollisionLevel', 'enum')
+        Assert-JsonContainsValues -Collection $manifestCollisionEnum -ExpectedValues @("CRITICAL", "ADVISORY", "PROCESS", "GUARD_TRIP") -ContextLabel "manifest.CollisionLevel.enum"
+
+        # Auditor Strict-Mode Note: guard LinkSpec.properties.xray_alpha.default via PSObject.Properties checks
+        $linkSpecProps = Get-SafeNestedProperty -Obj $manifestSchema -Path @('$defs', 'LinkSpec', 'properties')
+        Assert-ObjectHasProperties -Obj $linkSpecProps -PropertyNames @("xray_alpha") -ContextLabel "manifest.LinkSpec.properties"
+        $xrayAlphaSpec = Get-SafePropertyValue -Obj $linkSpecProps -PropertyName "xray_alpha"
+        if ($null -ne $xrayAlphaSpec) {
+            Assert-ObjectHasProperties -Obj $xrayAlphaSpec -PropertyNames @("default") -ContextLabel "manifest.LinkSpec.xray_alpha"
+            $xrayDefault = Get-SafePropertyValue -Obj $xrayAlphaSpec -PropertyName "default"
+            if ($null -ne $xrayDefault) {
+                try {
+                    if ([double]$xrayDefault -eq 0.18) {
+                        Add-Pass "manifest.LinkSpec.xray_alpha.default == 0.18"
+                    } else {
+                        Add-Fail "manifest.LinkSpec.xray_alpha.default must be 0.18 (got '$xrayDefault')"
+                    }
+                } catch {
+                    Add-Fail "manifest.LinkSpec.xray_alpha.default is not numeric: '$xrayDefault'"
+                }
+            }
+        }
+    }
+
+    # 4. wire-protocol.v1.1.schema.json structural validation
+    $wireSchema = Parse-JsonFile -RelativePath "docs\contracts\wire-protocol.v1.1.schema.json"
+    if ($null -ne $wireSchema) {
+        # BS-2: Recursive $ref -> $defs resolution
+        Assert-SchemaRefsValid -Schema $wireSchema -SchemaLabel "wire"
+
+        $wireCollisionEnum = Get-SafeNestedProperty -Obj $wireSchema -Path @('$defs', 'CollisionLevel', 'enum')
+        Assert-JsonContainsValues -Collection $wireCollisionEnum -ExpectedValues @("CRITICAL", "ADVISORY", "PROCESS", "GUARD_TRIP") -ContextLabel "wire.CollisionLevel.enum"
+        $wireShellEnum = Get-SafeNestedProperty -Obj $wireSchema -Path @('$defs', 'ShellVisibilityMode', 'enum')
+        Assert-JsonContainsValues -Collection $wireShellEnum -ExpectedValues @("SOLID", "XRAY_GHOST", "HIDDEN") -ContextLabel "wire.ShellVisibilityMode.enum"
+        $wireCameraEnum = Get-SafeNestedProperty -Obj $wireSchema -Path @('$defs', 'CameraPreset', 'enum')
+        Assert-JsonContainsValues -Collection $wireCameraEnum -ExpectedValues @("ISO_FRONT_RIGHT", "FRONT_OPERATOR", "SIDE_THROAT_CUTAWAY", "REAR_BACKGAUGE", "TOP_DRIVETRAIN") -ContextLabel "wire.CameraPreset.enum"
+        $wireCycleEnum = Get-SafeNestedProperty -Obj $wireSchema -Path @('$defs', 'CyclePhase', 'enum')
+        Assert-JsonContainsValues -Collection $wireCycleEnum -ExpectedValues @("Idle", "Preparing", "Positioning", "FastApproach", "MuteTransition", "Bending", "Dwell", "Decompression", "Returning", "Completed", "StopRequested", "Stopped", "FaultStopped", "Homing") -ContextLabel "wire.CyclePhase.enum"
+        $wirePedalEnum = Get-SafeNestedProperty -Obj $wireSchema -Path @('$defs', 'PedalState', 'enum')
+        Assert-JsonContainsValues -Collection $wirePedalEnum -ExpectedValues @("Released", "ReadyMid", "DownBend", "EmergencyStop") -ContextLabel "wire.PedalState.enum"
+
+        # BS-5: TelemetryFrame.required AND TelemetryFrame.properties parity
+        $telemetryRequired = Get-SafeNestedProperty -Obj $wireSchema -Path @('$defs', 'TelemetryFrame', 'required')
+        $telemetryProps = Get-SafeNestedProperty -Obj $wireSchema -Path @('$defs', 'TelemetryFrame', 'properties')
+        $expectedTelemetryFields = @("bootCounter", "sequence", "sourceMonoMs", "clockQuality", "cyclePhase", "stoppedEvidence", "pedal", "safetyStoLatched", "y1Y2SkewMm", "activeFaultCodes", "axes")
+        Assert-JsonContainsValues -Collection $telemetryRequired -ExpectedValues $expectedTelemetryFields -ContextLabel "wire.TelemetryFrame.required"
+        if ($null -ne $telemetryRequired) {
+            $telemetryReqStrings = @($telemetryRequired | ForEach-Object { [string]$_ })
+            Assert-ObjectHasProperties -Obj $telemetryProps -PropertyNames $telemetryReqStrings -ContextLabel "wire.TelemetryFrame.properties"
+        } else {
+            Assert-ObjectHasProperties -Obj $telemetryProps -PropertyNames $expectedTelemetryFields -ContextLabel "wire.TelemetryFrame.properties"
+        }
+
+        # BS-3 & BS-5: SimStateFrame required, properties, and world_up enum
+        $simRequired = Get-SafeNestedProperty -Obj $wireSchema -Path @('$defs', 'SimStateFrame', 'required')
+        $simProps = Get-SafeNestedProperty -Obj $wireSchema -Path @('$defs', 'SimStateFrame', 'properties')
+        $expectedSimFields = @("schema_version", "type", "machine_id", "world_up", "label", "axes", "spindle_on", "has_fatal_crash", "events", "clearances", "probe_latch", "total_frames", "frame_index", "link_matrices")
+        Assert-JsonContainsValues -Collection $simRequired -ExpectedValues $expectedSimFields -ContextLabel "wire.SimStateFrame.required"
+        if ($null -ne $simRequired) {
+            $simReqStrings = @($simRequired | ForEach-Object { [string]$_ })
+            Assert-ObjectHasProperties -Obj $simProps -PropertyNames $simReqStrings -ContextLabel "wire.SimStateFrame.properties"
+        }
+        $simWorldUpEnum = Get-SafeNestedProperty -Obj $wireSchema -Path @('$defs', 'SimStateFrame', 'properties', 'world_up', 'enum')
+        Assert-JsonContainsValues -Collection $simWorldUpEnum -ExpectedValues @("+Z", "+Y") -ContextLabel "wire.SimStateFrame.properties.world_up.enum"
+
+        $wireDefs = Get-SafePropertyValue -Obj $wireSchema -PropertyName '$defs'
+        Assert-ObjectHasProperties -Obj $wireDefs -PropertyNames @("MachineDriveConfigDto", "MachineCalibrationLimitsDto", "PartProgramDto", "PunchDto", "DieDto", "EmbedPostMessage") -ContextLabel "wire.`$defs"
+
+        # BS-5: Key DTO properties aligned with wire-protocol.v1.1.schema.json
+        $driveConfigProps = Get-SafeNestedProperty -Obj $wireSchema -Path @('$defs', 'MachineDriveConfigDto', 'properties')
+        Assert-ObjectHasProperties -Obj $driveConfigProps -PropertyNames @("schemaId", "revision", "ramTopology", "bendingLengthMm", "screwCenterDistanceMm", "scaleCenterDistanceMm", "maxDaylightMm", "maxStrokeMm", "yFeedbackMode", "aopdLaserGuardInstalled", "axes") -ContextLabel "wire.MachineDriveConfigDto.properties"
+        $yFeedbackEnum = Get-SafeNestedProperty -Obj $wireSchema -Path @('$defs', 'MachineDriveConfigDto', 'properties', 'yFeedbackMode', 'enum')
+        Assert-JsonContainsValues -Collection $yFeedbackEnum -ExpectedValues @("WithLinearScale", "WithoutLinearScaleServoOaOb") -ContextLabel "wire.MachineDriveConfigDto.yFeedbackMode.enum"
+
+        $calibLimitsProps = Get-SafeNestedProperty -Obj $wireSchema -Path @('$defs', 'MachineCalibrationLimitsDto', 'properties')
+        Assert-ObjectHasProperties -Obj $calibLimitsProps -PropertyNames @("schemaId", "revision", "noScaleComplianceMmPerTon", "maxCompensationCapMm", "maxMotorToScaleSlipMm", "fastApproachSpeedMmS", "defaultMuteOffsetMm", "maxWorkingSpeedMmS", "decompressionDistanceMm", "decompressionSpeedMmS", "fastReturnSpeedMmS", "ramAccMmS2", "ramDecMmS2", "eStopDecMmS2", "sCurveJerkMs", "maxMachineTonnageTon", "maxAllowedTiltMm", "dynamicSkewWarningMm", "criticalSkewTripMm") -ContextLabel "wire.MachineCalibrationLimitsDto.properties"
+
+        $partProgramProps = Get-SafeNestedProperty -Obj $wireSchema -Path @('$defs', 'PartProgramDto', 'properties')
+        Assert-ObjectHasProperties -Obj $partProgramProps -PropertyNames @("partId", "name", "materialId", "thicknessMm", "punchId", "dieId", "bends") -ContextLabel "wire.PartProgramDto.properties"
+
+        $punchProps = Get-SafeNestedProperty -Obj $wireSchema -Path @('$defs', 'PunchDto', 'properties')
+        Assert-ObjectHasProperties -Obj $punchProps -PropertyNames @("punchId", "heightMm", "radiusMm", "angleDeg", "maxLoadTonPerMeter") -ContextLabel "wire.PunchDto.properties"
+
+        $dieProps = Get-SafeNestedProperty -Obj $wireSchema -Path @('$defs', 'DieDto', 'properties')
+        Assert-ObjectHasProperties -Obj $dieProps -PropertyNames @("dieId", "vOpeningMm", "heightMm", "radiusMm", "angleDeg", "maxLoadTonPerMeter") -ContextLabel "wire.DieDto.properties"
+
+        $embedProps = Get-SafeNestedProperty -Obj $wireSchema -Path @('$defs', 'EmbedPostMessage', 'properties')
+        Assert-ObjectHasProperties -Obj $embedProps -PropertyNames @("channel", "type", "payload") -ContextLabel "wire.EmbedPostMessage.properties"
+        $embedTypeEnum = Get-SafeNestedProperty -Obj $wireSchema -Path @('$defs', 'EmbedPostMessage', 'properties', 'type', 'enum')
+        Assert-JsonContainsValues -Collection $embedTypeEnum -ExpectedValues @("sim:set_camera", "sim:set_visibility", "sim:select_machine", "sim:push_telemetry", "sim:ready", "sim:collision_alert", "sim:error") -ContextLabel "wire.EmbedPostMessage.type.enum"
+    }
+
+    Test-GitBoundaryClean
+}
+
+$script:PytestCache = @{}
+$script:FrontendBuildResult = $null
+
+function Invoke-BackendPytest {
+    param([string]$TestSelector, [string]$Label)
+    if ($script:PytestCache.ContainsKey($TestSelector)) {
+        if ([bool]$script:PytestCache[$TestSelector]) {
+            Add-Pass "pytest passed ($Label) [cached from current All-Gate run]"
+        } else {
+            Add-Fail "pytest failed ($Label) [cached from current All-Gate run]"
+        }
+        return
+    }
+    $backendDir = Join-Path $StudioRoot "backend"
+    $uvCmd = Get-Command "uv" -ErrorAction SilentlyContinue
+    $venvPytest = Join-Path $backendDir ".venv\Scripts\pytest.exe"
+    if (Test-Path -LiteralPath $venvPytest) {
+        Push-Location $backendDir
+        try {
+            & $venvPytest $TestSelector -q
+            if ($LASTEXITCODE -eq 0) {
+                $script:PytestCache[$TestSelector] = $true
+                Add-Pass "pytest passed ($Label)"
+            } else {
+                $script:PytestCache[$TestSelector] = $false
+                Add-Fail "pytest failed ($Label, exit=$LASTEXITCODE)"
+            }
+        } finally { Pop-Location }
+    } elseif ($null -ne $uvCmd) {
+        Push-Location $backendDir
+        try {
+            & uv run pytest $TestSelector -q
+            if ($LASTEXITCODE -eq 0) {
+                $script:PytestCache[$TestSelector] = $true
+                Add-Pass "uv run pytest passed ($Label)"
+            } else {
+                $script:PytestCache[$TestSelector] = $false
+                Add-Fail "uv run pytest failed ($Label, exit=$LASTEXITCODE)"
+            }
+        } finally { Pop-Location }
+    } else {
+        $script:PytestCache[$TestSelector] = $false
+        Add-Fail "Cannot run backend tests ($Label): neither backend\.venv\Scripts\pytest.exe nor 'uv' is available."
+    }
+}
+
+function Invoke-FrontendBuild {
+    if ($null -ne $script:FrontendBuildResult) {
+        if ([bool]$script:FrontendBuildResult) {
+            Add-Pass "Frontend tests & build passed (npm test + npm run build) [cached from current All-Gate run]"
+        } else {
+            Add-Fail "Frontend tests or build failed [cached from current All-Gate run]"
+        }
+        return
+    }
+    $frontendDir = Join-Path $StudioRoot "frontend"
+    $npmCmd = Get-Command "npm" -ErrorAction SilentlyContinue
+    if ($null -eq $npmCmd) {
+        $script:FrontendBuildResult = $false
+        Add-Fail "Cannot build frontend: 'npm' is not installed."
+        return
+    }
+    Push-Location $frontendDir
+    try {
+        & npm test
+        if ($LASTEXITCODE -ne 0) {
+            $script:FrontendBuildResult = $false
+            Add-Fail "Frontend unit tests failed (npm test exit=$LASTEXITCODE)"
+            return
+        }
+        Add-Pass "Frontend unit tests passed (npm test)"
+
+        & npm run build
+        if ($LASTEXITCODE -eq 0) {
+            $script:FrontendBuildResult = $true
+            Add-Pass "Frontend build passed (npm run build)"
+        } else {
+            $script:FrontendBuildResult = $false
+            Add-Fail "Frontend build failed (exit=$LASTEXITCODE)"
+        }
+    } finally { Pop-Location }
+}
+
+function Test-GateM1 {
+    Write-Host "`n=== Gate Check: M1 (Headless Core Engine v1.1) ===" -ForegroundColor Cyan
+    $required = @(
+        "backend\pyproject.toml",
+        "backend\src\machine_sim\core\manifest_schema.py",
+        "backend\src\machine_sim\core\geometry_builder.py",
+        "backend\src\machine_sim\core\kinematic_tree.py",
+        "backend\src\machine_sim\core\collision_engine.py",
+        "backend\src\machine_sim\core\virtual_sensors.py"
+    )
+    $allPresent = $true
+    foreach ($f in $required) {
+        if ($null -eq (Assert-NonEmptyFile -RelativePath $f)) { $allPresent = $false }
+    }
+    if ($allPresent) {
+        Invoke-BackendPytest -TestSelector "tests" -Label "M1 Core TDD"
+    }
+}
+
+function Test-GateM2 {
+    Write-Host "`n=== Gate Check: M2 (FastAPI + 60Hz WS + React/Three.js + 2 Grinders) ===" -ForegroundColor Cyan
+    $required = @(
+        "backend\src\machine_sim\drivers\trajectory_player.py",
+        "backend\src\machine_sim\server\app.py",
+        "machines\mr_ae20_4axis_grinder\machine.json",
+        "machines\mr_ae20_4axis_grinder\sample_cycle.json",
+        "machines\custom_5axis_xyzbc_grinder\machine.json",
+        "frontend\package.json"
+    )
+    $allPresent = $true
+    foreach ($f in $required) {
+        if ($null -eq (Assert-NonEmptyFile -RelativePath $f)) { $allPresent = $false }
+    }
+    if ($allPresent) {
+        Invoke-BackendPytest -TestSelector "tests" -Label "M2 Server & Grinders"
+        Invoke-FrontendBuild
+    }
+}
+
+function Test-GateM3 {
+    Write-Host "`n=== Gate Check: M3 (GrindingSubtractivePlugin + 2D Edge Metrology) ===" -ForegroundColor Cyan
+    $required = @(
+        "backend\src\machine_sim\plugins\base_plugin.py",
+        "backend\src\machine_sim\plugins\grinding_subtractive.py"
+    )
+    $allPresent = $true
+    foreach ($f in $required) {
+        if ($null -eq (Assert-NonEmptyFile -RelativePath $f)) { $allPresent = $false }
+    }
+    if ($allPresent) {
+        Invoke-BackendPytest -TestSelector "tests" -Label "M3 Boolean & Metrology"
+        Invoke-FrontendBuild
+    }
+}
+
+function Test-GateM4 {
+    Write-Host "`n=== Gate Check: M4 (Visual Machine Builder / URDF + Live SMC606-IEC Bridge) ===" -ForegroundColor Cyan
+    $required = @(
+        "backend\src\machine_sim\core\urdf_io.py",
+        "backend\src\machine_sim\drivers\manual_jog.py",
+        "backend\src\machine_sim\drivers\headless_batch.py",
+        "backend\src\machine_sim\drivers\smc606_bridge.py"
+    )
+    $allPresent = $true
+    foreach ($f in $required) {
+        if ($null -eq (Assert-NonEmptyFile -RelativePath $f)) { $allPresent = $false }
+    }
+    if ($allPresent) {
+        Invoke-BackendPytest -TestSelector "tests" -Label "M4 URDF & SMC606 Bridge"
+        Invoke-FrontendBuild
+    }
+}
+
+function Test-GateM5 {
+    Write-Host "`n=== Gate Check: M5 (7-Axis Electric Servo Pressbrake E01..E26 & TelemetryFrame) ===" -ForegroundColor Cyan
+    $required = @(
+        "machines\electric_servo_pressbrake_7axis\machine.json",
+        "backend\src\machine_sim\plugins\pressbrake_bending.py",
+        "backend\src\machine_sim\drivers\pressbrake_telemetry.py"
+    )
+    $allPresent = $true
+    foreach ($f in $required) {
+        if ($null -eq (Assert-NonEmptyFile -RelativePath $f)) { $allPresent = $false }
+    }
+    if ($allPresent) {
+        Invoke-BackendPytest -TestSelector "tests" -Label "M5 Pressbrake E01..E26"
+        Invoke-FrontendBuild
+    }
+}
+
+function Test-GateM6 {
+    Write-Host "`n=== Gate Check: M6 (Multi-Machine Expansion: Laser Tube & 3P2R Robots) ===" -ForegroundColor Cyan
+    $required = @(
+        "machines\laser_tube\machine.json",
+        "machines\welder_3p2r\machine.json",
+        "machines\painter_3p2r\machine.json",
+        "backend\src\machine_sim\plugins\laser_tube.py",
+        "backend\src\machine_sim\plugins\arc_welding_3p2r.py",
+        "backend\src\machine_sim\plugins\spray_painting_3p2r.py"
+    )
+    $allPresent = $true
+    foreach ($f in $required) {
+        if ($null -eq (Assert-NonEmptyFile -RelativePath $f)) { $allPresent = $false }
+    }
+    if ($allPresent) {
+        Invoke-BackendPytest -TestSelector "tests" -Label "M6 Multi-Machine"
+        Invoke-FrontendBuild
+    }
+}
+
+function Test-GateM7 {
+    Write-Host "`n=== Gate Check: M7 (CAM-Grade CAD Machine Builder STL/STEP/GLB & .msim Archive) ===" -ForegroundColor Cyan
+    $required = @(
+        "backend\src\machine_sim\builder\__init__.py",
+        "backend\src\machine_sim\builder\cad_importer.py",
+        "backend\src\machine_sim\builder\assembly_ops.py",
+        "backend\src\machine_sim\builder\package_archive.py",
+        "frontend\src\utils\cadBuilderHelpers.ts",
+        "frontend\src\components\BuilderViewportAids3D.tsx"
+    )
+    $allPresent = $true
+    foreach ($f in $required) {
+        if ($null -eq (Assert-NonEmptyFile -RelativePath $f)) { $allPresent = $false }
+    }
+    if ($allPresent) {
+        Invoke-BackendPytest -TestSelector "tests" -Label "M7 CAD Machine Builder & .msim Archive"
+        Invoke-FrontendBuild
+    }
+}
+
+function Test-GateM8 {
+    Write-Host "`n=== Gate Check: M8 (Multi-Dialect G-Code / ISO -> MachineSteps & Decoupled ToolSet/Tooling) ===" -ForegroundColor Cyan
+    $required = @(
+        "backend\src\machine_sim\gcode\__init__.py",
+        "backend\src\machine_sim\gcode\machine_steps.py",
+        "backend\src\machine_sim\gcode\iso_compiler.py",
+        "backend\src\machine_sim\tooling\__init__.py",
+        "backend\src\machine_sim\tooling\tool_library.py",
+        "frontend\src\utils\gcodeHelpers.ts",
+        "frontend\src\components\GcodeDebuggerPanel.tsx",
+        "frontend\src\components\ToolingManagerPanel.tsx"
+    )
+    $allPresent = $true
+    foreach ($f in $required) {
+        if ($null -eq (Assert-NonEmptyFile -RelativePath $f)) { $allPresent = $false }
+    }
+    if ($allPresent) {
+        Invoke-BackendPytest -TestSelector "tests" -Label "M8 G-Code Compiler & Tooling Library"
+        Invoke-FrontendBuild
+    }
+}
+
+function Test-GateM9 {
+    Write-Host "`n=== Gate Check: M9 (Live PLC/CNC Variable Mapper ConfigEditor & 1-Click Production Launcher) ===" -ForegroundColor Cyan
+    $required = @(
+        "backend\src\machine_sim\drivers\plc_config_mapper.py",
+        "frontend\src\utils\plcConfigHelpers.ts",
+        "frontend\src\components\PlcConfigEditorPanel.tsx",
+        "scripts\start_studio.ps1"
+    )
+    $allPresent = $true
+    foreach ($f in $required) {
+        if ($null -eq (Assert-NonEmptyFile -RelativePath $f)) { $allPresent = $false }
+    }
+    if ($allPresent) {
+        Invoke-BackendPytest -TestSelector "tests" -Label "M9 PLC ConfigEditor & Single-Port SPA"
+        Invoke-FrontendBuild
+    }
+}
+
+switch ($Milestone) {
+    "M0" { Test-GateM0 }
+    "M1" { Test-GateM1 }
+    "M2" { Test-GateM2 }
+    "M3" { Test-GateM3 }
+    "M4" { Test-GateM4 }
+    "M5" { Test-GateM5 }
+    "M6" { Test-GateM6 }
+    "M7" { Test-GateM7 }
+    "M8" { Test-GateM8 }
+    "M9" { Test-GateM9 }
+    "All" {
+        Test-GateM0
+        Test-GateM1
+        Test-GateM2
+        Test-GateM3
+        Test-GateM4
+        Test-GateM5
+        Test-GateM6
+        Test-GateM7
+        Test-GateM8
+        Test-GateM9
+    }
+}
+
+Write-Host "`n--- Verification Summary ($Milestone) ---" -ForegroundColor Cyan
+Write-Host "StudioRoot : $StudioRoot"
+Write-Host "Passed     : $($script:Passes.Count)"
+Write-Host "Failed     : $($script:Failures.Count)"
+
+if ($script:Failures.Count -gt 0) {
+    Write-Host "GATE RESULT: FAILED" -ForegroundColor Red
+    exit 1
+}
+
+Write-Host "GATE RESULT: PASSED" -ForegroundColor Green
+exit 0

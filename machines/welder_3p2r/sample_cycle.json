@@ -1,0 +1,124 @@
+{
+  "cycle_name": "3P2R MIG/MAG L-Seam Weave Weld & Wrist R Rotation Demo",
+  "workpiece": {
+    "width_mm": 400.0,
+    "length_mm": 300.0,
+    "thickness_mm": 20.0
+  },
+  "waypoints": [
+    {
+      "label": "1. Rapid Approach Above Seam Start",
+      "axes": { "X": 323.06, "Y": 415.0, "Z": 220.0, "R": 0.0, "T": 15.0, "P1": 0.0 },
+      "spindle_on": false,
+      "is_rapid": true,
+      "arm_probe": false,
+      "steps": 8,
+      "dt_s": 0.1,
+      "process_io": {
+        "DO_ArcStart": false,
+        "DO_TouchSenseRelay": false,
+        "DI_TorchCrash_OK": true,
+        "DI_GasFlow_OK": true,
+        "weave_amp_mm": 0.0
+      }
+    },
+    {
+      "label": "2. Lower to 1.5mm Arc Strike Gap",
+      "axes": { "X": 323.06, "Y": 415.0, "Z": 114.0, "R": 0.0, "T": 15.0, "P1": 0.0 },
+      "spindle_on": false,
+      "is_rapid": false,
+      "arm_probe": false,
+      "steps": 8,
+      "dt_s": 0.1,
+      "process_io": {
+        "DO_ArcStart": false,
+        "DO_TouchSenseRelay": false,
+        "DI_TorchCrash_OK": true,
+        "DI_GasFlow_OK": true,
+        "weave_amp_mm": 0.0
+      }
+    },
+    {
+      "label": "3. Seam 1 Weave Weld (+X 220mm, T=15 deg)",
+      "axes": { "X": 543.06, "Y": 415.0, "Z": 114.0, "R": 0.0, "T": 15.0, "P1": 0.0 },
+      "spindle_on": true,
+      "is_rapid": false,
+      "arm_probe": false,
+      "steps": 22,
+      "dt_s": 1.0,
+      "process_io": {
+        "DO_ArcStart": true,
+        "DO_TouchSenseRelay": false,
+        "DI_TorchCrash_OK": true,
+        "DI_GasFlow_OK": true,
+        "weave_amp_mm": 2.0,
+        "weave_freq_hz": 2.0
+      }
+    },
+    {
+      "label": "4. Retract & Rotate Wrist R -> 90 deg",
+      "axes": { "X": 685.0, "Y": 443.06, "Z": 170.0, "R": 90.0, "T": 15.0, "P1": 0.0 },
+      "spindle_on": false,
+      "is_rapid": false,
+      "arm_probe": false,
+      "steps": 12,
+      "dt_s": 0.15,
+      "process_io": {
+        "DO_ArcStart": false,
+        "DO_TouchSenseRelay": false,
+        "DI_TorchCrash_OK": true,
+        "DI_GasFlow_OK": true,
+        "weave_amp_mm": 0.0
+      }
+    },
+    {
+      "label": "5. Lower to Seam 2 Start",
+      "axes": { "X": 685.0, "Y": 443.06, "Z": 114.0, "R": 90.0, "T": 15.0, "P1": 0.0 },
+      "spindle_on": false,
+      "is_rapid": false,
+      "arm_probe": false,
+      "steps": 6,
+      "dt_s": 0.1,
+      "process_io": {
+        "DO_ArcStart": false,
+        "DO_TouchSenseRelay": false,
+        "DI_TorchCrash_OK": true,
+        "DI_GasFlow_OK": true,
+        "weave_amp_mm": 0.0
+      }
+    },
+    {
+      "label": "6. Seam 2 Weld (+Y 90mm, R=90 deg)",
+      "axes": { "X": 685.0, "Y": 533.06, "Z": 114.0, "R": 90.0, "T": 15.0, "P1": 0.0 },
+      "spindle_on": true,
+      "is_rapid": false,
+      "arm_probe": false,
+      "steps": 12,
+      "dt_s": 0.75,
+      "process_io": {
+        "DO_ArcStart": true,
+        "DO_TouchSenseRelay": false,
+        "DI_TorchCrash_OK": true,
+        "DI_GasFlow_OK": true,
+        "weave_amp_mm": 1.5,
+        "weave_freq_hz": 2.0
+      }
+    },
+    {
+      "label": "7. Post-Gas Retract & Return Home",
+      "axes": { "X": 400.0, "Y": 415.0, "Z": 260.0, "R": 0.0, "T": 0.0, "P1": 0.0 },
+      "spindle_on": false,
+      "is_rapid": true,
+      "arm_probe": false,
+      "steps": 10,
+      "dt_s": 0.1,
+      "process_io": {
+        "DO_ArcStart": false,
+        "DO_TouchSenseRelay": false,
+        "DI_TorchCrash_OK": true,
+        "DI_GasFlow_OK": true,
+        "weave_amp_mm": 0.0
+      }
+    }
+  ]
+}

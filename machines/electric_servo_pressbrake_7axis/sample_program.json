@@ -1,0 +1,174 @@
+{
+  "part": {
+    "partId": "P-BOX-01",
+    "name": "TRAY-S235-3MM",
+    "materialId": "MAT-S235",
+    "thicknessMm": 3.0,
+    "punchId": "BIU-013",
+    "dieId": "OZU-013",
+    "bends": [
+      {
+        "bendIndex": 1,
+        "targetAngleDeg": 90.0,
+        "bendLengthMm": 1600.0,
+        "backgaugeXMm": 100.0,
+        "backgaugeRMm": 20.0,
+        "fingerZ1Mm": 550.0,
+        "fingerZ2Mm": 1950.0,
+        "openingMm": 80.0,
+        "speedMmPerSec": 10.0,
+        "dwellMs": 250,
+        "y1IndepCorrMm": 0.0,
+        "y2IndepCorrMm": 0.0,
+        "calculation": {
+          "status": "CalculatedSim",
+          "unloadedAngleDeg": 90.0,
+          "penetrationDepthMm": 5.42,
+          "targetYLeftMm": 144.58,
+          "targetYRightMm": 144.58,
+          "crowningMm": 0.12
+        }
+      }
+    ]
+  },
+  "punch": {
+    "punchId": "BIU-013",
+    "heightMm": 120.0,
+    "radiusMm": 1.0,
+    "angleDeg": 86.0,
+    "maxLoadTonPerMeter": 100.0
+  },
+  "die": {
+    "dieId": "OZU-013",
+    "vOpeningMm": 24.0,
+    "heightMm": 60.0,
+    "radiusMm": 2.5,
+    "angleDeg": 86.0,
+    "maxLoadTonPerMeter": 100.0
+  },
+  "drive": {
+    "schemaId": "MACHINE_DRIVE/1",
+    "revision": 1,
+    "ramTopology": "DualScrewY1Y2",
+    "bendingLengthMm": 2500.0,
+    "screwCenterDistanceMm": 2150.0,
+    "scaleCenterDistanceMm": 2050.0,
+    "maxDaylightMm": 420.0,
+    "maxStrokeMm": 200.0,
+    "yFeedbackMode": "WithLinearScale",
+    "yScaleResolutionUm": 1.0,
+    "aopdLaserGuardInstalled": true,
+    "forceTier": "Tier2Rs485Modbus",
+    "servoRatedRpm": 2000,
+    "servoMaxRpm": 3000,
+    "servoRatedTorqueNm": 19.1,
+    "servoMaxPeakTorquePercent": 250,
+    "axes": [
+      {
+        "axisId": "Y1",
+        "enabled": true,
+        "channel": "Db25Axis0",
+        "motorPulsesPerRev": 10000,
+        "gearboxNum": 5,
+        "gearboxDenom": 1,
+        "pulleyTeethMotor": 24,
+        "pulleyTeethScrew": 48,
+        "screwLeadUm": 16000,
+        "invertPulseDir": false
+      },
+      {
+        "axisId": "Y2",
+        "enabled": true,
+        "channel": "Db25Axis1",
+        "motorPulsesPerRev": 10000,
+        "gearboxNum": 5,
+        "gearboxDenom": 1,
+        "pulleyTeethMotor": 24,
+        "pulleyTeethScrew": 48,
+        "screwLeadUm": 16000,
+        "invertPulseDir": false
+      },
+      {
+        "axisId": "X",
+        "enabled": true,
+        "channel": "Db25Axis2",
+        "motorPulsesPerRev": 10000,
+        "gearboxNum": 1,
+        "gearboxDenom": 1,
+        "pulleyTeethMotor": 20,
+        "pulleyTeethScrew": 40,
+        "screwLeadUm": 10000,
+        "invertPulseDir": false
+      },
+      {
+        "axisId": "R",
+        "enabled": true,
+        "channel": "Db25Axis3",
+        "motorPulsesPerRev": 10000,
+        "gearboxNum": 5,
+        "gearboxDenom": 1,
+        "pulleyTeethMotor": 20,
+        "pulleyTeethScrew": 20,
+        "screwLeadUm": 5000,
+        "invertPulseDir": false
+      },
+      {
+        "axisId": "Z1",
+        "enabled": true,
+        "channel": "Db25Axis4",
+        "motorPulsesPerRev": 10000,
+        "gearboxNum": 1,
+        "gearboxDenom": 1,
+        "pulleyTeethMotor": 20,
+        "pulleyTeethScrew": 30,
+        "screwLeadUm": 20000,
+        "invertPulseDir": false
+      },
+      {
+        "axisId": "Z2",
+        "enabled": true,
+        "channel": "Db25Axis5",
+        "motorPulsesPerRev": 10000,
+        "gearboxNum": 1,
+        "gearboxDenom": 1,
+        "pulleyTeethMotor": 20,
+        "pulleyTeethScrew": 30,
+        "screwLeadUm": 20000,
+        "invertPulseDir": true
+      },
+      {
+        "axisId": "CROWN",
+        "enabled": true,
+        "channel": "EtherCatEm02DpCh0",
+        "motorPulsesPerRev": 4000,
+        "gearboxNum": 10,
+        "gearboxDenom": 1,
+        "pulleyTeethMotor": 20,
+        "pulleyTeethScrew": 20,
+        "screwLeadUm": 4000,
+        "invertPulseDir": false
+      }
+    ]
+  },
+  "calibration": {
+    "schemaId": "MACHINE_CALIB/1",
+    "revision": 1,
+    "noScaleComplianceMmPerTon": 0.014,
+    "maxCompensationCapMm": 2.0,
+    "maxMotorToScaleSlipMm": 1.5,
+    "fastApproachSpeedMmS": 100.0,
+    "defaultMuteOffsetMm": 4.0,
+    "maxWorkingSpeedMmS": 10.0,
+    "decompressionDistanceMm": 0.6,
+    "decompressionSpeedMmS": 4.0,
+    "fastReturnSpeedMmS": 110.0,
+    "ramAccMmS2": 800.0,
+    "ramDecMmS2": 800.0,
+    "eStopDecMmS2": 2000.0,
+    "sCurveJerkMs": 60,
+    "maxMachineTonnageTon": 32.0,
+    "maxAllowedTiltMm": 1.5,
+    "dynamicSkewWarningMm": 0.3,
+    "criticalSkewTripMm": 1.0
+  }
+}

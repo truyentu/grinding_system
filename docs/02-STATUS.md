@@ -1,0 +1,60 @@
+# 02 — Project Status & Environment Baseline
+
+- **Last Updated:** 2026-11-25
+- **Active Milestone:** `Post-M9 Hardening` — Full Platform Audit Remediation (`P0 + P1 + P2`) & `ADR-008`
+- **Current State:** `ALL_PHASE1_AND_PHASE2_M0_TO_M9_PLUS_HARDENING_PASSED`
+- **Active Milestone Plan:** `docs/audits/2026-11-25-boost-full-platform-audit.md` (Section 5 `P0 + P1 + P2` authorized by user)
+- **Completed Milestone Plans:**
+  - `docs/plans/M1-CORE-ENGINE-PLAN.md`
+  - `docs/plans/M2-STUDIO-AND-GRINDERS-PLAN.md`
+  - `docs/plans/M3-GRINDING-SUBTRACTIVE-METROLOGY-PLAN.md`
+  - `docs/plans/M4-BUILDER-AND-SMC606-BRIDGE-PLAN.md`
+  - `docs/plans/M5-PRESSBRAKE-7AXIS-PLAN.md`
+  - `docs/plans/M6-MULTI-MACHINE-EXPANSION-PLAN.md`
+  - `docs/plans/M7-CAD-MACHINE-BUILDER-PLAN.md`
+  - `docs/plans/M8-GCODE-STEPS-AND-TOOLING-PLAN.md`
+  - `docs/plans/M9-PLC-CONFIG-EDITOR-AND-PRODUCTION-PLAN.md`
+- **Next Action:** Present independent M9 & `All-Gate (M0–M9)` verification report to user and run live Single-Port Studio (`http://127.0.0.1:8000/`).
+
+---
+
+## Milestone Tracker
+
+| Milestone | Description | Status | Exit Gate Verification |
+| :--- | :--- | :--- | :--- |
+| **M0** | Governance docs, frozen `v1.1` contracts, `verify_gate.ps1`, env & baseline audit | `PASSED` *(User Approved)* | `verify_gate.ps1 -Milestone M0` (`269/269`, `VICTORY CONFIRMED`) |
+| **M1** | Headless Core Engine v1.1 (Python 3.12 TDD) | `PASSED` *(User Approved)* | `verify_gate.ps1 -Milestone M1` (`7/7`, `42/42` core pytest, `0.712 ms` clean / `1.141 ms` overlap collision) |
+| **M2** | FastAPI + 60 Hz WS + React/Three.js UI + 2 Grinders | `PASSED` *(User Approved)* | `verify_gate.ps1 -Milestone M2` (`8/8`, `51/51 pytest`, `npm run build` 0 errors, `7/7` frontend tests) |
+| **M3** | `GrindingSubtractivePlugin` + 2D Edge Metrology | `PASSED` *(User Approved)* | `verify_gate.ps1 -Milestone M3` (`4/4`, `60/60 pytest`, `0.0000°` / `0.0000 mm` analytical metrology error, `15/15` FE tests, Python->TS binary `0x01` interop verified) |
+| **M4** | Visual Machine Builder (3D Gizmo/URDF) + Live `SMC606-IEC` Bridge | `PASSED` *(User Approved)* | `verify_gate.ps1 -Milestone M4` (`6/6`, `79/79 pytest`, `134.9x` batch speedup, `1.01 ms` SMC606 SIL latency, `22/22` FE tests, Python<->TS SE(3) error `7.1e-15 mm`) |
+| **M5** | 7-Axis Electric Servo Pressbrake (`E01..E26`) + `.NET TelemetryFrame` | `PASSED` *(User Approved)* | `verify_gate.ps1 -Milestone M5` (`5/5`, `87/87 pytest`, `npm run build` 0 errors, `28/28` FE tests, `E22` 90° binary `0x01` Python->TS interop verified) |
+| **M6** | Multi-Machine Expansion (`laser_tube`, `welder_3p2r`, `painter_3p2r`) | `PASSED` *(User Approved)* | `verify_gate.ps1 -Milestone M6` (`8/8`, `105/105 pytest`, `npm run build` 0 errors, `33/33` FE tests, `core/` 100% unmodified, `-Milestone All` `307/307` M0–M6 PASSED) |
+| **M7** | CAM-Grade CAD Machine Builder (`STL/STEP/GLB`) & Portable `.msim` Archive | `PASSED` *(User Approved)* | `verify_gate.ps1 -Milestone M7` (`8/8`, `111/111 pytest`, `npm run build` 0 errors, `40/40` FE tests, STEP `1.49e-6 mm` & `Pivot-Only` `1.91e-6 mm` drift) |
+| **M8** | Multi-Dialect G-Code / ISO -> `MachineSteps` & `ToolSet`/`Tooling` Library | `PASSED` *(User Approved)* | `verify_gate.ps1 -Milestone M8` (`10/10`, `119/119 pytest`, `npm run build` 0 errors, `48/48` FE tests, 3 real `output/*.nc` compiled + `1A1<->12V9` hot-swap verified) |
+| **M9** | Live PLC/CNC Variable Mapper (`ConfigEditor`) & 1-Click Production Launcher | `PASSED` *(User Approved)* | `verify_gate.ps1 -Milestone M9` (`6/6`, `128/128 pytest`, `npm run build` 0 errors, `53/53` FE tests, `start_studio.ps1 -DryRun` exit 0, `-Milestone All` M0–M9 PASSED) |
+| **Post-M9** | Adversarial Audit Remediation (`P0 + P1 + P2`) & `ADR-008` Core Helper Hardening | `PASSED` *(Verified)* | `verify_gate.ps1 -Milestone All` (`332/332`, `147/147 pytest`, `54/54` FE tests, `npm run build` 0 errors, `start_studio.ps1 -DryRun` exit 0) |
+
+---
+
+## Host Environment Tool Audit
+
+Updated after user-approved per-user installation (`2026-11-25`):
+
+| Tool | Required From | Status | Observed Version / Install Path |
+| :--- | :--- | :--- | :--- |
+| **PowerShell** | `M0` | `PRESENT` | `5.1.19041.7844` (Desktop edition; invoke scripts with `-ExecutionPolicy Bypass`) |
+| **`uv`** | `M1` | `PRESENT` | `0.13.10` (`%USERPROFILE%\.local\bin\uv.exe`) |
+| **`Python 3.12`** | `M1` | `PRESENT` | `CPython 3.12.16` (managed via `uv`; `backend\.venv` provisioned) |
+| **`Node.js` (`node`)** | `M2` | `PRESENT` | `v22.23.5` (`%LOCALAPPDATA%\Programs\nodejs\node.exe`, SHA256 verified) |
+| **`npm`** | `M2` | `PRESENT` | `10.9.9` (`%LOCALAPPDATA%\Programs\nodejs\npm.cmd`; works via `npm.cmd` or `-ExecutionPolicy Bypass`) |
+| **`Git` (`git`)** | `M0+` | `PRESENT` | `2.56.1.windows.1` (`%LOCALAPPDATA%\Programs\Git\cmd\git.exe`, SHA256 verified; no `.git` repo in `Grinding_control`) |
+| **`winget`** | *(optional)* | `MISSING` | Not required (official per-user installers used directly) |
+
+---
+
+## Filesystem & Scope Safety Baseline
+
+- **Workspace Root:** `c:\Users\Kamira Industries\Documents\project\Grinding_control`
+- **Pre-existing Files Outside `machine_sim_studio/`:** `2,483` files (unmodified, zero deletions).
+- **Git Repository Status:** `git.exe` installed; no `.git` directory exists in `Grinding_control` unless initialized by explicit user request.
+- **Frozen Contracts:** `docs/contracts/` (`v1.1.0-frozen`, 7 files) — read-only for M1–M6 workers.

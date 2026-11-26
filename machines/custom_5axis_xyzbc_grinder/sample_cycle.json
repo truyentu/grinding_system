@@ -1,0 +1,66 @@
+{
+  "cycle_name": "5-Axis XYZBC Probe & Bevel Chamfer Grinding Demo",
+  "workpiece": {
+    "diameter_mm": 12.0,
+    "length_mm": 75.0,
+    "stickout_mm": 35.0
+  },
+  "waypoints": [
+    {
+      "label": "1. Home & Safe Clear",
+      "axes": { "X": -60.0, "Y": 0.0, "Z": 60.0, "B": 0.0, "C": 0.0 },
+      "spindle_on": false,
+      "is_rapid": true,
+      "arm_probe": false,
+      "steps": 8
+    },
+    {
+      "label": "2. Align Setter Y/Z",
+      "axes": { "X": -10.0, "Y": -90.0, "Z": -45.0, "B": 0.0, "C": 0.0 },
+      "spindle_on": false,
+      "is_rapid": true,
+      "arm_probe": false,
+      "steps": 12
+    },
+    {
+      "label": "3. Probe Touch Tip (LTC0)",
+      "axes": { "X": 3.8, "Y": -90.0, "Z": -45.0, "B": 0.0, "C": 0.0 },
+      "spindle_on": false,
+      "is_rapid": false,
+      "arm_probe": true,
+      "steps": 20
+    },
+    {
+      "label": "4. Retract & Tilt B=15 deg",
+      "axes": { "X": -45.0, "Y": -55.0, "Z": -55.0, "B": 15.0, "C": 0.0 },
+      "spindle_on": false,
+      "is_rapid": true,
+      "arm_probe": false,
+      "steps": 12
+    },
+    {
+      "label": "5. Approach Wheel Rim (5-Axis)",
+      "axes": { "X": -20.0, "Y": -58.0, "Z": -55.0, "B": 15.0, "C": 0.0 },
+      "spindle_on": true,
+      "is_rapid": false,
+      "arm_probe": false,
+      "steps": 10
+    },
+    {
+      "label": "6. 5-Axis Bevel Pass C 0->180",
+      "axes": { "X": -14.5, "Y": -54.0, "Z": -55.0, "B": 15.0, "C": 180.0 },
+      "spindle_on": true,
+      "is_rapid": false,
+      "arm_probe": false,
+      "steps": 24
+    },
+    {
+      "label": "7. Safe Retract & Return Home",
+      "axes": { "X": -60.0, "Y": 0.0, "Z": 60.0, "B": 0.0, "C": 180.0 },
+      "spindle_on": false,
+      "is_rapid": true,
+      "arm_probe": false,
+      "steps": 14
+    }
+  ]
+}

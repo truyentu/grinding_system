@@ -1,0 +1,623 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kamira.local/machine_sim_studio/contracts/machine-manifest.v1.1.schema.json",
+  "title": "Universal Machine Manifest v1.1",
+  "description": "Frozen v1.1 machine package manifest schema for Grinding, 7-Axis Electric Servo Pressbrake, Laser Tube, and 3P2R Robots.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "machine_id",
+    "display_name",
+    "units",
+    "links",
+    "joints",
+    "axis_mapping",
+    "collision_rules"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "enum": ["1.0", "1.1"],
+      "default": "1.1"
+    },
+    "machine_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "display_name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "machine_category": {
+      "type": "string",
+      "enum": ["grinder", "pressbrake", "laser_tube", "welder_3p2r", "painter_3p2r", "generic"],
+      "default": "generic"
+    },
+    "world_up": {
+      "type": "string",
+      "enum": ["+Z", "+Y"],
+      "default": "+Z"
+    },
+    "units": {
+      "$ref": "#/$defs/UnitsSpec"
+    },
+    "links": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/LinkSpec"
+      }
+    },
+    "joints": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/JointSpec"
+      }
+    },
+    "axis_mapping": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "mounts": {
+      "type": "object",
+      "properties": {
+        "workpiece": {
+          "$ref": "#/$defs/MountSpec"
+        },
+        "active_tool": {
+          "$ref": "#/$defs/MountSpec"
+        }
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/MountSpec"
+      }
+    },
+    "virtual_sensors": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/VirtualSensorSpec"
+      }
+    },
+    "collision_rules": {
+      "$ref": "#/$defs/CollisionRulesSpec"
+    },
+    "runtime_options": {
+      "type": "object",
+      "properties": {
+        "y_feedback_mode": {
+          "type": "string",
+          "enum": ["WithLinearScale", "WithoutLinearScaleServoOaOb"]
+        },
+        "aopd_laser_guard_installed": {
+          "type": "boolean",
+          "default": true
+        },
+        "default_camera_preset": {
+          "type": "string",
+          "enum": [
+            "ISO_FRONT_RIGHT",
+            "FRONT_OPERATOR",
+            "SIDE_THROAT_CUTAWAY",
+            "REAR_BACKGAUGE",
+            "TOP_DRIVETRAIN"
+          ],
+          "default": "ISO_FRONT_RIGHT"
+        }
+      },
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "UnitsSpec": {
+      "type": "object",
+      "required": ["length", "angle"],
+      "properties": {
+        "length": {
+          "type": "string",
+          "enum": ["mm"]
+        },
+        "angle": {
+          "type": "string",
+          "enum": ["deg"]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ShellVisibilityMode": {
+      "type": "string",
+      "enum": ["SOLID", "XRAY_GHOST", "HIDDEN"],
+      "default": "SOLID"
+    },
+    "VisibilityGroup": {
+      "type": "string",
+      "enum": [
+        "SHELL_FRAME",
+        "SHELL_HOOD",
+        "SAFETY_GUARD",
+        "TOOLING",
+        "ACTUATOR",
+        "WORKPIECE",
+        "SENSOR"
+      ]
+    },
+    "CollisionLevel": {
+      "type": "string",
+      "enum": ["CRITICAL", "ADVISORY", "PROCESS", "GUARD_TRIP"]
+    },
+    "Vec2": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": {
+        "type": "number"
+      }
+    },
+    "Vec3": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": {
+        "type": "number"
+      }
+    },
+    "GeometrySpec": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["box", "cylinder", "revolved_profile", "extruded_profile", "mesh"]
+        },
+        "size": {
+          "$ref": "#/$defs/Vec3"
+        },
+        "radius": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "length": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "profile_rz": {
+          "type": "array",
+          "minItems": 3,
+          "items": {
+            "$ref": "#/$defs/Vec2"
+          }
+        },
+        "abrasive_segments": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "sections": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 256,
+          "default": 64
+        },
+        "profile_xy": {
+          "type": "array",
+          "minItems": 3,
+          "items": {
+            "$ref": "#/$defs/Vec2"
+          }
+        },
+        "extrude_depth": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "uri": {
+          "type": "string",
+          "minLength": 1
+        },
+        "color_hex": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    "LinkSpec": {
+      "type": "object",
+      "required": ["id", "geometry"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "geometry": {
+          "$ref": "#/$defs/GeometrySpec"
+        },
+        "visibility_group": {
+          "$ref": "#/$defs/VisibilityGroup"
+        },
+        "default_visibility": {
+          "$ref": "#/$defs/ShellVisibilityMode"
+        },
+        "xray_alpha": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "default": 0.18
+        },
+        "feature_flag": {
+          "type": "string",
+          "enum": ["ALWAYS", "LINEAR_SCALE_ENABLED", "AOPD_ENABLED", "CROWN_MOTORIZED"]
+        }
+      },
+      "additionalProperties": true
+    },
+    "MimicSpec": {
+      "type": "object",
+      "required": ["joint"],
+      "properties": {
+        "joint": {
+          "type": "string",
+          "minLength": 1
+        },
+        "multiplier": {
+          "type": "number",
+          "default": 1.0
+        },
+        "offset": {
+          "type": "number",
+          "default": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "DualGantryCoupledSpec": {
+      "type": "object",
+      "required": ["primary_axis", "secondary_axis", "span_mm"],
+      "properties": {
+        "primary_axis": {
+          "type": "string",
+          "default": "Y1"
+        },
+        "secondary_axis": {
+          "type": "string",
+          "default": "Y2"
+        },
+        "span_mm": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 2150.0
+        },
+        "pivot_offset_xyz": {
+          "$ref": "#/$defs/Vec3",
+          "default": [0.0, 0.0, 1250.0]
+        },
+        "translate_axis": {
+          "$ref": "#/$defs/Vec3",
+          "default": [0.0, 1.0, 0.0]
+        },
+        "tilt_axis": {
+          "$ref": "#/$defs/Vec3",
+          "default": [1.0, 0.0, 0.0]
+        },
+        "tilt_sign": {
+          "type": "integer",
+          "enum": [-1, 1],
+          "default": -1
+        },
+        "skew_warning_mm": {
+          "type": "number",
+          "minimum": 0,
+          "default": 0.30
+        },
+        "skew_trip_mm": {
+          "type": "number",
+          "minimum": 0,
+          "default": 1.00
+        },
+        "max_tilt_mm": {
+          "type": "number",
+          "minimum": 0,
+          "default": 1.50
+        },
+        "reference_mm": {
+          "type": "number",
+          "default": 350.0
+        },
+        "pinch_y_mm": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": false
+    },
+    "DrivetrainRatioSpec": {
+      "type": "object",
+      "required": [
+        "master_axis",
+        "gearbox_num",
+        "gearbox_denom",
+        "pulley_teeth_motor",
+        "pulley_teeth_screw",
+        "screw_lead_mm",
+        "stage"
+      ],
+      "properties": {
+        "master_axis": {
+          "type": "string",
+          "minLength": 1
+        },
+        "gearbox_num": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "gearbox_denom": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "pulley_teeth_motor": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "pulley_teeth_screw": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "screw_lead_mm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "pulley_pitch_radius_mm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "stage": {
+          "type": "string",
+          "enum": ["screw", "driver_pulley", "motor_rotor", "belt_uv"]
+        },
+        "invert_dir": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "LinearStretchSpec": {
+      "type": "object",
+      "required": [
+        "anchor_parent_link",
+        "anchor_parent_xyz",
+        "anchor_target_link",
+        "anchor_target_xyz",
+        "stretch_axis",
+        "rest_length_mm"
+      ],
+      "properties": {
+        "anchor_parent_link": {
+          "type": "string",
+          "minLength": 1
+        },
+        "anchor_parent_xyz": {
+          "$ref": "#/$defs/Vec3"
+        },
+        "anchor_target_link": {
+          "type": "string",
+          "minLength": 1
+        },
+        "anchor_target_xyz": {
+          "$ref": "#/$defs/Vec3"
+        },
+        "stretch_axis": {
+          "$ref": "#/$defs/Vec3",
+          "default": [0.0, 1.0, 0.0]
+        },
+        "rest_length_mm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "min_length_mm": {
+          "type": "number",
+          "minimum": 0
+        },
+        "max_length_mm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "JointSpec": {
+      "type": "object",
+      "required": ["id", "type", "parent", "child"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "type": {
+          "type": "string",
+          "enum": ["fixed", "prismatic", "revolute", "dual_gantry_coupled", "linear_stretch"]
+        },
+        "parent": {
+          "type": "string",
+          "minLength": 1
+        },
+        "child": {
+          "type": "string",
+          "minLength": 1
+        },
+        "origin_xyz": {
+          "$ref": "#/$defs/Vec3",
+          "default": [0.0, 0.0, 0.0]
+        },
+        "origin_rpy": {
+          "$ref": "#/$defs/Vec3",
+          "default": [0.0, 0.0, 0.0]
+        },
+        "axis": {
+          "$ref": "#/$defs/Vec3"
+        },
+        "sign": {
+          "type": "integer",
+          "enum": [-1, 1],
+          "default": 1
+        },
+        "limits": {
+          "$ref": "#/$defs/Vec2"
+        },
+        "continuous": {
+          "type": "boolean",
+          "default": false
+        },
+        "home": {
+          "type": "number",
+          "default": 0.0
+        },
+        "mimic": {
+          "$ref": "#/$defs/MimicSpec"
+        },
+        "dual_gantry": {
+          "$ref": "#/$defs/DualGantryCoupledSpec"
+        },
+        "drivetrain_ratio": {
+          "$ref": "#/$defs/DrivetrainRatioSpec"
+        },
+        "linear_stretch": {
+          "$ref": "#/$defs/LinearStretchSpec"
+        }
+      },
+      "additionalProperties": true
+    },
+    "MountSpec": {
+      "type": "object",
+      "required": ["parent_link"],
+      "properties": {
+        "parent_link": {
+          "type": "string",
+          "minLength": 1
+        },
+        "origin_xyz": {
+          "$ref": "#/$defs/Vec3",
+          "default": [0.0, 0.0, 0.0]
+        },
+        "origin_rpy": {
+          "$ref": "#/$defs/Vec3",
+          "default": [0.0, 0.0, 0.0]
+        }
+      },
+      "additionalProperties": false
+    },
+    "VirtualSensorSpec": {
+      "type": "object",
+      "required": ["id", "type", "sensor_link", "target_group", "plc_input"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "type": {
+          "type": "string",
+          "enum": ["contact_probe", "aopd_laser_curtain", "capacitive_height", "limit_switch"]
+        },
+        "sensor_link": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target_group": {
+          "type": "string",
+          "minLength": 1
+        },
+        "plc_input": {
+          "type": "string",
+          "minLength": 1
+        },
+        "overtravel_limit_mm": {
+          "type": "number",
+          "minimum": 0,
+          "default": 1.5
+        }
+      },
+      "additionalProperties": true
+    },
+    "CollisionPairRule": {
+      "type": "object",
+      "required": ["a", "b", "policy"],
+      "properties": {
+        "a": {
+          "type": "string",
+          "minLength": 1
+        },
+        "b": {
+          "type": "string",
+          "minLength": 1
+        },
+        "policy": {
+          "type": "string",
+          "enum": [
+            "IGNORE",
+            "CRITICAL",
+            "ADVISORY",
+            "PROCESS_WHEN_SPINDLE_ON",
+            "PROCESS_WHEN_PROBE_ARMED",
+            "PROCESS_WHEN_BENDING",
+            "GUARD_TRIP_WHEN_AOPD_ACTIVE",
+            "FATAL_CRASH",
+            "PROCESS_CONTACT_WHEN_SPINDLE_ON",
+            "PROBE_CONTACT_WHEN_ARMED"
+          ]
+        },
+        "tolerance_mm": {
+          "type": "number",
+          "minimum": 0,
+          "default": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "CollisionRulesSpec": {
+      "type": "object",
+      "required": ["default"],
+      "properties": {
+        "default": {
+          "type": "string",
+          "enum": ["CRITICAL", "ADVISORY", "IGNORE", "FATAL_CRASH"]
+        },
+        "ignore_adjacent": {
+          "type": "boolean",
+          "default": true
+        },
+        "advisory_threshold_mm": {
+          "type": "number",
+          "minimum": 0,
+          "default": 5.0
+        },
+        "watchlist": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "pairs": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/CollisionPairRule"
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

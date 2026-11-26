@@ -1,0 +1,1700 @@
+"""GrindingSubtractivePlugin: Workpiece Local Frame manifold3d Boolean & 2D Edge Metrology.
+
+Implements ADR-006 and `M3-GRINDING-SUBTRACTIVE-METROLOGY-PLAN.md` Task M3.2:
+- All Boolean cutting operations execute strictly in Workpiece Local Frame using
+  `^Work T_Tool` (`t_work_tool_prev` -> `t_work_tool_curr`), eliminating world-frame
+  rotary drift during C-axis indexing.
+- Fast local-frame Arvo AABB broadphase reject before calling `manifold3d`.
+- Adaptive sub-step swept volume (linear translation + scipy SLERP rotation), using
+  exact pairwise `batch_hull` only when the wheel is verified convex and dense
+  `batch_boolean(..., OpType.Add)` for hollow / revolved wheels so bores & recesses
+  are never falsely filled.
+- Exact pure-NumPy triangle-plane 2D cross-section slicing with Simulation-of-Simplicity
+  degeneracy handling, closed loop chaining, continuous L2 facet fitting, and undercut
+  detection (heel drag, narrow/wiped-out primary land, apex drop, re-entrant overhang).
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import manifold3d as m3d
+import numpy as np
+from pydantic import BaseModel, TypeAdapter
+from scipy.spatial.transform import Rotation, Slerp
+
+from machine_sim.core.geometry_builder import (
+    LinkSolid,
+    build_link_solid,
+    build_workpiece_blank_solid,
+    manifold_to_trimesh,
+    sample_surface_points,
+)
+from machine_sim.core.manifest_schema import (
+    GeometrySpec,
+    MeshGeometrySpec,
+    RevolvedProfileGeometrySpec,
+)
+from machine_sim.plugins.base_plugin import (
+    MeshData,
+    ProcessStepOutput,
+    encode_workpiece_mesh_binary,
+    manifold_to_mesh_data,
+)
+
+_GEOMETRY_SPEC_ADAPTER = TypeAdapter(GeometrySpec)
+
+
+def _aabb_from_manifold(manifold: m3d.Manifold) -> Optional[Tuple[float, float, float, float, float, float]]:
+    if manifold.is_empty():
+        return None
+    bb = manifold.bounding_box()
+    return (
+        float(bb[0]),
+        float(bb[1]),
+        float(bb[2]),
+        float(bb[3]),
+        float(bb[4]),
+        float(bb[5]),
+    )
+
+
+def _arvo_aabb_tuple(
+    center: np.ndarray,
+    half: np.ndarray,
+    pose: np.ndarray,
+) -> Tuple[float, float, float, float, float, float]:
+    cx, cy, cz = float(center[0]), float(center[1]), float(center[2])
+    hx, hy, hz = float(half[0]), float(half[1]), float(half[2])
+
+    r00, r01, r02 = float(pose[0, 0]), float(pose[0, 1]), float(pose[0, 2])
+    r10, r11, r12 = float(pose[1, 0]), float(pose[1, 1]), float(pose[1, 2])
+    r20, r21, r22 = float(pose[2, 0]), float(pose[2, 1]), float(pose[2, 2])
+
+    wcx = r00 * cx + r01 * cy + r02 * cz + float(pose[0, 3])
+    wcy = r10 * cx + r11 * cy + r12 * cz + float(pose[1, 3])
+    wcz = r20 * cx + r21 * cy + r22 * cz + float(pose[2, 3])
+
+    whx = abs(r00) * hx + abs(r01) * hy + abs(r02) * hz
+    why = abs(r10) * hx + abs(r11) * hy + abs(r12) * hz
+    whz = abs(r20) * hx + abs(r21) * hy + abs(r22) * hz
+
+    return (
+        wcx - whx,
+        wcy - why,
+        wcz - whz,
+        wcx + whx,
+        wcy + why,
+        wcz + whz,
+    )
+
+
+def _aabb_union(
+    a: Tuple[float, float, float, float, float, float],
+    b: Tuple[float, float, float, float, float, float],
+) -> Tuple[float, float, float, float, float, float]:
+    return (
+        min(a[0], b[0]),
+        min(a[1], b[1]),
+        min(a[2], b[2]),
+        max(a[3], b[3]),
+        max(a[4], b[4]),
+        max(a[5], b[5]),
+    )
+
+
+def _aabbs_overlap(
+    a: Tuple[float, float, float, float, float, float],
+    b: Tuple[float, float, float, float, float, float],
+    eps: float = 1e-6,
+) -> bool:
+    return (
+        a[0] <= b[3] + eps
+        and b[0] <= a[3] + eps
+        and a[1] <= b[4] + eps
+        and b[1] <= a[4] + eps
+        and a[2] <= b[5] + eps
+        and b[2] <= a[5] + eps
+    )
+
+
+def _detect_convex_manifold(manifold: m3d.Manifold) -> bool:
+    """Return True iff manifold volume matches its convex hull volume within 0.01%."""
+    if manifold.is_empty():
+        return False
+    vol = float(manifold.volume())
+    if vol <= 1e-9:
+        return False
+    hull_vol = float(manifold.hull().volume())
+    if hull_vol <= 1e-9:
+        return False
+    return (vol / hull_vol) >= 0.9999
+
+
+def _normalize_vec3(vec: Sequence[float], label: str) -> np.ndarray:
+    arr = np.asarray(vec, dtype=np.float64).reshape(3)
+    norm = float(np.linalg.norm(arr))
+    if not math.isfinite(norm) or norm <= 1e-12:
+        raise ValueError(f"{label} must be a finite non-zero 3D vector, got {vec}")
+    return arr / norm
+
+
+def _slice_manifold_to_ccw_segments_2d(
+    manifold: m3d.Manifold,
+    origin: np.ndarray,
+    normal: np.ndarray,
+    u_axis: np.ndarray,
+    v_axis: np.ndarray,
+) -> np.ndarray:
+    """Exact pure-NumPy triangle-plane intersection returning CCW 2D segments `(K, 2, 2)`.
+
+    Uses Simulation-of-Simplicity (+1e-11 perturbation on vertices with |d| < 1e-11)
+    so every crossing triangle of a watertight 2-manifold yields exactly one directed
+    segment, guaranteeing closed manifold 2D boundary loops without coplanar degeneracies.
+    """
+    if manifold.is_empty():
+        return np.zeros((0, 2, 2), dtype=np.float64)
+
+    mesh64 = manifold.to_mesh64()
+    verts = np.asarray(mesh64.vert_properties[:, :3], dtype=np.float64)
+    tris = np.asarray(mesh64.tri_verts, dtype=np.int64)
+    if verts.size == 0 or tris.size == 0:
+        return np.zeros((0, 2, 2), dtype=np.float64)
+
+    d = (verts - origin) @ normal
+    d = np.where(np.abs(d) < 1e-11, 1e-11, d)
+
+    d_tri = d[tris]  # (M, 3)
+    pos = d_tri > 0.0
+    pos_count = np.sum(pos, axis=1)
+    cross_mask = (pos_count == 1) | (pos_count == 2)
+    if not np.any(cross_mask):
+        return np.zeros((0, 2, 2), dtype=np.float64)
+
+    c_tris = tris[cross_mask]
+    c_d = d_tri[cross_mask]
+    c_pos = pos[cross_mask]
+    c_cnt = pos_count[cross_mask]
+
+    # Lone vertex has the minority sign; cyclic (lone, o1, o2) preserves triangle winding
+    lone_mask = np.where(c_cnt[:, None] == 1, c_pos, ~c_pos)
+    lone_col = np.argmax(lone_mask, axis=1)
+    o1_col = (lone_col + 1) % 3
+    o2_col = (lone_col + 2) % 3
+
+    rows = np.arange(c_tris.shape[0])
+    v_lone = verts[c_tris[rows, lone_col]]
+    v_o1 = verts[c_tris[rows, o1_col]]
+    v_o2 = verts[c_tris[rows, o2_col]]
+
+    d_lone = c_d[rows, lone_col]
+    d_o1 = c_d[rows, o1_col]
+    d_o2 = c_d[rows, o2_col]
+
+    t1 = d_lone / (d_lone - d_o1)
+    t2 = d_lone / (d_lone - d_o2)
+
+    p1 = v_lone + t1[:, None] * (v_o1 - v_lone)
+    p2 = v_lone + t2[:, None] * (v_o2 - v_lone)
+
+    # Orient each segment CCW around the solid cross-section: tangent ~ (normal x face_normal)
+    face_normal = np.cross(v_o1 - v_lone, v_o2 - v_lone)
+    desired_tangent = np.cross(normal[None, :], face_normal)
+    seg_vec = p2 - p1
+    align = np.sum(desired_tangent * seg_vec, axis=1)
+    flip = align < 0.0
+
+    p_start = np.where(flip[:, None], p2, p1)
+    p_end = np.where(flip[:, None], p1, p2)
+
+    u0 = (p_start - origin) @ u_axis
+    v0 = p_start @ v_axis
+    u1 = (p_end - origin) @ u_axis
+    v1 = p_end @ v_axis
+
+    seg_len = np.hypot(u1 - u0, v1 - v0)
+    keep = seg_len > 1e-10
+    if not np.any(keep):
+        return np.zeros((0, 2, 2), dtype=np.float64)
+
+    segs = np.empty((int(np.sum(keep)), 2, 2), dtype=np.float64)
+    segs[:, 0, 0] = u0[keep]
+    segs[:, 0, 1] = v0[keep]
+    segs[:, 1, 0] = u1[keep]
+    segs[:, 1, 1] = v1[keep]
+    return segs
+
+
+def _polygon_signed_area_2d(pts: Sequence[Tuple[float, float]]) -> float:
+    n = len(pts)
+    if n < 3:
+        return 0.0
+    area2 = 0.0
+    for i in range(n):
+        x0, y0 = pts[i]
+        x1, y1 = pts[(i + 1) % n]
+        area2 += x0 * y1 - x1 * y0
+    return 0.5 * area2
+
+
+def _chain_directed_segments(segs: np.ndarray) -> List[List[Tuple[float, float]]]:
+    """Chain oriented 2D segments `(K, 2, 2)` into closed polygon loops."""
+    k_count = int(segs.shape[0])
+    if k_count == 0:
+        return []
+
+    scale = 1e6  # 1 nm quantization grid for exact vertex matching
+
+    def key_of(u: float, v: float) -> Tuple[int, int]:
+        return (int(round(u * scale)), int(round(v * scale)))
+
+    outgoing: Dict[Tuple[int, int], List[int]] = {}
+    starts = segs[:, 0, :]
+    ends = segs[:, 1, :]
+    for idx in range(k_count):
+        k = key_of(float(starts[idx, 0]), float(starts[idx, 1]))
+        outgoing.setdefault(k, []).append(idx)
+
+    used = np.zeros(k_count, dtype=bool)
+    loops: List[List[Tuple[float, float]]] = []
+
+    def find_next_edge(curr_u: float, curr_v: float) -> Optional[int]:
+        ck = key_of(curr_u, curr_v)
+        cands = outgoing.get(ck)
+        if cands:
+            for c_idx in cands:
+                if not used[c_idx]:
+                    return c_idx
+        # Tiny tolerance fallback if quantized vertex landed across a grid cell boundary
+        unused_idxs = np.flatnonzero(~used)
+        if unused_idxs.size == 0:
+            return None
+        du = starts[unused_idxs, 0] - curr_u
+        dv = starts[unused_idxs, 1] - curr_v
+        dist2 = du * du + dv * dv
+        best_pos = int(np.argmin(dist2))
+        if float(dist2[best_pos]) <= 1e-10:  # <= 1e-5 mm
+            return int(unused_idxs[best_pos])
+        return None
+
+    for start_idx in range(k_count):
+        if used[start_idx]:
+            continue
+        used[start_idx] = True
+        loop: List[Tuple[float, float]] = [
+            (float(starts[start_idx, 0]), float(starts[start_idx, 1]))
+        ]
+        curr_u = float(ends[start_idx, 0])
+        curr_v = float(ends[start_idx, 1])
+        first_u, first_v = loop[0]
+
+        for _ in range(k_count + 1):
+            if math.hypot(curr_u - first_u, curr_v - first_v) <= 1e-5 and len(loop) >= 3:
+                break
+            loop.append((curr_u, curr_v))
+            nxt = find_next_edge(curr_u, curr_v)
+            if nxt is None:
+                break
+            used[nxt] = True
+            curr_u = float(ends[nxt, 0])
+            curr_v = float(ends[nxt, 1])
+
+        if len(loop) >= 3:
+            loops.append(loop)
+
+    return loops
+
+
+def _extract_cw_upper_chain(cw_loop: Sequence[Tuple[float, float]]) -> List[Tuple[float, float]]:
+    """Extract the top end-face boundary walking forward along a CW closed loop."""
+    n = len(cw_loop)
+    if n < 3:
+        return list(cw_loop)
+
+    u_vals = [p[0] for p in cw_loop]
+    u_min = min(u_vals)
+    u_max = max(u_vals)
+    tol = 1e-3
+
+    left_candidates = [i for i, p in enumerate(cw_loop) if p[0] <= u_min + tol]
+    right_candidates = [i for i, p in enumerate(cw_loop) if p[0] >= u_max - tol]
+    idx_left = max(left_candidates, key=lambda i: cw_loop[i][1])
+    idx_right = max(right_candidates, key=lambda i: cw_loop[i][1])
+
+    chain: List[Tuple[float, float]] = []
+    idx = idx_left
+    for _ in range(n + 1):
+        chain.append(cw_loop[idx])
+        if idx == idx_right:
+            break
+        idx = (idx + 1) % n
+    return chain
+
+
+def _clip_polyline_u_min(
+    chain: Sequence[Tuple[float, float]],
+    u_min: float,
+) -> List[Tuple[float, float]]:
+    """Clip an ordered 2D polyline to `u >= u_min` with exact linear boundary interpolation."""
+    if len(chain) < 2:
+        return [p for p in chain if p[0] >= u_min - 1e-9]
+
+    eps = 1e-9
+    out: List[Tuple[float, float]] = []
+
+    def append_pt(pt: Tuple[float, float]) -> None:
+        if not out or math.hypot(pt[0] - out[-1][0], pt[1] - out[-1][1]) > 1e-9:
+            out.append(pt)
+
+    for i in range(len(chain) - 1):
+        u0, v0 = chain[i]
+        u1, v1 = chain[i + 1]
+        in0 = u0 >= u_min - eps
+        in1 = u1 >= u_min - eps
+        if in0 and in1:
+            append_pt((u0, v0))
+            append_pt((u1, v1))
+        elif (not in0) and in1:
+            du = u1 - u0
+            t = (u_min - u0) / du if abs(du) > 1e-15 else 0.0
+            t = max(0.0, min(1.0, t))
+            vc = v0 + t * (v1 - v0)
+            append_pt((u_min, vc))
+            append_pt((u1, v1))
+        elif in0 and (not in1):
+            du = u1 - u0
+            t = (u_min - u0) / du if abs(du) > 1e-15 else 0.0
+            t = max(0.0, min(1.0, t))
+            vc = v0 + t * (v1 - v0)
+            append_pt((u0, v0))
+            append_pt((u_min, vc))
+
+    return out
+
+
+def _fit_segments_l2_line(
+    segs: Sequence[Tuple[Tuple[float, float], Tuple[float, float]]],
+) -> Tuple[float, float, float, float, float]:
+    """Exact continuous L2 principal-line fit over piecewise-linear 2D segments.
+
+    Returns `(mean_u, mean_v, dir_u, dir_v, clearance_angle_deg)` where `(dir_u, dir_v)`
+    is a unit vector oriented toward `+u` and `clearance_angle_deg = atan2(-dir_v, dir_u)`.
+    """
+    total_len = 0.0
+    sum_u = 0.0
+    sum_v = 0.0
+    seg_info: List[Tuple[float, float, float, float, float]] = []
+
+    for (u0, v0), (u1, v1) in segs:
+        du = u1 - u0
+        dv = v1 - v0
+        length = math.hypot(du, dv)
+        if length <= 1e-12:
+            continue
+        mu = 0.5 * (u0 + u1)
+        mv = 0.5 * (v0 + v1)
+        hu = 0.5 * du
+        hv = 0.5 * dv
+        seg_info.append((length, mu, mv, hu, hv))
+        total_len += length
+        sum_u += length * mu
+        sum_v += length * mv
+
+    if total_len <= 1e-12:
+        return (0.0, 0.0, 1.0, 0.0, 0.0)
+
+    mean_u = sum_u / total_len
+    mean_v = sum_v / total_len
+
+    c_uu = 0.0
+    c_uv = 0.0
+    c_vv = 0.0
+    for length, mu, mv, hu, hv in seg_info:
+        du_m = mu - mean_u
+        dv_m = mv - mean_v
+        c_uu += length * (du_m * du_m + (hu * hu) / 3.0)
+        c_uv += length * (du_m * dv_m + (hu * hv) / 3.0)
+        c_vv += length * (dv_m * dv_m + (hv * hv) / 3.0)
+
+    # Analytic principal eigenvector of symmetric 2x2 covariance matrix [[c_uu, c_uv], [c_uv, c_vv]]
+    diff = c_uu - c_vv
+    hyp = math.hypot(diff, 2.0 * c_uv)
+    if hyp <= 1e-18:
+        dir_u, dir_v = 1.0, 0.0
+    else:
+        lam1 = 0.5 * (c_uu + c_vv + hyp)
+        if abs(c_uv) > 1e-18:
+            vx = lam1 - c_vv
+            vy = c_uv
+        elif c_uu >= c_vv:
+            vx, vy = 1.0, 0.0
+        else:
+            vx, vy = 0.0, 1.0
+        norm = math.hypot(vx, vy)
+        dir_u = vx / norm
+        dir_v = vy / norm
+
+    if dir_u < 0.0:
+        dir_u = -dir_u
+        dir_v = -dir_v
+
+    angle_deg = math.degrees(math.atan2(-dir_v, dir_u))
+    return (mean_u, mean_v, dir_u, dir_v, angle_deg)
+
+
+def _point_to_line_dist_2d(
+    pt: Tuple[float, float],
+    mean_u: float,
+    mean_v: float,
+    dir_u: float,
+    dir_v: float,
+) -> float:
+    return abs((pt[0] - mean_u) * (-dir_v) + (pt[1] - mean_v) * dir_u)
+
+
+def _simplify_collinear_profile(
+    chain: Sequence[Tuple[float, float]],
+    tol_mm: float = 1e-4,
+) -> List[List[float]]:
+    """Remove strictly collinear interior points while preserving corners and overhangs."""
+    if len(chain) <= 2:
+        return [[round(p[0], 6), round(p[1], 6)] for p in chain]
+
+    kept: List[Tuple[float, float]] = [chain[0]]
+    for i in range(1, len(chain) - 1):
+        p_prev = kept[-1]
+        p_curr = chain[i]
+        p_next = chain[i + 1]
+        du1 = p_curr[0] - p_prev[0]
+        dv1 = p_curr[1] - p_prev[1]
+        du2 = p_next[0] - p_curr[0]
+        dv2 = p_next[1] - p_curr[1]
+        # Preserve any direction reversal (overhang or step)
+        if du1 * du2 < 0.0:
+            kept.append(p_curr)
+            continue
+        span_u = p_next[0] - p_prev[0]
+        span_v = p_next[1] - p_prev[1]
+        span_len = math.hypot(span_u, span_v)
+        if span_len <= 1e-12:
+            continue
+        perp = abs((p_curr[0] - p_prev[0]) * span_v - (p_curr[1] - p_prev[1]) * span_u) / span_len
+        if perp > tol_mm:
+            kept.append(p_curr)
+    kept.append(chain[-1])
+    return [[round(p[0], 6), round(p[1], 6)] for p in kept]
+
+
+def _extract_facets_from_upper_chain(
+    chain: Sequence[Tuple[float, float]],
+    *,
+    merge_angle_tol_deg: float = 1.5,
+    merge_dist_tol_mm: float = 0.015,
+    min_facet_width_mm: float = 0.01,
+) -> List[Dict[str, Any]]:
+    """Segment an upper 2D profile chain into contiguous planar clearance facets."""
+    forward_segs: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
+    for i in range(len(chain) - 1):
+        a = chain[i]
+        b = chain[i + 1]
+        if (b[0] - a[0]) > 1e-6:
+            forward_segs.append((a, b))
+
+    if not forward_segs:
+        return []
+
+    groups: List[List[Tuple[Tuple[float, float], Tuple[float, float]]]] = [[forward_segs[0]]]
+    for seg in forward_segs[1:]:
+        curr_grp = groups[-1]
+        prev_end = curr_grp[-1][1]
+        seg_start, seg_end = seg
+        gap = math.hypot(seg_start[0] - prev_end[0], seg_start[1] - prev_end[1])
+        mean_u, mean_v, dir_u, dir_v, grp_angle = _fit_segments_l2_line(curr_grp)
+        seg_angle = math.degrees(math.atan2(-(seg_end[1] - seg_start[1]), seg_end[0] - seg_start[0]))
+        perp_end = _point_to_line_dist_2d(seg_end, mean_u, mean_v, dir_u, dir_v)
+
+        if (
+            gap < 5e-3
+            and abs(seg_angle - grp_angle) <= merge_angle_tol_deg
+            and perp_end <= merge_dist_tol_mm
+        ):
+            curr_grp.append(seg)
+        else:
+            groups.append([seg])
+
+    # Drop sub-10-micron triangulation slivers
+    filtered: List[List[Tuple[Tuple[float, float], Tuple[float, float]]]] = []
+    for grp in groups:
+        width = grp[-1][1][0] - grp[0][0][0]
+        if width >= min_facet_width_mm:
+            filtered.append(grp)
+
+    if not filtered:
+        # Keep the widest group if all segments were tiny
+        filtered = [max(groups, key=lambda g: g[-1][1][0] - g[0][0][0])]
+
+    # Re-merge adjacent facets if a tiny corner sliver previously separated identical slopes
+    merged: List[List[Tuple[Tuple[float, float], Tuple[float, float]]]] = [filtered[0]]
+    for grp in filtered[1:]:
+        prev_grp = merged[-1]
+        prev_end = prev_grp[-1][1]
+        next_start = grp[0][0]
+        gap = math.hypot(next_start[0] - prev_end[0], next_start[1] - prev_end[1])
+        _, _, _, _, a_prev = _fit_segments_l2_line(prev_grp)
+        _, _, _, _, a_curr = _fit_segments_l2_line(grp)
+        if gap < 0.02 and abs(a_curr - a_prev) <= merge_angle_tol_deg:
+            prev_grp.extend(grp)
+        else:
+            merged.append(grp)
+
+    facets: List[Dict[str, Any]] = []
+    for idx, grp in enumerate(merged):
+        _, _, _, _, angle_deg = _fit_segments_l2_line(grp)
+        p_start = grp[0][0]
+        p_end = grp[-1][1]
+        width_mm = max(0.0, p_end[0] - p_start[0])
+        if idx == 0:
+            kind = "primary"
+        elif idx == 1:
+            kind = "secondary"
+        else:
+            kind = "other"
+        facets.append(
+            {
+                "kind": kind,
+                "angle_deg": round(float(angle_deg), 4),
+                "width_mm": round(float(width_mm), 5),
+                "p_start": [round(float(p_start[0]), 5), round(float(p_start[1]), 5)],
+                "p_end": [round(float(p_end[0]), 5), round(float(p_end[1]), 5)],
+            }
+        )
+    return facets
+
+
+def _earclip_ccw_polygon_2d(
+    poly: Sequence[Tuple[float, float]],
+) -> List[Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]]:
+    """Triangulate a simple 2D polygon into exact CCW triangles via deterministic ear-clipping."""
+    pts = [(float(p[0]), float(p[1])) for p in poly]
+    if len(pts) > 3 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < 1e-9:
+        pts = pts[:-1]
+    # Remove near-duplicate consecutive vertices
+    cleaned: List[Tuple[float, float]] = []
+    for p in pts:
+        if not cleaned or math.hypot(p[0] - cleaned[-1][0], p[1] - cleaned[-1][1]) > 1e-7:
+            cleaned.append(p)
+    if len(cleaned) > 2 and math.hypot(cleaned[0][0] - cleaned[-1][0], cleaned[0][1] - cleaned[-1][1]) <= 1e-7:
+        cleaned.pop()
+    if len(cleaned) < 3:
+        return []
+    if _polygon_signed_area_2d(cleaned) < 0.0:
+        cleaned.reverse()
+
+    idxs = list(range(len(cleaned)))
+    tris: List[Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]] = []
+
+    def _cross(a: Tuple[float, float], b: Tuple[float, float], c: Tuple[float, float]) -> float:
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    def _pt_in_tri(
+        p: Tuple[float, float],
+        a: Tuple[float, float],
+        b: Tuple[float, float],
+        c: Tuple[float, float],
+    ) -> bool:
+        c1 = _cross(a, b, p)
+        c2 = _cross(b, c, p)
+        c3 = _cross(c, a, p)
+        return c1 >= -1e-10 and c2 >= -1e-10 and c3 >= -1e-10
+
+    guard = 0
+    max_iters = len(idxs) * len(idxs) + 16
+    while len(idxs) > 3 and guard < max_iters:
+        guard += 1
+        ear_found = False
+        m = len(idxs)
+        for k in range(m):
+            ia, ib, ic = idxs[(k - 1) % m], idxs[k], idxs[(k + 1) % m]
+            pa, pb, pc = cleaned[ia], cleaned[ib], cleaned[ic]
+            area2 = _cross(pa, pb, pc)
+            if area2 <= 1e-10:
+                if abs(area2) <= 1e-10:
+                    idxs.pop(k)
+                    ear_found = True
+                    break
+                continue
+            has_inside = False
+            for j_idx in idxs:
+                if j_idx in (ia, ib, ic):
+                    continue
+                if _pt_in_tri(cleaned[j_idx], pa, pb, pc):
+                    has_inside = True
+                    break
+            if not has_inside:
+                tris.append((pa, pb, pc))
+                idxs.pop(k)
+                ear_found = True
+                break
+        if not ear_found:
+            break
+
+    if len(idxs) == 3:
+        pa, pb, pc = cleaned[idxs[0]], cleaned[idxs[1]], cleaned[idxs[2]]
+        if abs(_cross(pa, pb, pc)) > 1e-10:
+            tris.append((pa, pb, pc))
+    return tris
+
+
+def _simplify_closed_rz_loop(
+    loop: Sequence[Tuple[float, float]],
+    tol: float = 1e-4,
+) -> List[Tuple[float, float]]:
+    pts = [(max(0.0, float(r)), float(z)) for r, z in loop]
+    if len(pts) < 3:
+        return pts
+    changed = True
+    while changed and len(pts) > 3:
+        changed = False
+        n = len(pts)
+        for i in range(n):
+            p_prev = pts[(i - 1) % n]
+            p_curr = pts[i]
+            p_next = pts[(i + 1) % n]
+            dx = p_next[0] - p_prev[0]
+            dz = p_next[1] - p_prev[1]
+            seg_len = math.hypot(dx, dz)
+            if seg_len <= 1e-7:
+                pts.pop(i)
+                changed = True
+                break
+            dist = abs(dx * (p_prev[1] - p_curr[1]) - (p_prev[0] - p_curr[0]) * dz) / seg_len
+            if dist <= tol:
+                pts.pop(i)
+                changed = True
+                break
+    return pts
+
+
+def _decompose_convex_polygons_2d(
+    loop: Sequence[Tuple[float, float]],
+) -> List[List[Tuple[float, float]]]:
+    """Hertel-Mehlhorn convex decomposition: merge ear-clipped CCW triangles into minimal convex 2D polygons."""
+    tris = _earclip_ccw_polygon_2d(loop)
+    polys: List[List[Tuple[float, float]]] = [list(t) for t in tris]
+    if len(polys) <= 1:
+        return polys
+
+    def _is_convex_ccw(pts: Sequence[Tuple[float, float]]) -> bool:
+        n = len(pts)
+        for i in range(n):
+            a, b, c = pts[(i - 1) % n], pts[i], pts[(i + 1) % n]
+            cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])
+            if cross < -1e-9:
+                return False
+        return True
+
+    def _pt_eq(p: Tuple[float, float], q: Tuple[float, float]) -> bool:
+        return abs(p[0] - q[0]) <= 1e-8 and abs(p[1] - q[1]) <= 1e-8
+
+    merged_any = True
+    while merged_any:
+        merged_any = False
+        for i in range(len(polys)):
+            if merged_any:
+                break
+            pa = polys[i]
+            na = len(pa)
+            for j in range(i + 1, len(polys)):
+                pb = polys[j]
+                nb = len(pb)
+                found_merge: Optional[List[Tuple[float, float]]] = None
+                for ea in range(na):
+                    u0, u1 = pa[ea], pa[(ea + 1) % na]
+                    for eb in range(nb):
+                        v0, v1 = pb[eb], pb[(eb + 1) % nb]
+                        if _pt_eq(u0, v1) and _pt_eq(u1, v0):
+                            cand = [pa[(ea + k) % na] for k in range(1, na)] + [
+                                pb[(eb + k) % nb] for k in range(1, nb)
+                            ]
+                            if _is_convex_ccw(cand):
+                                found_merge = cand
+                                break
+                    if found_merge is not None:
+                        break
+                if found_merge is not None:
+                    polys[i] = found_merge
+                    polys.pop(j)
+                    merged_any = True
+                    break
+    return polys
+
+
+def _build_convex_sector_wedge_table(
+    wheel_manifold: m3d.Manifold,
+    wheel_spec: Optional[GeometrySpec] = None,
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Decompose a revolved wheel into minimal convex prism wedges `(verts, centers, halves)`.
+
+    Preserves 100% of center bores and 12V9/11V9 hollow dish recesses without ever running
+    `batch_hull` across the whole wheel, while merging coplanar radial triangles via Hertel-Mehlhorn.
+    """
+    loops_rz: List[List[Tuple[float, float]]] = []
+    n_sec = 64
+
+    if isinstance(wheel_spec, RevolvedProfileGeometrySpec):
+        loops_rz = [list(wheel_spec.profile_rz)]
+        n_sec = int(wheel_spec.sections)
+    else:
+        # Auto-detect Z-axisymmetric revolved wheel manifold via meridian half-plane slices
+        bb = wheel_manifold.bounding_box()
+        rx = 0.5 * (float(bb[3]) - float(bb[0]))
+        ry = 0.5 * (float(bb[4]) - float(bb[1]))
+        cx = 0.5 * (float(bb[0]) + float(bb[3]))
+        cy = 0.5 * (float(bb[1]) + float(bb[4]))
+        if abs(cx) > 1e-2 or abs(cy) > 1e-2 or abs(rx - ry) > max(0.05, 0.01 * max(rx, ry)):
+            return None
+
+        segs0 = _slice_manifold_to_ccw_segments_2d(
+            wheel_manifold,
+            origin=np.zeros(3, dtype=np.float64),
+            normal=np.array([0.0, -1.0, 0.0], dtype=np.float64),
+            u_axis=np.array([1.0, 0.0, 0.0], dtype=np.float64),
+            v_axis=np.array([0.0, 0.0, 1.0], dtype=np.float64),
+        )
+        raw_loops = _chain_directed_segments(segs0)
+        pos_loops: List[List[Tuple[float, float]]] = []
+        for lp in raw_loops:
+            if all(p[0] >= 1e-4 for p in lp):
+                simp = _simplify_closed_rz_loop(lp)
+                if len(simp) >= 3 and abs(_polygon_signed_area_2d(simp)) > 1e-4:
+                    if _polygon_signed_area_2d(simp) < 0.0:
+                        simp.reverse()
+                    pos_loops.append(simp)
+        if not pos_loops:
+            return None
+
+        # Infer circular segment count from outer rim vertices
+        mesh64 = wheel_manifold.to_mesh64()
+        verts = np.asarray(mesh64.vert_properties[:, :3], dtype=np.float64)
+        radii = np.hypot(verts[:, 0], verts[:, 1])
+        r_max = float(np.max(radii)) if radii.size else 0.0
+        if r_max > 1e-3:
+            rim_pts = verts[radii >= r_max - 1e-3]
+            if rim_pts.shape[0] >= 16:
+                angs = np.round(np.mod(np.degrees(np.arctan2(rim_pts[:, 1], rim_pts[:, 0])), 360.0), 3)
+                uniq_n = int(np.unique(angs).size)
+                if 16 <= uniq_n <= 256:
+                    n_sec = uniq_n
+
+        # Verify axisymmetric volume agreement (both at 0 deg and 45 deg meridian)
+        try:
+            cs_test = m3d.CrossSection(pos_loops)
+            rev_test = m3d.Manifold.revolve(cs_test, circular_segments=n_sec, revolve_degrees=360.0)
+            vol_orig = float(wheel_manifold.volume())
+            vol_rev = float(rev_test.volume())
+            if vol_orig <= 1e-6 or abs(vol_rev - vol_orig) > 0.01 * vol_orig:
+                return None
+            # Check 45 deg slice area matches 0 deg slice area to reject square frames with bores
+            s45 = math.sqrt(0.5)
+            segs45 = _slice_manifold_to_ccw_segments_2d(
+                wheel_manifold,
+                origin=np.zeros(3, dtype=np.float64),
+                normal=np.array([-s45, s45, 0.0], dtype=np.float64),
+                u_axis=np.array([s45, s45, 0.0], dtype=np.float64),
+                v_axis=np.array([0.0, 0.0, 1.0], dtype=np.float64),
+            )
+            loops45 = [lp for lp in _chain_directed_segments(segs45) if all(p[0] >= 1e-4 for p in lp)]
+            area0 = sum(abs(_polygon_signed_area_2d(lp)) for lp in pos_loops)
+            area45 = sum(abs(_polygon_signed_area_2d(lp)) for lp in loops45)
+            if area0 <= 1e-6 or abs(area45 - area0) > 0.02 * area0:
+                return None
+        except Exception:
+            return None
+
+        loops_rz = pos_loops
+
+    all_polys_2d: List[List[Tuple[float, float]]] = []
+    for lp in loops_rz:
+        polys_lp = _decompose_convex_polygons_2d(lp)
+        if not polys_lp:
+            return None
+        all_polys_2d.extend(polys_lp)
+
+    if not all_polys_2d:
+        return None
+
+    max_k = max(len(p) for p in all_polys_2d)
+    padded_polys = [p + [p[-1]] * (max_k - len(p)) for p in all_polys_2d]
+    polys_arr = np.asarray(padded_polys, dtype=np.float64)  # (P, K, 2) -> [r, z]
+    r_vals = polys_arr[:, :, 0]  # (P, K)
+    z_vals = polys_arr[:, :, 1]  # (P, K)
+
+    angles = np.linspace(0.0, 2.0 * math.pi, n_sec + 1, dtype=np.float64)
+    c0 = np.cos(angles[:-1])  # (S,)
+    s0 = np.sin(angles[:-1])
+    c1 = np.cos(angles[1:])
+    s1 = np.sin(angles[1:])
+
+    # Build (P, S, 2*K, 3) exact planar-faced convex prism vertices in pure vectorized NumPy
+    p_cnt = polys_arr.shape[0]
+    wedges = np.empty((p_cnt, n_sec, 2 * max_k, 3), dtype=np.float64)
+    wedges[:, :, :max_k, 0] = r_vals[:, None, :] * c0[None, :, None]
+    wedges[:, :, :max_k, 1] = r_vals[:, None, :] * s0[None, :, None]
+    wedges[:, :, :max_k, 2] = np.broadcast_to(z_vals[:, None, :], (p_cnt, n_sec, max_k))
+
+    wedges[:, :, max_k:, 0] = r_vals[:, None, :] * c1[None, :, None]
+    wedges[:, :, max_k:, 1] = r_vals[:, None, :] * s1[None, :, None]
+    wedges[:, :, max_k:, 2] = np.broadcast_to(z_vals[:, None, :], (p_cnt, n_sec, max_k))
+
+    flat_verts = wedges.reshape(-1, 2 * max_k, 3)
+    w_min = flat_verts.min(axis=1)
+    w_max = flat_verts.max(axis=1)
+    centers = np.ascontiguousarray(0.5 * (w_min + w_max), dtype=np.float64)
+    halves = np.ascontiguousarray(0.5 * (w_max - w_min), dtype=np.float64)
+    return np.ascontiguousarray(flat_verts, dtype=np.float64), centers, halves
+
+
+def _filter_overlapping_wedges_segment(
+    centers: np.ndarray,
+    halves: np.ndarray,
+    pose_a: np.ndarray,
+    pose_b: np.ndarray,
+    stock_bb: Tuple[float, float, float, float, float, float],
+    eps: float = 1e-6,
+) -> np.ndarray:
+    """Vectorized Arvo AABB filter returning indices of wedges overlapping `stock_bb` over `pose_a -> pose_b`."""
+    ra = pose_a[:3, :3]
+    ta = pose_a[:3, 3]
+    ca = centers @ ra.T + ta
+    ha = halves @ np.abs(ra).T
+
+    rb = pose_b[:3, :3]
+    tb = pose_b[:3, 3]
+    cb = centers @ rb.T + tb
+    hb = halves @ np.abs(rb).T
+
+    u_min = np.minimum(ca - ha, cb - hb)
+    u_max = np.maximum(ca + ha, cb + hb)
+
+    mask = (
+        (u_min[:, 0] <= stock_bb[3] + eps)
+        & (stock_bb[0] <= u_max[:, 0] + eps)
+        & (u_min[:, 1] <= stock_bb[4] + eps)
+        & (stock_bb[1] <= u_max[:, 1] + eps)
+        & (u_min[:, 2] <= stock_bb[5] + eps)
+        & (stock_bb[2] <= u_max[:, 2] + eps)
+    )
+    return np.flatnonzero(mask)
+
+
+def _subtract_batches_with_spatial_z_sectioning(
+    stock: m3d.Manifold,
+    stock_bb: Tuple[float, float, float, float, float, float],
+    cutter_batches: Sequence[Sequence[m3d.Manifold]],
+    z_cut_bounds: Tuple[float, float],
+) -> m3d.Manifold:
+    """Subtract sequential cutter batches directly on a Z-sectioned active workpiece slab."""
+    if not cutter_batches:
+        return stock
+    z_stock_span = float(stock_bb[5] - stock_bb[2])
+    z_lo = float(z_cut_bounds[0]) - 0.5
+    z_hi = float(z_cut_bounds[1]) + 0.5
+
+    use_z_slab = (
+        z_stock_span > 10.0
+        and (z_hi - z_lo) < 0.75 * z_stock_span
+        and (z_lo > float(stock_bb[2]) + 1.0 or z_hi < float(stock_bb[5]) - 1.0)
+    )
+    parts: List[m3d.Manifold] = []
+    active = stock
+    if use_z_slab:
+        if z_lo > float(stock_bb[2]) + 1.0:
+            bot = active.trim_by_plane([0.0, 0.0, -1.0], -z_lo)
+            active = active.trim_by_plane([0.0, 0.0, 1.0], z_lo)
+            if not bot.is_empty():
+                parts.append(bot)
+        if z_hi < float(stock_bb[5]) - 1.0:
+            top = active.trim_by_plane([0.0, 0.0, 1.0], z_hi)
+            active = active.trim_by_plane([0.0, 0.0, -1.0], -z_hi)
+            if not top.is_empty():
+                parts.append(top)
+
+    for batch in cutter_batches:
+        if active.is_empty():
+            break
+        if len(batch) == 1:
+            active = active - batch[0]
+        elif len(batch) > 1:
+            active = m3d.Manifold.batch_boolean([active, *batch], m3d.OpType.Subtract)
+
+    if not active.is_empty():
+        parts.append(active)
+    if not parts:
+        return m3d.Manifold()
+    if len(parts) == 1:
+        return parts[0]
+    return m3d.Manifold.batch_boolean(parts, m3d.OpType.Add)
+
+
+class GrindingSubtractivePlugin:
+    """Workpiece-Local-Frame manifold3d Boolean grinding plugin + 2D Edge Metrology."""
+
+    def __init__(
+        self,
+        wheel_manifold: Optional[m3d.Manifold] = None,
+        *,
+        wheel_spec: Optional[GeometrySpec] = None,
+        convex_wheel: Optional[bool] = None,
+        max_trans_step_mm: float = 0.5,
+        max_rot_step_deg: float = 2.0,
+        volume_eps_mm3: float = 1e-6,
+    ) -> None:
+        self.max_trans_step_mm = float(max_trans_step_mm)
+        self.max_rot_step_deg = float(max_rot_step_deg)
+        self.volume_eps_mm3 = float(volume_eps_mm3)
+        self._convex_wheel_override: Optional[bool] = convex_wheel
+        self._wheel_manifold: Optional[m3d.Manifold] = None
+        self._wheel_spec: Optional[GeometrySpec] = wheel_spec
+        self._is_convex_wheel: bool = False
+        self._wheel_local_center: Optional[np.ndarray] = None
+        self._wheel_local_half: Optional[np.ndarray] = None
+        self._wedge_verts: Optional[np.ndarray] = None
+        self._wedge_centers: Optional[np.ndarray] = None
+        self._wedge_halves: Optional[np.ndarray] = None
+        self._wedge_mf_cache: Dict[int, m3d.Manifold] = {}
+
+        self._initial_stock: Optional[m3d.Manifold] = None
+        self._stock: Optional[m3d.Manifold] = None
+        self._stock_bounds: Optional[Tuple[float, float, float, float, float, float]] = None
+        self._initial_volume_mm3: float = 0.0
+        self._remaining_volume_mm3: float = 0.0
+        self._removed_volume_mm3: float = 0.0
+        self._mesh_version: int = 0
+        self._stock_diameter_mm: Optional[float] = None
+        self._stock_length_mm: Optional[float] = None
+        self._stock_stickout_mm: Optional[float] = None
+        self._initial_z_max: float = 0.0
+        self._cached_mesh_data: Optional[MeshData] = None
+        self._cached_mesh_binary: Optional[bytes] = None
+        self._cached_link_solid: Optional[Tuple[int, LinkSolid]] = None
+
+        if wheel_manifold is not None:
+            self.set_wheel_manifold(wheel_manifold, wheel_spec=wheel_spec)
+
+    def set_wheel_manifold(
+        self,
+        wheel_manifold: m3d.Manifold,
+        *,
+        wheel_spec: Optional[GeometrySpec] = None,
+        convex_wheel: Optional[bool] = None,
+    ) -> None:
+        """Assign or replace the active grinding wheel manifold and refresh AABB / wedge cache."""
+        if wheel_manifold.is_empty():
+            raise ValueError("wheel_manifold cannot be empty")
+        self._wheel_manifold = wheel_manifold
+        self._wheel_spec = wheel_spec
+        if convex_wheel is not None:
+            self._convex_wheel_override = convex_wheel
+        self._update_wheel_cache()
+
+    def _update_wheel_cache(self) -> None:
+        self._wedge_verts = None
+        self._wedge_centers = None
+        self._wedge_halves = None
+        self._wedge_mf_cache = {}
+        if self._wheel_manifold is None or self._wheel_manifold.is_empty():
+            self._wheel_local_center = None
+            self._wheel_local_half = None
+            self._is_convex_wheel = False
+            return
+        bb = self._wheel_manifold.bounding_box()
+        bmin = np.array([float(bb[0]), float(bb[1]), float(bb[2])], dtype=np.float64)
+        bmax = np.array([float(bb[3]), float(bb[4]), float(bb[5])], dtype=np.float64)
+        self._wheel_local_center = 0.5 * (bmin + bmax)
+        self._wheel_local_half = 0.5 * (bmax - bmin)
+        if self._convex_wheel_override is not None:
+            self._is_convex_wheel = bool(self._convex_wheel_override)
+        else:
+            self._is_convex_wheel = _detect_convex_manifold(self._wheel_manifold)
+
+        if not self._is_convex_wheel:
+            wedge_table = _build_convex_sector_wedge_table(
+                self._wheel_manifold, self._wheel_spec
+            )
+            if wedge_table is not None:
+                self._wedge_verts, self._wedge_centers, self._wedge_halves = wedge_table
+
+    def _get_wedge_manifold(self, wedge_idx: int) -> m3d.Manifold:
+        mf = self._wedge_mf_cache.get(wedge_idx)
+        if mf is None:
+            assert self._wedge_verts is not None
+            mf = m3d.Manifold.hull_points(self._wedge_verts[wedge_idx])
+            self._wedge_mf_cache[wedge_idx] = mf
+        return mf
+
+    @property
+    def stock_manifold(self) -> m3d.Manifold:
+        if self._stock is None:
+            raise RuntimeError("Workpiece stock has not been initialized")
+        return self._stock
+
+    @property
+    def initial_volume_mm3(self) -> float:
+        return self._initial_volume_mm3
+
+    @property
+    def remaining_volume_mm3(self) -> float:
+        return self._remaining_volume_mm3
+
+    @property
+    def removed_volume_mm3(self) -> float:
+        return self._removed_volume_mm3
+
+    @property
+    def mesh_version(self) -> int:
+        return self._mesh_version
+
+    def initialize_workpiece(self, stock_params: Mapping[str, Any]) -> None:
+        """Initialize the workpiece blank and optional wheel in Workpiece Local Frame (ADR-006)."""
+        # Optional wheel configuration inside stock_params
+        if "wheel_manifold" in stock_params and stock_params["wheel_manifold"] is not None:
+            raw_ws = stock_params.get("wheel_spec")
+            parsed_ws = (
+                raw_ws
+                if (raw_ws is None or isinstance(raw_ws, BaseModel))
+                else _GEOMETRY_SPEC_ADAPTER.validate_python(raw_ws)
+            )
+            self.set_wheel_manifold(
+                stock_params["wheel_manifold"],
+                wheel_spec=parsed_ws,  # type: ignore[arg-type]
+                convex_wheel=stock_params.get("convex_wheel"),
+            )
+        elif "wheel_solid" in stock_params and stock_params["wheel_solid"] is not None:
+            ws: LinkSolid = stock_params["wheel_solid"]
+            self.set_wheel_manifold(ws.manifold, convex_wheel=stock_params.get("convex_wheel"))
+        elif "wheel_spec" in stock_params and stock_params["wheel_spec"] is not None:
+            raw_spec = stock_params["wheel_spec"]
+            spec = (
+                raw_spec
+                if isinstance(raw_spec, BaseModel)
+                else _GEOMETRY_SPEC_ADAPTER.validate_python(raw_spec)
+            )
+            ws = build_link_solid(spec)
+            self.set_wheel_manifold(
+                ws.manifold,
+                wheel_spec=spec,  # type: ignore[arg-type]
+                convex_wheel=stock_params.get("convex_wheel"),
+            )
+
+        # Build or attach workpiece blank manifold
+        stock_mf: m3d.Manifold
+        if "manifold" in stock_params and stock_params["manifold"] is not None:
+            stock_mf = stock_params["manifold"]
+        elif "workpiece_solid" in stock_params and stock_params["workpiece_solid"] is not None:
+            stock_mf = stock_params["workpiece_solid"].manifold
+        elif "stock_solid" in stock_params and stock_params["stock_solid"] is not None:
+            stock_mf = stock_params["stock_solid"].manifold
+        elif "stl_path" in stock_params and stock_params["stl_path"] is not None:
+            stl_solid = build_link_solid(
+                MeshGeometrySpec(type="mesh", uri=str(stock_params["stl_path"]))
+            )
+            stock_mf = stl_solid.manifold
+        else:
+            diameter_mm = float(stock_params.get("diameter_mm", 12.0))
+            length_mm = float(stock_params.get("length_mm", 75.0))
+            stickout_mm = float(stock_params.get("stickout_mm", length_mm))
+            sections = int(stock_params.get("sections", 96))
+            blank_solid = build_workpiece_blank_solid(
+                diameter_mm=diameter_mm,
+                length_mm=length_mm,
+                stickout_mm=stickout_mm,
+                sections=sections,
+            )
+            stock_mf = blank_solid.manifold
+
+        if stock_mf.is_empty() or float(stock_mf.volume()) <= 1e-9:
+            raise ValueError("Initialized workpiece stock manifold is empty or zero-volume")
+
+        self._initial_stock = stock_mf
+        self._stock = stock_mf
+        self._stock_bounds = _aabb_from_manifold(stock_mf)
+        assert self._stock_bounds is not None
+
+        self._initial_volume_mm3 = float(stock_mf.volume())
+        self._remaining_volume_mm3 = self._initial_volume_mm3
+        self._removed_volume_mm3 = 0.0
+        self._mesh_version = 0
+        self._cached_mesh_data = None
+        self._cached_mesh_binary = None
+        self._cached_link_solid = None
+
+        # Record nominal blank geometry for default metrology plane construction
+        self._initial_z_max = float(self._stock_bounds[5])
+        span_x = float(self._stock_bounds[3] - self._stock_bounds[0])
+        span_y = float(self._stock_bounds[4] - self._stock_bounds[1])
+        span_z = float(self._stock_bounds[5] - self._stock_bounds[2])
+        self._stock_diameter_mm = float(
+            stock_params.get("diameter_mm", 0.5 * (span_x + span_y))
+        )
+        self._stock_length_mm = float(stock_params.get("length_mm", span_z))
+        self._stock_stickout_mm = float(
+            stock_params.get("stickout_mm", self._initial_z_max)
+        )
+
+    def reset(self) -> MeshData:
+        """Restore the workpiece stock to its unground blank and return fresh MeshData."""
+        if self._initial_stock is None:
+            raise RuntimeError("Cannot reset GrindingSubtractivePlugin before initialize_workpiece")
+        self._stock = self._initial_stock
+        self._stock_bounds = _aabb_from_manifold(self._stock)
+        self._remaining_volume_mm3 = self._initial_volume_mm3
+        self._removed_volume_mm3 = 0.0
+        self._mesh_version = 0
+        self._cached_mesh_data = None
+        self._cached_mesh_binary = None
+        self._cached_link_solid = None
+        return self.get_mesh_data()
+
+    def capture_checkpoint(self) -> Dict[str, Any]:
+        """Capture an O(1) immutable snapshot of current stock & wheel state for timeline scrubbing."""
+        return {
+            "stock": self._stock,
+            "stock_bounds": self._stock_bounds,
+            "remaining_volume_mm3": self._remaining_volume_mm3,
+            "removed_volume_mm3": self._removed_volume_mm3,
+            "mesh_version": self._mesh_version,
+            "wheel_manifold": self._wheel_manifold,
+            "wheel_spec": self._wheel_spec,
+            "is_convex_wheel": self._is_convex_wheel,
+            "wheel_local_center": self._wheel_local_center,
+            "wheel_local_half": self._wheel_local_half,
+            "wedge_verts": self._wedge_verts,
+            "wedge_centers": self._wedge_centers,
+            "wedge_halves": self._wedge_halves,
+            "wedge_mf_cache": self._wedge_mf_cache,
+        }
+
+    def restore_checkpoint(self, state: Mapping[str, Any]) -> None:
+        """Restore stock & wheel state from a previously captured checkpoint."""
+        self._stock = state["stock"]
+        self._stock_bounds = state["stock_bounds"]
+        self._remaining_volume_mm3 = float(state["remaining_volume_mm3"])
+        self._removed_volume_mm3 = float(state["removed_volume_mm3"])
+        self._mesh_version = int(state["mesh_version"])
+        if state.get("wheel_manifold") is not None:
+            self._wheel_manifold = state["wheel_manifold"]
+            self._wheel_spec = state.get("wheel_spec")
+            self._is_convex_wheel = bool(state["is_convex_wheel"])
+            self._wheel_local_center = state["wheel_local_center"]
+            self._wheel_local_half = state["wheel_local_half"]
+            self._wedge_verts = state.get("wedge_verts")
+            self._wedge_centers = state.get("wedge_centers")
+            self._wedge_halves = state.get("wedge_halves")
+            self._wedge_mf_cache = state.get("wedge_mf_cache") or {}
+        self._cached_mesh_data = None
+        self._cached_mesh_binary = None
+        self._cached_link_solid = None
+
+    def get_link_solid(self, color_hex: str = "#b8c4d0") -> Optional[LinkSolid]:
+        """Return cached watertight `LinkSolid` of the current cut stock for CollisionEngine sync."""
+        if self._stock is None or self._stock.is_empty() or float(self._stock.volume()) <= 1e-9:
+            return None
+        stock_id = id(self._stock)
+        if self._cached_link_solid is not None and self._cached_link_solid[0] == stock_id:
+            return self._cached_link_solid[1]
+        tm = manifold_to_trimesh(self._stock, color_hex=color_hex)
+        pts = sample_surface_points(tm, n_samples=256)
+        solid = LinkSolid(
+            manifold=self._stock,
+            trimesh=tm,
+            surface_points=pts,
+            color_hex=color_hex,
+        )
+        self._cached_link_solid = (stock_id, solid)
+        return solid
+
+    def get_mesh_data(self) -> MeshData:
+        """Return cached flat-shaded `MeshData` for the current stock manifold."""
+        if self._stock is None:
+            raise RuntimeError("Workpiece stock has not been initialized")
+        if self._cached_mesh_data is None or self._cached_mesh_data.version != self._mesh_version:
+            self._cached_mesh_data = manifold_to_mesh_data(self._stock, version=self._mesh_version)
+        return self._cached_mesh_data
+
+    def get_mesh_binary(self) -> bytes:
+        """Return cached locked-format `0x01` binary WebSocket payload for current stock."""
+        if self._cached_mesh_binary is None or (
+            self._cached_mesh_data is not None
+            and self._cached_mesh_data.version != self._mesh_version
+        ):
+            self._cached_mesh_binary = encode_workpiece_mesh_binary(self.get_mesh_data())
+        return self._cached_mesh_binary
+
+    def export_stl_bytes(self) -> bytes:
+        """Export the current cut workpiece stock as a watertight binary STL byte stream."""
+        if self._stock is None or self._stock.is_empty():
+            raise RuntimeError("Cannot export STL from uninitialized or empty workpiece stock")
+        tm = manifold_to_trimesh(self._stock)
+        exported = tm.export(file_type="stl")
+        return exported if isinstance(exported, bytes) else bytes(exported)
+
+    def _build_interpolated_poses(
+        self,
+        t_prev: np.ndarray,
+        t_curr: np.ndarray,
+    ) -> Tuple[List[np.ndarray], bool]:
+        """Generate adaptive sub-step poses using linear translation + scipy SLERP rotation."""
+        p0 = t_prev[:3, 3]
+        p1 = t_curr[:3, 3]
+        r0 = t_prev[:3, :3]
+        r1 = t_curr[:3, :3]
+
+        trans_dist = float(np.linalg.norm(p1 - p0))
+        rel_rot = r0.T @ r1
+        cos_val = max(-1.0, min(1.0, 0.5 * (float(np.trace(rel_rot)) - 1.0)))
+        rot_deg = math.degrees(math.acos(cos_val))
+
+        if trans_dist <= 1e-9 and rot_deg <= 1e-6:
+            return [t_curr], False
+
+        # Exact Minkowski hull sweep per sub-step for verified-convex wheels or wheels decomposed
+        # into strictly convex sector wedges (preserves bores & 12V9 cup recesses!).
+        # Since linear sweep within each sub-step is exact, only rotation requires sub-stepping!
+        uses_hull_sweep = self._is_convex_wheel or (self._wedge_verts is not None)
+        if uses_hull_sweep and rot_deg <= 1e-6:
+            return [t_prev, t_curr], True
+
+        n_trans = (
+            1
+            if uses_hull_sweep
+            else (
+                max(1, int(math.ceil(trans_dist / self.max_trans_step_mm)))
+                if trans_dist > 1e-9
+                else 1
+            )
+        )
+        n_rot = (
+            max(1, int(math.ceil(rot_deg / self.max_rot_step_deg)))
+            if rot_deg > 1e-6
+            else 1
+        )
+        n_steps = max(1, n_trans, n_rot)
+
+        fracs = np.linspace(0.0, 1.0, n_steps + 1)
+        if rot_deg > 1e-6:
+            key_rots = Rotation.from_matrix(np.stack([r0, r1], axis=0))
+            slerp = Slerp([0.0, 1.0], key_rots)
+            rot_mats = slerp(fracs).as_matrix()
+        else:
+            rot_mats = np.broadcast_to(r0, (n_steps + 1, 3, 3))
+
+        poses: List[np.ndarray] = []
+        dp = p1 - p0
+        for i, frac in enumerate(fracs):
+            mat = np.eye(4, dtype=np.float64)
+            mat[:3, :3] = rot_mats[i]
+            mat[:3, 3] = p0 + float(frac) * dp
+            poses.append(mat)
+        return poses, True
+
+    def step_process(
+        self,
+        t_work_tool_prev: np.ndarray,
+        t_work_tool_curr: np.ndarray,
+        process_io: Mapping[str, Any],
+    ) -> ProcessStepOutput:
+        """Execute swept Boolean subtraction in Workpiece Local Frame (ADR-006)."""
+        if self._stock is None:
+            raise RuntimeError("Workpiece stock has not been initialized")
+        if self._wheel_manifold is None or self._wheel_local_center is None or self._wheel_local_half is None:
+            raise RuntimeError("Grinding wheel manifold has not been configured")
+
+        spindle_on = bool(process_io.get("spindle_on", False))
+        is_rapid = bool(process_io.get("is_rapid", False))
+
+        # Safety / process rule: zero material removal when spindle OFF or rapid move
+        if (not spindle_on) or is_rapid or self._stock_bounds is None or self._stock.is_empty():
+            return ProcessStepOutput(
+                modified=False,
+                removed_volume_mm3=0.0,
+                remaining_volume_mm3=self._remaining_volume_mm3,
+                mesh_version=self._mesh_version,
+                mesh_data=None,
+                metrics={"skipped": True},
+            )
+
+        t_prev = np.asarray(t_work_tool_prev, dtype=np.float64)
+        t_curr = np.asarray(t_work_tool_curr, dtype=np.float64)
+        poses, is_sweep = self._build_interpolated_poses(t_prev, t_curr)
+
+        # Fast local-frame Arvo AABB broadphase reject (per pose / per segment)
+        wheel_c = self._wheel_local_center
+        wheel_h = self._wheel_local_half
+        stock_bb = self._stock_bounds
+
+        pose_aabbs = [_arvo_aabb_tuple(wheel_c, wheel_h, pose) for pose in poses]
+
+        cutter_batches: List[List[m3d.Manifold]] = []
+        z_cut_bounds: Tuple[float, float] = (float(stock_bb[2]), float(stock_bb[5]))
+
+        if not is_sweep:
+            if not _aabbs_overlap(pose_aabbs[0], stock_bb):
+                return ProcessStepOutput(
+                    modified=False,
+                    removed_volume_mm3=0.0,
+                    remaining_volume_mm3=self._remaining_volume_mm3,
+                    mesh_version=self._mesh_version,
+                    mesh_data=None,
+                    metrics={"aabb_rejected": True},
+                )
+            placed_one = self._wheel_manifold.transform(poses[0][:3, :])
+            cbb = placed_one.bounding_box()
+            z_cut_bounds = (float(cbb[2]), float(cbb[5]))
+            cutter_batches = [[placed_one]]
+        elif self._is_convex_wheel:
+            # Convex wheel: exact pairwise convex hull only on segments overlapping stock AABB
+            overlapping_seg_indices = [
+                i
+                for i in range(len(poses) - 1)
+                if _aabbs_overlap(_aabb_union(pose_aabbs[i], pose_aabbs[i + 1]), stock_bb)
+            ]
+            if not overlapping_seg_indices:
+                return ProcessStepOutput(
+                    modified=False,
+                    removed_volume_mm3=0.0,
+                    remaining_volume_mm3=self._remaining_volume_mm3,
+                    mesh_version=self._mesh_version,
+                    mesh_data=None,
+                    metrics={"aabb_rejected": True},
+                )
+            transformed_cache: Dict[int, m3d.Manifold] = {}
+
+            def get_placed(idx: int) -> m3d.Manifold:
+                mf = transformed_cache.get(idx)
+                if mf is None:
+                    assert self._wheel_manifold is not None
+                    mf = self._wheel_manifold.transform(poses[idx][:3, :])
+                    transformed_cache[idx] = mf
+                return mf
+
+            seg_hulls = [
+                m3d.Manifold.batch_hull([get_placed(i), get_placed(i + 1)])
+                for i in overlapping_seg_indices
+            ]
+            z_lo_c = min(min(pose_aabbs[i][2], pose_aabbs[i + 1][2]) for i in overlapping_seg_indices)
+            z_hi_c = max(max(pose_aabbs[i][5], pose_aabbs[i + 1][5]) for i in overlapping_seg_indices)
+            z_cut_bounds = (float(z_lo_c), float(z_hi_c))
+            cutter_batches = [[h] for h in seg_hulls]
+        elif (
+            self._wedge_verts is not None
+            and self._wedge_centers is not None
+            and self._wedge_halves is not None
+        ):
+            # Revolved wheel decomposed into minimal convex sector wedges (Hertel-Mehlhorn):
+            # 100% preserves hollow center bores and 12V9/11V9 dish recesses while subtracting
+            # per-segment overlapping sector hulls directly on a Z-sectioned workpiece slab!
+            overlapping_seg_indices = [
+                i
+                for i in range(len(poses) - 1)
+                if _aabbs_overlap(_aabb_union(pose_aabbs[i], pose_aabbs[i + 1]), stock_bb)
+            ]
+            if not overlapping_seg_indices:
+                return ProcessStepOutput(
+                    modified=False,
+                    removed_volume_mm3=0.0,
+                    remaining_volume_mm3=self._remaining_volume_mm3,
+                    mesh_version=self._mesh_version,
+                    mesh_data=None,
+                    metrics={"aabb_rejected": True},
+                )
+
+            z_min_w = float("inf")
+            z_max_w = float("-inf")
+            for seg_i in overlapping_seg_indices:
+                hit_wedges = _filter_overlapping_wedges_segment(
+                    self._wedge_centers,
+                    self._wedge_halves,
+                    poses[seg_i],
+                    poses[seg_i + 1],
+                    stock_bb,
+                )
+                if len(hit_wedges) == 0:
+                    continue
+                vs = self._wedge_verts[hit_wedges]
+                va = vs @ poses[seg_i][:3, :3].T + poses[seg_i][:3, 3]
+                vb = vs @ poses[seg_i + 1][:3, :3].T + poses[seg_i + 1][:3, 3]
+                pts_pair = np.ascontiguousarray(
+                    np.concatenate([va, vb], axis=1), dtype=np.float64
+                )
+                z_min_w = min(z_min_w, float(pts_pair[:, :, 2].min()))
+                z_max_w = max(z_max_w, float(pts_pair[:, :, 2].max()))
+                cutter_batches.append(
+                    [m3d.Manifold.hull_points(pts_pair[k]) for k in range(len(hit_wedges))]
+                )
+
+            if not cutter_batches:
+                return ProcessStepOutput(
+                    modified=False,
+                    removed_volume_mm3=0.0,
+                    remaining_volume_mm3=self._remaining_volume_mm3,
+                    mesh_version=self._mesh_version,
+                    mesh_data=None,
+                    metrics={"aabb_rejected": True},
+                )
+            z_cut_bounds = (z_min_w, z_max_w)
+        else:
+            # General non-axisymmetric non-convex mesh fallback: dense batch_boolean OpType.Add
+            overlapping_pose_indices = [
+                i for i, bb in enumerate(pose_aabbs) if _aabbs_overlap(bb, stock_bb)
+            ]
+            if not overlapping_pose_indices:
+                return ProcessStepOutput(
+                    modified=False,
+                    removed_volume_mm3=0.0,
+                    remaining_volume_mm3=self._remaining_volume_mm3,
+                    mesh_version=self._mesh_version,
+                    mesh_data=None,
+                    metrics={"aabb_rejected": True},
+                )
+            placed = [
+                self._wheel_manifold.transform(poses[i][:3, :])
+                for i in overlapping_pose_indices
+            ]
+            swept_wheel = (
+                placed[0]
+                if len(placed) == 1
+                else m3d.Manifold.batch_boolean(placed, m3d.OpType.Add)
+            )
+            z_lo_p = min(pose_aabbs[i][2] for i in overlapping_pose_indices)
+            z_hi_p = max(pose_aabbs[i][5] for i in overlapping_pose_indices)
+            z_cut_bounds = (float(z_lo_p), float(z_hi_p))
+            cutter_batches = [[swept_wheel]]
+
+        vol_before = self._remaining_volume_mm3
+        new_stock = _subtract_batches_with_spatial_z_sectioning(
+            self._stock, stock_bb, cutter_batches, z_cut_bounds
+        )
+        vol_after = 0.0 if new_stock.is_empty() else float(new_stock.volume())
+        delta_vol = max(0.0, vol_before - vol_after)
+
+        if delta_vol <= self.volume_eps_mm3:
+            return ProcessStepOutput(
+                modified=False,
+                removed_volume_mm3=0.0,
+                remaining_volume_mm3=self._remaining_volume_mm3,
+                mesh_version=self._mesh_version,
+                mesh_data=None,
+                metrics={"sub_steps": len(poses)},
+            )
+
+        self._stock = new_stock
+        self._stock_bounds = _aabb_from_manifold(new_stock)
+        self._remaining_volume_mm3 = vol_after
+        self._removed_volume_mm3 = max(0.0, self._initial_volume_mm3 - vol_after)
+        self._mesh_version += 1
+        self._cached_mesh_data = None
+        self._cached_mesh_binary = None
+        self._cached_link_solid = None
+
+        mesh_data = self.get_mesh_data()
+        return ProcessStepOutput(
+            modified=True,
+            removed_volume_mm3=delta_vol,
+            remaining_volume_mm3=self._remaining_volume_mm3,
+            mesh_version=self._mesh_version,
+            mesh_data=mesh_data,
+            metrics={
+                "sub_steps": len(poses),
+                "total_removed_volume_mm3": self._removed_volume_mm3,
+            },
+        )
+
+    def _resolve_slice_frame(
+        self,
+        query: Mapping[str, Any],
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Construct right-handed orthonormal slice frame `(origin, normal, u_axis, v_axis)`."""
+        plane_origin_raw = query.get("plane_origin")
+        plane_normal_raw = query.get("plane_normal")
+
+        if plane_origin_raw is not None and plane_normal_raw is not None:
+            origin = np.asarray(plane_origin_raw, dtype=np.float64).reshape(3)
+            normal = _normalize_vec3(plane_normal_raw, "plane_normal")
+
+            if query.get("v_axis") is not None:
+                v_raw = _normalize_vec3(query["v_axis"], "v_axis")
+                v_proj = v_raw - float(np.dot(v_raw, normal)) * normal
+                v_axis = _normalize_vec3(v_proj, "v_axis orthogonal to plane_normal")
+            else:
+                v_ref = (
+                    np.array([0.0, 0.0, 1.0], dtype=np.float64)
+                    if abs(float(normal[2])) < 0.99
+                    else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+                )
+                v_axis = _normalize_vec3(v_ref - float(np.dot(v_ref, normal)) * normal, "v_axis")
+
+            if query.get("u_axis") is not None:
+                u_raw = _normalize_vec3(query["u_axis"], "u_axis")
+                u_proj = u_raw - float(np.dot(u_raw, normal)) * normal
+                u_axis = _normalize_vec3(u_proj, "u_axis orthogonal to plane_normal")
+            else:
+                # Right-handed basis: u x v = normal  <=>  u = v x normal
+                u_axis = _normalize_vec3(np.cross(v_axis, normal), "u_axis")
+            return origin, normal, u_axis, v_axis
+
+        # Convenience cylindrical end-mill tangent plane: (radius_mm, flute_angle_deg)
+        default_r = (
+            0.375 * self._stock_diameter_mm
+            if self._stock_diameter_mm is not None and self._stock_diameter_mm > 0.0
+            else 4.5
+        )
+        radius_mm = float(query["radius_mm"]) if query.get("radius_mm") is not None else default_r
+        flute_deg = float(query.get("flute_angle_deg", 0.0))
+        phi = math.radians(flute_deg)
+        c_phi = math.cos(phi)
+        s_phi = math.sin(phi)
+
+        z_tip = float(
+            self._stock_stickout_mm
+            if self._stock_stickout_mm is not None
+            else self._initial_z_max
+        )
+        origin = np.array([radius_mm * c_phi, radius_mm * s_phi, z_tip], dtype=np.float64)
+        normal = np.array([c_phi, s_phi, 0.0], dtype=np.float64)
+        u_axis = np.array([-s_phi, c_phi, 0.0], dtype=np.float64)
+        v_axis = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        return origin, normal, u_axis, v_axis
+
+    def inspect_result(self, query: Mapping[str, Any]) -> Dict[str, Any]:
+        """Compute exact 2D planar cross-section and end-face edge metrology."""
+        if self._stock is None:
+            raise RuntimeError("Workpiece stock has not been initialized")
+
+        origin, normal, u_axis, v_axis = self._resolve_slice_frame(query)
+        min_land_width_mm = float(query.get("min_land_width_mm", 0.3))
+        max_apex_drop_mm = float(query.get("max_apex_drop_mm", 0.25))
+        u_min_explicit = query.get("u_min")
+        u_min = float(u_min_explicit) if u_min_explicit is not None else 0.0
+
+        slice_plane_dto = {
+            "origin": [round(float(x), 6) for x in origin],
+            "normal": [round(float(x), 6) for x in normal],
+            "u_axis": [round(float(x), 6) for x in u_axis],
+            "v_axis": [round(float(x), 6) for x in v_axis],
+        }
+
+        segs = _slice_manifold_to_ccw_segments_2d(
+            self._stock, origin, normal, u_axis, v_axis
+        )
+        loops = _chain_directed_segments(segs)
+
+        if not loops:
+            return {
+                "primary_clearance_deg": None,
+                "secondary_clearance_deg": None,
+                "land_width_mm": 0.0,
+                "undercut_detected": True,
+                "undercut_reasons": ["empty_cross_section"],
+                "removed_volume_mm3": round(float(self._removed_volume_mm3), 6),
+                "remaining_volume_mm3": round(float(self._remaining_volume_mm3), 6),
+                "slice_plane": slice_plane_dto,
+                "profile_2d": [],
+                "facets": [],
+            }
+
+        # Pick the primary cross-section loop with maximum enclosed area and orient CW
+        main_loop = max(loops, key=lambda lp: abs(_polygon_signed_area_2d(lp)))
+        if _polygon_signed_area_2d(main_loop) > 0.0:
+            cw_loop = list(reversed(main_loop))
+        else:
+            cw_loop = list(main_loop)
+
+        raw_upper = _extract_cw_upper_chain(cw_loop)
+        clipped_upper = _clip_polyline_u_min(raw_upper, u_min)
+        if len(clipped_upper) < 2 and u_min_explicit is None:
+            clipped_upper = raw_upper
+
+        undercut_reasons: List[str] = []
+
+        # 1. Re-entrant geometric overhang & heel step-up checks on unsimplified upper boundary
+        for i in range(len(clipped_upper) - 1):
+            u0, v0 = clipped_upper[i]
+            u1, v1 = clipped_upper[i + 1]
+            du = u1 - u0
+            dv = v1 - v0
+            if du < -1e-4:
+                undercut_reasons.append(
+                    f"reentrant_overhang_undercut: du={du:.4f} mm < -1e-4 mm at u={u0:.3f} mm"
+                )
+                break
+
+        for i in range(len(clipped_upper) - 1):
+            u0, v0 = clipped_upper[i]
+            u1, v1 = clipped_upper[i + 1]
+            du = u1 - u0
+            dv = v1 - v0
+            if -1e-4 <= du <= 1e-2 and dv > 1e-2:
+                undercut_reasons.append(
+                    f"heel_step_up_undercut: dv=+{dv:.4f} mm at u={u0:.3f} mm"
+                )
+                break
+
+        # 2. Extract contiguous planar relief facets
+        facets = _extract_facets_from_upper_chain(clipped_upper)
+        profile_2d = _simplify_collinear_profile(clipped_upper, tol_mm=1e-4)
+
+        primary_deg: Optional[float] = None
+        secondary_deg: Optional[float] = None
+        land_width_mm: float = 0.0
+
+        if not facets:
+            undercut_reasons.append("no_valid_clearance_facets")
+        else:
+            primary_deg = float(facets[0]["angle_deg"])
+            land_width_mm = float(facets[0]["width_mm"])
+            if len(facets) >= 2:
+                secondary_deg = float(facets[1]["angle_deg"])
+
+            # 3. Heel drag (negative or zero primary/trailing clearance)
+            if primary_deg <= 1e-4:
+                undercut_reasons.append(
+                    f"negative_or_zero_primary_clearance: {primary_deg:.2f} deg <= 0.00 deg (heel drag)"
+                )
+            for facet in facets[1:]:
+                f_ang = float(facet["angle_deg"])
+                if f_ang <= 1e-4:
+                    undercut_reasons.append(
+                        f"negative_or_zero_trailing_clearance ({facet['kind']}): {f_ang:.2f} deg <= 0.00 deg"
+                    )
+                    break
+
+            # 4. Wiped-out / narrow primary land
+            if land_width_mm < min_land_width_mm:
+                undercut_reasons.append(
+                    f"primary_land_too_narrow: {land_width_mm:.3f} mm < min_land_width_mm ({min_land_width_mm:.3f} mm)"
+                )
+
+            # 5. Excessive axial apex drop (secondary gouging cutting edge)
+            if abs(float(v_axis[2])) > 0.99 and profile_2d:
+                ref_tip_z = float(query.get("reference_tip_z_mm", self._initial_z_max))
+                apex_v = float(profile_2d[0][1])
+                apex_drop = ref_tip_z - apex_v
+                if apex_drop > max_apex_drop_mm:
+                    undercut_reasons.append(
+                        f"excessive_apex_drop: {apex_drop:.3f} mm > max_apex_drop_mm ({max_apex_drop_mm:.3f} mm)"
+                    )
+
+        return {
+            "primary_clearance_deg": primary_deg,
+            "secondary_clearance_deg": secondary_deg,
+            "land_width_mm": round(float(land_width_mm), 5),
+            "undercut_detected": len(undercut_reasons) > 0,
+            "undercut_reasons": undercut_reasons,
+            "removed_volume_mm3": round(float(self._removed_volume_mm3), 6),
+            "remaining_volume_mm3": round(float(self._remaining_volume_mm3), 6),
+            "is_unmodified_blank": bool(self._removed_volume_mm3 <= self.volume_eps_mm3),
+            "slice_plane": slice_plane_dto,
+            "profile_2d": profile_2d,
+            "facets": facets,
+        }

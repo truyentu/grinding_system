@@ -1,0 +1,280 @@
+{
+  "schema_version": "1.1",
+  "machine_id": "mr_ae20_4axis_grinder",
+  "display_name": "MR-AE20 Custom 4-Axis End-Mill Grinder (XY+C / Z)",
+  "machine_category": "grinder",
+  "world_up": "+Z",
+  "units": {
+    "length": "mm",
+    "angle": "deg"
+  },
+  "links": [
+    {
+      "id": "base",
+      "geometry": {
+        "type": "box",
+        "size": [520.0, 440.0, 50.0],
+        "color_hex": "#334155"
+      },
+      "visibility_group": "SHELL_FRAME",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "splash_hood",
+      "geometry": {
+        "type": "extruded_profile",
+        "profile_xy": [
+          [-410.0, 25.0],
+          [-394.0, 25.0],
+          [-394.0, 514.0],
+          [294.0, 514.0],
+          [294.0, 25.0],
+          [310.0, 25.0],
+          [310.0, 530.0],
+          [-410.0, 530.0]
+        ],
+        "extrude_depth": 500.0,
+        "color_hex": "#94a3b8"
+      },
+      "visibility_group": "SHELL_HOOD",
+      "default_visibility": "XRAY_GHOST",
+      "xray_alpha": 0.18
+    },
+    {
+      "id": "x_saddle",
+      "geometry": {
+        "type": "box",
+        "size": [300.0, 220.0, 36.0],
+        "color_hex": "#475569"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "y_table",
+      "geometry": {
+        "type": "box",
+        "size": [240.0, 200.0, 34.0],
+        "color_hex": "#64748b"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "c_workhead",
+      "geometry": {
+        "type": "box",
+        "size": [110.0, 120.0, 130.0],
+        "color_hex": "#1e293b"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "c_spindle_er32",
+      "geometry": {
+        "type": "cylinder",
+        "radius": 25.0,
+        "length": 55.0,
+        "color_hex": "#94a3b8"
+      },
+      "visibility_group": "TOOLING",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "z_column",
+      "geometry": {
+        "type": "box",
+        "size": [150.0, 160.0, 460.0],
+        "color_hex": "#334155"
+      },
+      "visibility_group": "SHELL_FRAME",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "z_slide_head",
+      "geometry": {
+        "type": "box",
+        "size": [160.0, 140.0, 130.0],
+        "color_hex": "#0f172a"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "grinding_wheel",
+      "geometry": {
+        "type": "revolved_profile",
+        "profile_rz": [
+          [16.0, 0.0],
+          [62.5, 0.0],
+          [62.5, 3.5],
+          [54.0, 10.0],
+          [16.0, 10.0]
+        ],
+        "abrasive_segments": [
+          [1, 2],
+          [2, 3]
+        ],
+        "sections": 96,
+        "color_hex": "#06b6d4"
+      },
+      "visibility_group": "TOOLING",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "tool_setter",
+      "geometry": {
+        "type": "cylinder",
+        "radius": 5.0,
+        "length": 24.0,
+        "color_hex": "#ef4444"
+      },
+      "visibility_group": "SENSOR",
+      "default_visibility": "SOLID"
+    }
+  ],
+  "joints": [
+    {
+      "id": "J_Hood_Mount",
+      "type": "fixed",
+      "parent": "base",
+      "child": "splash_hood",
+      "origin_xyz": [0.0, 0.0, 0.0],
+      "origin_rpy": [90.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_X",
+      "type": "prismatic",
+      "parent": "base",
+      "child": "x_saddle",
+      "origin_xyz": [-90.0, 0.0, 43.0],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "axis": [1.0, 0.0, 0.0],
+      "limits": [-140.0, 140.0],
+      "home": -120.0
+    },
+    {
+      "id": "J_Y",
+      "type": "prismatic",
+      "parent": "x_saddle",
+      "child": "y_table",
+      "origin_xyz": [0.0, 0.0, 35.0],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "axis": [0.0, 1.0, 0.0],
+      "limits": [-100.0, 100.0],
+      "home": 0.0
+    },
+    {
+      "id": "J_Workhead_Mount",
+      "type": "fixed",
+      "parent": "y_table",
+      "child": "c_workhead",
+      "origin_xyz": [0.0, 0.0, 82.0],
+      "origin_rpy": [0.0, 90.0, 0.0]
+    },
+    {
+      "id": "J_C",
+      "type": "revolute",
+      "parent": "c_workhead",
+      "child": "c_spindle_er32",
+      "origin_xyz": [0.0, 0.0, 82.5],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "axis": [0.0, 0.0, 1.0],
+      "continuous": true,
+      "home": 0.0
+    },
+    {
+      "id": "J_Column_Mount",
+      "type": "fixed",
+      "parent": "base",
+      "child": "z_column",
+      "origin_xyz": [185.0, 0.0, 255.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_Z",
+      "type": "prismatic",
+      "parent": "z_column",
+      "child": "z_slide_head",
+      "origin_xyz": [-110.0, 0.0, -25.0],
+      "origin_rpy": [0.0, -8.0, 0.0],
+      "axis": [0.0, 0.0, 1.0],
+      "limits": [-120.0, 120.0],
+      "home": 60.0
+    },
+    {
+      "id": "J_Wheel_Mount",
+      "type": "fixed",
+      "parent": "z_slide_head",
+      "child": "grinding_wheel",
+      "origin_xyz": [-95.0, 0.0, -10.0],
+      "origin_rpy": [0.0, -90.0, 0.0]
+    },
+    {
+      "id": "J_Setter_Mount",
+      "type": "fixed",
+      "parent": "z_slide_head",
+      "child": "tool_setter",
+      "origin_xyz": [-75.0, -90.0, -20.0],
+      "origin_rpy": [0.0, -90.0, 0.0]
+    }
+  ],
+  "axis_mapping": {
+    "X": "J_X",
+    "Y": "J_Y",
+    "Z": "J_Z",
+    "C": "J_C"
+  },
+  "mounts": {
+    "workpiece": {
+      "parent_link": "c_spindle_er32",
+      "origin_xyz": [0.0, 0.0, 27.5],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    "active_tool": {
+      "parent_link": "grinding_wheel",
+      "origin_xyz": [0.0, 0.0, 0.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    }
+  },
+  "virtual_sensors": [
+    {
+      "id": "LTC0_TOOL_SETTER",
+      "type": "contact_probe",
+      "sensor_link": "tool_setter",
+      "target_group": "workpiece",
+      "plc_input": "IN20",
+      "overtravel_limit_mm": 1.5
+    }
+  ],
+  "collision_rules": {
+    "default": "CRITICAL",
+    "ignore_adjacent": true,
+    "advisory_threshold_mm": 5.0,
+    "watchlist": [
+      ["grinding_wheel", "c_spindle_er32"],
+      ["tool_setter", "c_spindle_er32"]
+    ],
+    "pairs": [
+      {
+        "a": "grinding_wheel",
+        "b": "WORKPIECE_STOCK",
+        "policy": "PROCESS_WHEN_SPINDLE_ON"
+      },
+      {
+        "a": "tool_setter",
+        "b": "WORKPIECE_STOCK",
+        "policy": "PROCESS_WHEN_PROBE_ARMED"
+      },
+      {
+        "a": "x_saddle",
+        "b": "z_column",
+        "policy": "CRITICAL"
+      }
+    ]
+  },
+  "runtime_options": {
+    "default_camera_preset": "ISO_FRONT_RIGHT"
+  }
+}

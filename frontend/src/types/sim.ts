@@ -1,0 +1,1157 @@
+/**
+ * Universal Machine Sim Studio Wire Protocol & Manifest Types (v1.1.0-frozen).
+ *
+ * Strictly aligned with:
+ * - docs/contracts/wire-protocol.v1.1.schema.json
+ * - docs/contracts/machine-manifest.v1.1.schema.json
+ * - docs/contracts/embed-mode.v1.1.md
+ * - docs/contracts/collision-and-safety.v1.1.md
+ */
+
+export const WORLD_UP_VALUES = ["+Z", "+Y"] as const;
+export type WorldUp = (typeof WORLD_UP_VALUES)[number];
+
+export const MACHINE_CATEGORIES = [
+  "grinder",
+  "pressbrake",
+  "laser_tube",
+  "welder_3p2r",
+  "painter_3p2r",
+  "generic",
+] as const;
+export type MachineCategory = (typeof MACHINE_CATEGORIES)[number];
+
+export const COLLISION_LEVELS = [
+  "CRITICAL",
+  "ADVISORY",
+  "PROCESS",
+  "GUARD_TRIP",
+] as const;
+export type CollisionLevel = (typeof COLLISION_LEVELS)[number];
+
+export const SHELL_VISIBILITY_MODES = [
+  "SOLID",
+  "XRAY_GHOST",
+  "HIDDEN",
+] as const;
+export type ShellVisibilityMode = (typeof SHELL_VISIBILITY_MODES)[number];
+
+export const VISIBILITY_GROUPS = [
+  "SHELL_FRAME",
+  "SHELL_HOOD",
+  "SAFETY_GUARD",
+  "TOOLING",
+  "ACTUATOR",
+  "WORKPIECE",
+  "SENSOR",
+] as const;
+export type VisibilityGroup = (typeof VISIBILITY_GROUPS)[number];
+
+export const SHELL_AFFECTED_GROUPS: ReadonlySet<VisibilityGroup> = new Set([
+  "SHELL_FRAME",
+  "SHELL_HOOD",
+  "SAFETY_GUARD",
+]);
+
+export const FEATURE_FLAGS = [
+  "ALWAYS",
+  "LINEAR_SCALE_ENABLED",
+  "AOPD_ENABLED",
+  "CROWN_MOTORIZED",
+] as const;
+export type FeatureFlag = (typeof FEATURE_FLAGS)[number];
+
+export const CAMERA_PRESETS = [
+  "ISO_FRONT_RIGHT",
+  "FRONT_OPERATOR",
+  "SIDE_THROAT_CUTAWAY",
+  "REAR_BACKGAUGE",
+  "TOP_DRIVETRAIN",
+] as const;
+export type CameraPreset = (typeof CAMERA_PRESETS)[number];
+
+export const HUD_MODES = ["minimal", "none"] as const;
+export type HudMode = (typeof HUD_MODES)[number];
+
+export const CYCLE_PHASES = [
+  "Idle",
+  "Preparing",
+  "Positioning",
+  "FastApproach",
+  "MuteTransition",
+  "Bending",
+  "Dwell",
+  "Decompression",
+  "Returning",
+  "Completed",
+  "StopRequested",
+  "Stopped",
+  "FaultStopped",
+  "Homing",
+] as const;
+export type CyclePhase = (typeof CYCLE_PHASES)[number];
+
+export const PEDAL_STATES = [
+  "Released",
+  "ReadyMid",
+  "DownBend",
+  "EmergencyStop",
+] as const;
+export type PedalState = (typeof PEDAL_STATES)[number];
+
+export const TELEMETRY_AXIS_IDS = [
+  "Y1",
+  "Y2",
+  "X",
+  "R",
+  "Z1",
+  "Z2",
+  "CROWN",
+] as const;
+export type TelemetryAxisId = (typeof TELEMETRY_AXIS_IDS)[number];
+
+export type YFeedbackMode = "WithLinearScale" | "WithoutLinearScaleServoOaOb";
+
+export type JointType =
+  | "fixed"
+  | "prismatic"
+  | "revolute"
+  | "dual_gantry_coupled"
+  | "linear_stretch";
+
+export type Vec2 = [number, number];
+export type Vec3 = [number, number, number];
+
+export const WORKPIECE_MESH_DELTA_MAGIC = 0x01 as const;
+
+export const DEFAULT_XRAY_ALPHA = 0.18;
+export const EMBED_CHANNEL = "machine_sim_studio" as const;
+
+export const INBOUND_EMBED_MESSAGE_TYPES = [
+  "sim:set_camera",
+  "sim:set_visibility",
+  "sim:select_machine",
+  "sim:push_telemetry",
+] as const;
+export type InboundEmbedMessageType = (typeof INBOUND_EMBED_MESSAGE_TYPES)[number];
+
+export const OUTBOUND_EMBED_MESSAGE_TYPES = [
+  "sim:ready",
+  "sim:collision_alert",
+  "sim:error",
+] as const;
+export type OutboundEmbedMessageType = (typeof OUTBOUND_EMBED_MESSAGE_TYPES)[number];
+
+export type EmbedMessageType = InboundEmbedMessageType | OutboundEmbedMessageType;
+
+// ---------------------------------------------------------------------------
+// REST API DTOs
+// ---------------------------------------------------------------------------
+
+export interface MachineSummary {
+  machine_id: string;
+  display_name: string;
+  world_up: WorldUp;
+  machine_category: MachineCategory;
+  axes: string[];
+}
+
+export interface LinkSpecDTO {
+  id: string;
+  visibility_group?: VisibilityGroup | null;
+  default_visibility?: ShellVisibilityMode;
+  xray_alpha?: number;
+  feature_flag?: FeatureFlag;
+  cad_bounds?: CadBoundsDTO;
+  geometry?: {
+    type: string;
+    color_hex?: string;
+    mesh_revision?: number;
+    [key: string]: unknown;
+  };
+  [key: string]: unknown;
+}
+
+export interface JointMimicDTO {
+  joint: string;
+  multiplier?: number;
+  offset?: number;
+}
+
+export interface JointInfoDTO {
+  id: string;
+  type: JointType;
+  parent?: string;
+  child?: string;
+  origin_xyz?: Vec3;
+  origin_rpy?: Vec3;
+  limits: [number, number] | null;
+  continuous: boolean;
+  home: number;
+  axis?: Vec3 | null;
+  sign?: -1 | 1;
+  mimic?: JointMimicDTO | null;
+  pneumatic_2pos?: boolean;
+  [key: string]: unknown;
+}
+
+export type JointInfo = JointInfoDTO;
+
+export interface RuntimeOptionsDTO {
+  y_feedback_mode?: YFeedbackMode | null;
+  aopd_laser_guard_installed?: boolean;
+  default_camera_preset?: CameraPreset;
+  [key: string]: unknown;
+}
+
+export interface DefaultCycleSummaryDTO {
+  cycle_name: string;
+  total_frames: number;
+}
+
+export interface CollisionRulesDTO {
+  default: string;
+  ignore_adjacent?: boolean;
+  advisory_threshold_mm?: number;
+  watchlist?: [string, string][];
+  pairs?: Array<{
+    a: string;
+    b: string;
+    policy: string;
+    tolerance_mm?: number;
+  }>;
+}
+
+export interface MountSpecDTO {
+  parent_link: string;
+  origin_xyz?: Vec3;
+  origin_rpy?: Vec3;
+}
+
+export const SENSOR_TYPES = [
+  "contact_probe",
+  "aopd_laser_curtain",
+  "capacitive_height",
+  "limit_switch",
+] as const;
+export type SensorType = (typeof SENSOR_TYPES)[number];
+
+export interface VirtualSensorSpecDTO {
+  id: string;
+  type: SensorType;
+  sensor_link: string;
+  target_group: string;
+  plc_input: string;
+  overtravel_limit_mm?: number;
+  [key: string]: unknown;
+}
+
+export interface MachineManifestDTO {
+  schema_version: "1.0" | "1.1";
+  machine_id: string;
+  display_name: string;
+  machine_category: MachineCategory;
+  world_up: WorldUp;
+  units?: {
+    length: "mm";
+    angle: "deg";
+  };
+  links: LinkSpecDTO[];
+  joints: JointInfoDTO[];
+  axis_mapping: Record<string, string>;
+  mounts?: Record<string, MountSpecDTO>;
+  virtual_sensors?: VirtualSensorSpecDTO[];
+  runtime_options?: RuntimeOptionsDTO;
+  collision_rules?: CollisionRulesDTO;
+  has_workpiece: boolean;
+  default_cycle_summary?: DefaultCycleSummaryDTO | null;
+  [key: string]: unknown;
+}
+
+// ---------------------------------------------------------------------------
+// M4 Visual Machine Builder & SMC606-IEC SIL/HIL Bridge DTOs (Additive v1.1)
+// ---------------------------------------------------------------------------
+
+export const STUDIO_MODES = ["simulation", "builder"] as const;
+export type StudioMode = (typeof STUDIO_MODES)[number];
+
+export const GIZMO_MODES = ["translate", "rotate"] as const;
+export type GizmoMode = (typeof GIZMO_MODES)[number];
+
+export const SMC606_BRIDGE_PROTOCOLS = ["modbus_tcp", "raw_tcp"] as const;
+export type Smc606BridgeProtocol = (typeof SMC606_BRIDGE_PROTOCOLS)[number];
+
+export interface Smc606VirtualIoDTO {
+  IN20_Probe: boolean;
+  EL_P: Record<string, boolean>;
+  EL_N: Record<string, boolean>;
+  group_stop_interlock: boolean;
+  [key: string]: unknown;
+}
+
+export interface Smc606BridgeStatusDTO {
+  connected: boolean;
+  protocol: Smc606BridgeProtocol;
+  host: string;
+  port: number;
+  hz: number;
+  allow_live_hardware: boolean;
+  machine_id: string | null;
+  cycle_count: number;
+  last_step_ms: number;
+  virtual_io: Smc606VirtualIoDTO;
+  [key: string]: unknown;
+}
+
+export interface Smc606ConnectRequestDTO {
+  protocol: Smc606BridgeProtocol;
+  host: string;
+  port: number;
+  hz: number;
+  allow_live_hardware: boolean;
+  machine_id?: string | null;
+}
+
+export interface ManifestMutationResponseDTO {
+  machine_id: string;
+  persisted: boolean;
+  manifest: MachineManifestDTO;
+}
+
+// ---------------------------------------------------------------------------
+// M7 CAM-Grade CAD Machine Builder & Portable .msim Archive DTOs (Additive)
+// ---------------------------------------------------------------------------
+
+export const CAD_SOURCE_UNITS = ["auto", "mm", "cm", "m", "inch"] as const;
+export type CadSourceUnit = (typeof CAD_SOURCE_UNITS)[number];
+
+export interface CadBoundsDTO {
+  bbox_min_mm: Vec3;
+  bbox_max_mm: Vec3;
+  bbox_extents_mm: Vec3;
+  centroid_mm: Vec3;
+  bottom_center_mm: Vec3;
+  top_center_mm: Vec3;
+  vertex_count: number;
+  face_count: number;
+  is_watertight: boolean;
+}
+
+export interface CadAssetImportResponseDTO {
+  machine_id: string;
+  persisted: boolean;
+  link_id: string;
+  joint_id: string | null;
+  filename: string;
+  detected_unit: string;
+  applied_scale_to_mm: number;
+  bounds: CadBoundsDTO;
+  watertight_warning?: string | null;
+  manifest: MachineManifestDTO;
+}
+
+export interface CreateMachineRequestDTO {
+  machine_id: string;
+  display_name: string;
+  machine_category: MachineCategory;
+  world_up: WorldUp;
+  clone_from_id?: string | null;
+  persist?: boolean;
+}
+
+export type AssemblyOpRequestDTO =
+  | {
+      op: "add_primitive_link";
+      link_id: string;
+      geometry: Record<string, unknown>;
+      visibility_group?: VisibilityGroup;
+      default_visibility?: ShellVisibilityMode;
+      parent_link_id: string;
+      joint: Record<string, unknown>;
+      axis_name?: string;
+      persist?: boolean;
+    }
+  | {
+      op: "remove_link";
+      link_id: string;
+      reparent_children_to_parent?: boolean;
+      reference_axes?: Record<string, number>;
+      persist?: boolean;
+    }
+  | {
+      op: "reparent_link";
+      link_id: string;
+      new_parent_link_id: string;
+      keep_world_pose?: boolean;
+      reference_axes?: Record<string, number>;
+      persist?: boolean;
+    }
+  | {
+      op: "update_joint";
+      joint_id: string;
+      patch: Record<string, unknown>;
+      axis_name?: string | null;
+      keep_world_pose?: boolean;
+      reference_axes?: Record<string, number>;
+      persist?: boolean;
+    }
+  | {
+      op: "update_link";
+      link_id: string;
+      patch: {
+        color_hex?: string;
+        visibility_group?: VisibilityGroup | null;
+        default_visibility?: ShellVisibilityMode;
+        xray_alpha?: number;
+      };
+      persist?: boolean;
+    }
+  | {
+      op: "set_mount";
+      mount_name: string;
+      parent_link: string;
+      origin_xyz: Vec3;
+      origin_rpy: Vec3;
+      persist?: boolean;
+    }
+  | {
+      op: "remove_mount";
+      mount_name: string;
+      persist?: boolean;
+    }
+  | {
+      op: "upsert_sensor";
+      sensor: VirtualSensorSpecDTO;
+      persist?: boolean;
+    }
+  | {
+      op: "remove_sensor";
+      sensor_id: string;
+      persist?: boolean;
+    };
+
+export const BUILDER_PICK_MODES = [
+  "none",
+  "pick_joint_pivot",
+  "pick_tool_mount",
+  "pick_workpiece_mount",
+  "measure_p1",
+  "measure_p2",
+] as const;
+export type BuilderPickMode = (typeof BUILDER_PICK_MODES)[number];
+
+export type MeasurePoint3D = Vec3;
+
+export interface SurfacePickHitDTO {
+  bodyId: string;
+  pointWorld: Vec3;
+  normalWorld: Vec3;
+}
+
+export interface DistanceMeasurement3DDTO {
+  p1: Vec3;
+  p2: Vec3;
+  distanceMm: number;
+  deltaXyzMm: Vec3;
+}
+
+// ---------------------------------------------------------------------------
+// Pressbrake / Wire Protocol v1.1 Telemetry & Program DTOs
+// ---------------------------------------------------------------------------
+
+export interface TelemetryAxisSample {
+  axisId: TelemetryAxisId;
+  commandMm: number;
+  encoderMm: number;
+  quality: string;
+  [key: string]: unknown;
+}
+
+export interface TelemetryFrame {
+  bootCounter: number;
+  sequence: number;
+  sourceMonoMs: number;
+  clockQuality: string;
+  cyclePhase: CyclePhase;
+  stoppedEvidence: boolean;
+  pedal: PedalState;
+  safetyStoLatched: boolean;
+  y1Y2SkewMm: number;
+  activeFaultCodes: string[];
+  axes: TelemetryAxisSample[];
+  [key: string]: unknown;
+}
+
+export interface MachineDriveAxisDto {
+  axisId: string;
+  enabled: boolean;
+  channel: string;
+  motorPulsesPerRev: number;
+  gearboxNum: number;
+  gearboxDenom: number;
+  pulleyTeethMotor: number;
+  pulleyTeethScrew: number;
+  screwLeadUm: number;
+  invertPulseDir: boolean;
+  [key: string]: unknown;
+}
+
+export interface MachineDriveConfigDto {
+  schemaId: "MACHINE_DRIVE/1";
+  revision: number;
+  ramTopology: "DualScrewY1Y2";
+  bendingLengthMm: number;
+  screwCenterDistanceMm: number;
+  scaleCenterDistanceMm: number;
+  maxDaylightMm: number;
+  maxStrokeMm: number;
+  yFeedbackMode: YFeedbackMode;
+  yScaleResolutionUm?: number;
+  aopdLaserGuardInstalled: boolean;
+  forceTier?: string;
+  servoRatedRpm?: number;
+  servoMaxRpm?: number;
+  servoRatedTorqueNm?: number;
+  servoMaxPeakTorquePercent?: number;
+  axes: MachineDriveAxisDto[];
+  [key: string]: unknown;
+}
+
+export interface MachineCalibrationLimitsDto {
+  schemaId: "MACHINE_CALIB/1";
+  revision: number;
+  noScaleComplianceMmPerTon: number;
+  maxCompensationCapMm: number;
+  maxMotorToScaleSlipMm: number;
+  fastApproachSpeedMmS: number;
+  defaultMuteOffsetMm: number;
+  maxWorkingSpeedMmS: number;
+  decompressionDistanceMm: number;
+  decompressionSpeedMmS: number;
+  fastReturnSpeedMmS: number;
+  ramAccMmS2: number;
+  ramDecMmS2: number;
+  eStopDecMmS2: number;
+  sCurveJerkMs: number;
+  maxMachineTonnageTon: number;
+  maxAllowedTiltMm: number;
+  dynamicSkewWarningMm: number;
+  criticalSkewTripMm: number;
+  [key: string]: unknown;
+}
+
+export interface BendStepDto {
+  bendIndex: number;
+  targetAngleDeg: number;
+  bendLengthMm: number;
+  backgaugeXMm: number;
+  backgaugeRMm: number;
+  fingerZ1Mm: number;
+  fingerZ2Mm: number;
+  openingMm: number;
+  speedMmPerSec: number;
+  dwellMs: number;
+  y1IndepCorrMm?: number;
+  y2IndepCorrMm?: number;
+  calculation?: {
+    status?: string;
+    unloadedAngleDeg?: number;
+    penetrationDepthMm?: number;
+    targetYLeftMm?: number;
+    targetYRightMm?: number;
+    crowningMm?: number;
+    [key: string]: unknown;
+  };
+  [key: string]: unknown;
+}
+
+export interface PartProgramDto {
+  partId: string;
+  name: string;
+  materialId: string;
+  thicknessMm: number;
+  punchId: string;
+  dieId: string;
+  bends: BendStepDto[];
+  [key: string]: unknown;
+}
+
+export interface PunchDto {
+  punchId: string;
+  heightMm: number;
+  radiusMm: number;
+  angleDeg: number;
+  maxLoadTonPerMeter: number;
+  [key: string]: unknown;
+}
+
+export interface DieDto {
+  dieId: string;
+  vOpeningMm: number;
+  heightMm: number;
+  radiusMm: number;
+  angleDeg: number;
+  maxLoadTonPerMeter: number;
+  [key: string]: unknown;
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket /ws/sim SimStateFrame v1.1 & Client Commands
+// ---------------------------------------------------------------------------
+
+export interface CollisionEventDto {
+  a: string;
+  b: string;
+  level: CollisionLevel;
+  severity?: string;
+  overlap_volume_mm3?: number;
+  point?: Vec3;
+  message?: string;
+  [key: string]: unknown;
+}
+
+export interface ClearanceDTO {
+  a: string;
+  b: string;
+  distance_mm: number;
+  point_a?: Vec3;
+  point_b?: Vec3;
+  [key: string]: unknown;
+}
+
+export interface ProbeLatchDTO {
+  sensor_id: string;
+  plc_input: string;
+  latched_axes: Record<string, number>;
+  overtravel_mm: number;
+  overtravel_exceeded: boolean;
+  fault_code?: string;
+  [key: string]: unknown;
+}
+
+export interface PressbrakeStateDTO {
+  pedal?: PedalState;
+  safety_sto_latched?: boolean;
+  y1_y2_skew_mm?: number;
+  aopd_blocked?: boolean;
+  crowning_mm?: number;
+  active_fault_codes?: string[];
+  [key: string]: unknown;
+}
+
+export interface WorkpieceDeformDTO {
+  hinge_angles_deg?: number[];
+  bend_radius_mm?: number;
+  penetration_depth_mm?: number;
+  punch_tip_y_mm?: number;
+  [key: string]: unknown;
+}
+
+// ---------------------------------------------------------------------------
+// M6 Multi-Machine Process Overlay DTOs (Additive v1.1)
+// ---------------------------------------------------------------------------
+
+export type M6MachineCategory = "laser_tube" | "welder_3p2r" | "painter_3p2r";
+
+export type CableTwistLevel = "NORMAL" | "ADVISORY" | "CRITICAL";
+
+export interface LaserTubeOverlayDTO {
+  beam_active: boolean;
+  beam_origin_world: Vec3;
+  beam_hit_world: Vec3 | null;
+  opposite_wall_hit_world: Vec3 | null;
+  opposite_wall_perforation: boolean;
+  capacitive_height_mm: number;
+  enc5_counts: number;
+  freeze_z: boolean;
+  tip_crash: boolean;
+  chuck_sync_error_deg: number;
+  power_pct: number;
+  kerf_width_mm: number;
+  kerf_points_local: Vec3[];
+  [key: string]: unknown;
+}
+
+export interface WeldBeadSegmentDTO {
+  p0: Vec3;
+  p1: Vec3;
+  width_mm: number;
+  height_mm: number;
+}
+
+export interface ArcWeldingOverlayDTO {
+  arc_active: boolean;
+  torch_tip_world: Vec3;
+  torch_axis_world: Vec3;
+  torch_tilt_deg: number;
+  torch_cone_half_angle_deg: number;
+  torch_stickout_mm: number;
+  bead_width_mm: number;
+  bead_height_mm: number;
+  weave_amp_mm: number;
+  v_tcp_mm_s: number;
+  wrist_r_deg: number;
+  cable_twist_level: CableTwistLevel;
+  bead_segments_local: WeldBeadSegmentDTO[];
+  [key: string]: unknown;
+}
+
+export interface SprayHeatmapGridDTO {
+  rows: number;
+  cols: number;
+  origin_local: Vec3;
+  u_axis_local: Vec3;
+  v_axis_local: Vec3;
+  width_mm: number;
+  height_mm: number;
+  thickness_um: number[];
+}
+
+export interface SprayPaintingOverlayDTO {
+  spray_active: boolean;
+  atomizing_air: boolean;
+  booth_fan_ok: boolean;
+  gun_tip_world: Vec3;
+  gun_axis_world: Vec3;
+  fan_major_axis_world: Vec3;
+  fan_minor_axis_world: Vec3;
+  fan_half_angle_major_deg: number;
+  fan_half_angle_minor_deg: number;
+  standoff_mm: number;
+  min_target_um: number;
+  nominal_target_um: number;
+  run_sag_um: number;
+  min_um: number;
+  mean_um: number;
+  max_um: number;
+  coverage_pct: number;
+  under_spray_count: number;
+  nominal_count: number;
+  run_sag_count: number;
+  heatmap_grid: SprayHeatmapGridDTO;
+  [key: string]: unknown;
+}
+
+export interface ProcessOverlayDTO {
+  kind: M6MachineCategory;
+  laser_tube?: LaserTubeOverlayDTO | null;
+  welder_3p2r?: ArcWeldingOverlayDTO | null;
+  painter_3p2r?: SprayPaintingOverlayDTO | null;
+  arc_welding?: ArcWeldingOverlayDTO | null;
+  spray_painting?: SprayPaintingOverlayDTO | null;
+  [key: string]: unknown;
+}
+
+export interface SimStateFrame {
+  schema_version: "1.1";
+  type: "sim_state";
+  machine_id: string;
+  world_up: WorldUp;
+  label: string;
+  axes: Record<string, number>;
+  spindle_on: boolean;
+  has_fatal_crash: boolean;
+  events: CollisionEventDto[];
+  clearances: ClearanceDTO[];
+  probe_latch: ProbeLatchDTO | null;
+  total_frames: number;
+  frame_index: number;
+  link_matrices: Record<string, number[]>;
+  link_scales?: Record<string, Vec3>;
+  cycle_phase?: CyclePhase;
+  pressbrake_state?: PressbrakeStateDTO;
+  workpiece_deform?: WorkpieceDeformDTO;
+  stock_removed_volume_mm3?: number;
+  stock_mesh_version?: number;
+  process_overlay?: ProcessOverlayDTO | null;
+  gcode_line?: number | null;
+  gcode_block?: string | null;
+  active_pocket?: string | null;
+  active_tool_id?: string | null;
+  feed_mode?: FeedMode | null;
+  [key: string]: unknown;
+}
+
+// ---------------------------------------------------------------------------
+// M3 Subtractive Grinding Binary Mesh & 2D Edge Metrology DTOs (Additive v1.1)
+// ---------------------------------------------------------------------------
+
+export interface MetrologyFacetDTO {
+  kind: "primary" | "secondary" | (string & {});
+  angle_deg: number;
+  width_mm: number;
+  p_start: Vec2;
+  p_end: Vec2;
+}
+
+export interface MetrologySlicePlaneDTO {
+  origin: Vec3;
+  normal: Vec3;
+  u_axis: Vec3;
+  v_axis: Vec3;
+}
+
+export interface MetrologyReportDTO {
+  primary_clearance_deg: number | null;
+  secondary_clearance_deg: number | null;
+  land_width_mm: number | null;
+  undercut_detected: boolean;
+  undercut_reasons: string[];
+  removed_volume_mm3: number;
+  remaining_volume_mm3: number;
+  slice_plane: MetrologySlicePlaneDTO;
+  profile_2d: Vec2[];
+  facets: MetrologyFacetDTO[];
+}
+
+export interface MetrologyQueryDTO {
+  radius_mm?: number;
+  flute_angle_deg?: number;
+  min_land_width_mm?: number;
+  plane_origin?: Vec3 | null;
+  plane_normal?: Vec3 | null;
+}
+
+export interface MetrologyWsMessage {
+  type: "metrology_report";
+  machine_id: string;
+  report: MetrologyReportDTO;
+}
+
+export type WsServerJsonMessage = SimStateFrame | MetrologyWsMessage;
+
+export interface DecodedWorkpieceMesh {
+  frameType: typeof WORKPIECE_MESH_DELTA_MAGIC;
+  vertexCount: number;
+  indexCount: number;
+  positions: Float32Array;
+  normals: Float32Array;
+  indices: Uint32Array;
+}
+
+export interface VisibilityStateCommandPayload {
+  frameDisplayMode: ShellVisibilityMode;
+  showAopdLaserVolume?: boolean;
+  showCollisionHighlights?: boolean;
+}
+
+export type WsSimCommand =
+  | { cmd: "select_machine"; machine_id: string; axes?: Record<string, number> }
+  | { cmd: "jog"; axes: Record<string, number>; spindle_on?: boolean }
+  | { cmd: "step_frame"; frame_index: number }
+  | { cmd: "home" }
+  | { cmd: "play" }
+  | { cmd: "pause" }
+  | ({ cmd: "set_visibility_state" } & VisibilityStateCommandPayload)
+  | { cmd: "inspect_metrology"; query: MetrologyQueryDTO }
+  | { cmd: "reset_stock" }
+  | {
+      cmd: "update_joint_origin";
+      joint_id: string;
+      origin_xyz: Vec3;
+      origin_rpy: Vec3;
+    };
+
+// ---------------------------------------------------------------------------
+// Embed Mode postMessage Protocol (channel: "machine_sim_studio")
+// ---------------------------------------------------------------------------
+
+export interface SimSetCameraPayload {
+  preset: CameraPreset;
+}
+
+export interface SimSetVisibilityPayload {
+  frameDisplayMode?: ShellVisibilityMode;
+  showAopdLaserVolume?: boolean;
+  showCollisionHighlights?: boolean;
+}
+
+export interface SimSelectMachinePayload {
+  machine_id: string;
+}
+
+export interface SimReadyPayload {
+  machine_id: string;
+  world_up: WorldUp;
+}
+
+export interface SimCollisionAlertPayload {
+  has_fatal_crash: boolean;
+  events: CollisionEventDto[];
+}
+
+export interface SimErrorPayload {
+  code: string;
+  message: string;
+}
+
+export interface SimSetCameraMessage {
+  channel: typeof EMBED_CHANNEL;
+  type: "sim:set_camera";
+  payload: SimSetCameraPayload;
+}
+
+export interface SimSetVisibilityMessage {
+  channel: typeof EMBED_CHANNEL;
+  type: "sim:set_visibility";
+  payload: SimSetVisibilityPayload;
+}
+
+export interface SimSelectMachineMessage {
+  channel: typeof EMBED_CHANNEL;
+  type: "sim:select_machine";
+  payload: SimSelectMachinePayload;
+}
+
+export interface SimPushTelemetryMessage {
+  channel: typeof EMBED_CHANNEL;
+  type: "sim:push_telemetry";
+  payload: TelemetryFrame;
+}
+
+export interface SimReadyMessage {
+  channel: typeof EMBED_CHANNEL;
+  type: "sim:ready";
+  payload: SimReadyPayload;
+}
+
+export interface SimCollisionAlertMessage {
+  channel: typeof EMBED_CHANNEL;
+  type: "sim:collision_alert";
+  payload: SimCollisionAlertPayload;
+}
+
+export interface SimErrorMessage {
+  channel: typeof EMBED_CHANNEL;
+  type: "sim:error";
+  payload: SimErrorPayload;
+}
+
+export type InboundEmbedPostMessage =
+  | SimSetCameraMessage
+  | SimSetVisibilityMessage
+  | SimSelectMachineMessage
+  | SimPushTelemetryMessage;
+
+export type OutboundEmbedPostMessage =
+  | SimReadyMessage
+  | SimCollisionAlertMessage
+  | SimErrorMessage;
+
+export type EmbedPostMessage = InboundEmbedPostMessage | OutboundEmbedPostMessage;
+
+export interface EmbedQueryConfig {
+  embed: boolean;
+  machine: string | null;
+  camera: CameraPreset;
+  cameraSpecified: boolean;
+  frameMode: ShellVisibilityMode | null;
+  hud: HudMode;
+}
+
+// ---------------------------------------------------------------------------
+// M8 Multi-Dialect G-Code / MachineSteps & Decoupled ToolSet/Tooling DTOs
+// ---------------------------------------------------------------------------
+
+export const GCODE_DIALECTS = [
+  "auto",
+  "iso_standard",
+  "grinder_4axis",
+  "smc606_iec",
+] as const;
+export type GcodeDialect = (typeof GCODE_DIALECTS)[number];
+
+export const FEED_MODES = ["G93", "G94", "G95"] as const;
+export type FeedMode = (typeof FEED_MODES)[number];
+
+export interface WorkspaceGcodeSampleDTO {
+  filename: string;
+  size_bytes: number;
+  line_count: number;
+}
+
+export interface WorkspaceGcodeSampleContentDTO {
+  filename: string;
+  gcode_text: string;
+}
+
+export interface SoftLimitWarningDTO {
+  line_number: number;
+  axis: string;
+  value: number;
+  limit_min: number;
+  limit_max: number;
+  message: string;
+}
+
+export interface GcodeLineMapDTO {
+  line_number: number;
+  text: string;
+  first_frame_index: number | null;
+  last_frame_index: number | null;
+  is_motion: boolean;
+}
+
+export interface GcodeProgramBboxDTO {
+  min_axes: Record<string, number>;
+  max_axes: Record<string, number>;
+}
+
+export interface GcodeCompileRequestDTO {
+  gcode_text: string;
+  program_name?: string;
+  dialect?: GcodeDialect;
+  wcs_offsets?: Record<string, Record<string, number>>;
+  axis_alias_map?: Record<string, string>;
+  auto_fit_wcs?: boolean;
+  touch_off_workpiece_tip?: boolean;
+  max_steps_per_block?: number;
+  load_into_player?: boolean;
+}
+
+export interface GcodeCompileResponseDTO {
+  machine_id: string;
+  program_name: string;
+  resolved_dialect: string;
+  applied_axis_aliases: Record<string, string>;
+  applied_wcs_offsets: Record<string, Record<string, number>>;
+  suggested_auto_fit_g54: Record<string, number>;
+  suggested_touch_off_g54?: Record<string, number>;
+  program_bbox: GcodeProgramBboxDTO;
+  total_lines: number;
+  total_steps: number;
+  total_frames: number;
+  estimated_duration_s: number;
+  soft_limit_warnings: SoftLimitWarningDTO[];
+  lines: GcodeLineMapDTO[];
+  msteps_doc: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export const TOOL_KINDS = [
+  "grinding_wheel_1a1",
+  "cup_wheel_12v9",
+  "flaring_cup_11v9",
+  "flat_endmill",
+  "ball_endmill",
+  "pointed_chamfer",
+  "disk_cutter",
+  "drill",
+] as const;
+export type ToolKind = (typeof TOOL_KINDS)[number];
+
+export interface ToolDefinitionDTO {
+  tool_id: string;
+  name: string;
+  kind: ToolKind;
+  diameter_mm: number;
+  length_mm: number;
+  flute_or_rim_length_mm: number;
+  shank_diameter_mm: number;
+  bore_or_hub_diameter_mm: number;
+  tip_angle_deg?: number;
+  color_hex?: string;
+  [key: string]: unknown;
+}
+
+export interface MachineToolingDTO {
+  machine_id: string;
+  target_tool_link_id?: string | null;
+  pockets: Record<string, string>;
+  active_pocket?: string | null;
+  [key: string]: unknown;
+}
+
+export interface UpdateToolingRequestDTO {
+  pockets: Record<string, string>;
+  active_pocket?: string | null;
+  target_tool_link_id?: string | null;
+}
+
+export interface UpdateToolingResponseDTO {
+  machine_id: string;
+  tooling: MachineToolingDTO;
+  manifest: MachineManifestDTO;
+  [key: string]: unknown;
+}
+
+// ---------------------------------------------------------------------------
+// M9 Declarative PLC Variable Mapper (ConfigEditor) & ConnectionTester DTOs
+// ---------------------------------------------------------------------------
+
+export const PLC_DATA_TYPES = [
+  "COIL",
+  "HOLDING_INT16",
+  "HOLDING_UINT16",
+  "HOLDING_INT32_BE",
+  "HOLDING_FLOAT32_BE",
+  "HOLDING_FLOAT32_CDAB",
+  "HOLDING_BITMASK",
+] as const;
+export type PlcDataType = (typeof PLC_DATA_TYPES)[number];
+
+export const PLC_BINDING_KINDS = [
+  "axis_position",
+  "two_pos_link",
+  "process_io",
+  "sim_feedback",
+] as const;
+export type PlcBindingKind = (typeof PLC_BINDING_KINDS)[number];
+
+export interface PlcBindingRuleDTO {
+  rule_id: string;
+  enabled: boolean;
+  kind: PlcBindingKind;
+  target_id: string;
+  data_type: PlcDataType;
+  address: number;
+  bit_index: number;
+  scale: number;
+  offset: number;
+  pos_when_false: number;
+  pos_when_true: number;
+  description?: string;
+  [key: string]: unknown;
+}
+
+export interface PlcMappingConfigDTO {
+  machine_id: string;
+  protocol: "modbus_tcp";
+  unit_id: number;
+  poll_hz: number;
+  rules: PlcBindingRuleDTO[];
+  [key: string]: unknown;
+}
+
+export interface PlcSandboxStatusDTO {
+  running: boolean;
+  host: string;
+  port: number | null;
+  machine_id?: string | null;
+  [key: string]: unknown;
+}
+
+export interface PlcTestReadResponseDTO {
+  ok: boolean;
+  latency_ms: number;
+  decoded_axes: Record<string, number>;
+  decoded_io: Record<string, boolean | number>;
+  rule_values: Record<string, number | boolean | null>;
+  error?: string | null;
+  [key: string]: unknown;
+}
+
+export interface PlcLiveSyncStatusDTO {
+  running: boolean;
+  connected?: boolean;
+  active?: boolean;
+  machine_id: string | null;
+  host: string;
+  port: number;
+  hz: number;
+  allow_live_hardware: boolean;
+  cycle_count?: number;
+  last_step_ms?: number;
+  last_error?: string | null;
+  [key: string]: unknown;
+}

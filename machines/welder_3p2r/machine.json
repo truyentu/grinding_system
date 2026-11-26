@@ -1,0 +1,310 @@
+{
+  "schema_version": "1.1",
+  "machine_id": "welder_3p2r",
+  "display_name": "5-DOF 3P2R Gantry Arc Welding Robot (X/Y/Z/R/T + P1 Positioner)",
+  "machine_category": "welder_3p2r",
+  "world_up": "+Z",
+  "units": {
+    "length": "mm",
+    "angle": "deg"
+  },
+  "links": [
+    {
+      "id": "gantry_base",
+      "geometry": {
+        "type": "extruded_profile",
+        "profile_xy": [
+          [-100.0, -210.0],
+          [1150.0, -210.0],
+          [1150.0, 1210.0],
+          [-100.0, 1210.0]
+        ],
+        "extrude_depth": 50.0,
+        "color_hex": "#1e293b"
+      },
+      "visibility_group": "SHELL_FRAME",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "gantry_frame_south",
+      "geometry": {
+        "type": "extruded_profile",
+        "profile_xy": [
+          [-80.0, 25.0],
+          [-20.0, 25.0],
+          [-20.0, 1800.0],
+          [1070.0, 1800.0],
+          [1070.0, 25.0],
+          [1130.0, 25.0],
+          [1130.0, 1860.0],
+          [-80.0, 1860.0]
+        ],
+        "extrude_depth": 60.0,
+        "color_hex": "#334155"
+      },
+      "visibility_group": "SHELL_FRAME",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "gantry_frame_north",
+      "geometry": {
+        "type": "extruded_profile",
+        "profile_xy": [
+          [-80.0, 25.0],
+          [-20.0, 25.0],
+          [-20.0, 1800.0],
+          [1070.0, 1800.0],
+          [1070.0, 25.0],
+          [1130.0, 25.0],
+          [1130.0, 1860.0],
+          [-80.0, 1860.0]
+        ],
+        "extrude_depth": 60.0,
+        "color_hex": "#334155"
+      },
+      "visibility_group": "SHELL_FRAME",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "x_bridge",
+      "geometry": {
+        "type": "box",
+        "size": [120.0, 1380.0, 100.0],
+        "color_hex": "#475569"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "y_carriage",
+      "geometry": {
+        "type": "box",
+        "size": [150.0, 150.0, 70.0],
+        "color_hex": "#64748b"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "z_ram",
+      "geometry": {
+        "type": "revolved_profile",
+        "profile_rz": [
+          [10.0, 35.0],
+          [34.0, 35.0],
+          [34.0, 420.0],
+          [10.0, 420.0]
+        ],
+        "sections": 32,
+        "color_hex": "#0f172a"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "wrist_r_yoke",
+      "geometry": {
+        "type": "extruded_profile",
+        "profile_xy": [
+          [-26.0, -26.0],
+          [26.0, -26.0],
+          [26.0, 98.0],
+          [-26.0, 98.0]
+        ],
+        "extrude_depth": 52.0,
+        "color_hex": "#f59e0b"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "weld_torch",
+      "geometry": {
+        "type": "revolved_profile",
+        "profile_rz": [
+          [0.6, -220.0],
+          [1.2, -220.0],
+          [1.2, -205.0],
+          [9.5, -205.0],
+          [13.0, -165.0],
+          [16.0, -130.0],
+          [18.0, 0.0],
+          [0.6, 0.0]
+        ],
+        "sections": 36,
+        "color_hex": "#f97316"
+      },
+      "visibility_group": "TOOLING",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "positioner_pedestal",
+      "geometry": {
+        "type": "cylinder",
+        "radius": 110.0,
+        "length": 425.0,
+        "sections": 40,
+        "color_hex": "#334155"
+      },
+      "visibility_group": "SHELL_FRAME",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "positioner_table",
+      "geometry": {
+        "type": "cylinder",
+        "radius": 300.0,
+        "length": 30.0,
+        "sections": 48,
+        "color_hex": "#475569"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    }
+  ],
+  "joints": [
+    {
+      "id": "J_Frame_South",
+      "type": "fixed",
+      "parent": "gantry_base",
+      "child": "gantry_frame_south",
+      "origin_xyz": [0.0, -160.0, 0.0],
+      "origin_rpy": [90.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_Frame_North",
+      "type": "fixed",
+      "parent": "gantry_base",
+      "child": "gantry_frame_north",
+      "origin_xyz": [0.0, 1160.0, 0.0],
+      "origin_rpy": [90.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_X",
+      "type": "prismatic",
+      "parent": "gantry_base",
+      "child": "x_bridge",
+      "origin_xyz": [0.0, 500.0, 1920.0],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "axis": [1.0, 0.0, 0.0],
+      "limits": [0.0, 1000.0],
+      "home": 400.0
+    },
+    {
+      "id": "J_Y",
+      "type": "prismatic",
+      "parent": "x_bridge",
+      "child": "y_carriage",
+      "origin_xyz": [0.0, -500.0, -90.0],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "axis": [0.0, 1.0, 0.0],
+      "limits": [0.0, 1000.0],
+      "home": 415.0
+    },
+    {
+      "id": "J_Z",
+      "type": "prismatic",
+      "parent": "y_carriage",
+      "child": "z_ram",
+      "origin_xyz": [0.0, 0.0, -1230.0],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "axis": [0.0, 0.0, 1.0],
+      "limits": [0.0, 800.0],
+      "home": 260.0
+    },
+    {
+      "id": "J_R",
+      "type": "revolute",
+      "parent": "z_ram",
+      "child": "wrist_r_yoke",
+      "origin_xyz": [0.0, 0.0, 0.0],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "axis": [0.0, 0.0, 1.0],
+      "limits": [-270.0, 270.0],
+      "home": 0.0
+    },
+    {
+      "id": "J_T",
+      "type": "revolute",
+      "parent": "wrist_r_yoke",
+      "child": "weld_torch",
+      "origin_xyz": [0.0, 85.0, 0.0],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "axis": [0.0, -1.0, 0.0],
+      "limits": [-145.0, 145.0],
+      "home": 0.0
+    },
+    {
+      "id": "J_Pedestal_Mount",
+      "type": "fixed",
+      "parent": "gantry_base",
+      "child": "positioner_pedestal",
+      "origin_xyz": [500.0, 500.0, 237.5],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_P1",
+      "type": "revolute",
+      "parent": "positioner_pedestal",
+      "child": "positioner_table",
+      "origin_xyz": [0.0, 0.0, 227.5],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "axis": [0.0, 0.0, 1.0],
+      "limits": [-360.0, 360.0],
+      "home": 0.0
+    }
+  ],
+  "axis_mapping": {
+    "X": "J_X",
+    "Y": "J_Y",
+    "Z": "J_Z",
+    "R": "J_R",
+    "T": "J_T",
+    "P1": "J_P1"
+  },
+  "mounts": {
+    "workpiece": {
+      "parent_link": "positioner_table",
+      "origin_xyz": [0.0, 0.0, 15.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    "tool": {
+      "parent_link": "weld_torch",
+      "origin_xyz": [0.0, 0.0, -220.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    "active_tool": {
+      "parent_link": "weld_torch",
+      "origin_xyz": [0.0, 0.0, -220.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    }
+  },
+  "virtual_sensors": [
+    {
+      "id": "wire_touch_sensor",
+      "type": "contact_probe",
+      "sensor_link": "weld_torch",
+      "target_group": "WORKPIECE",
+      "plc_input": "IN20",
+      "overtravel_limit_mm": 2.0
+    }
+  ],
+  "collision_rules": {
+    "default": "CRITICAL",
+    "ignore_adjacent": true,
+    "advisory_threshold_mm": 1.0,
+    "watchlist": [
+      ["weld_torch", "WORKPIECE_STOCK"]
+    ],
+    "pairs": [
+      {
+        "a": "weld_torch",
+        "b": "WORKPIECE_STOCK",
+        "policy": "PROCESS_WHEN_PROBE_ARMED"
+      }
+    ]
+  },
+  "runtime_options": {
+    "default_camera_preset": "ISO_FRONT_RIGHT"
+  }
+}

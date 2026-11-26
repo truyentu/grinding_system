@@ -1,0 +1,90 @@
+{
+  "cycle_name": "4-Flute Ø12 End-Mill Probe & End-Face Grinding Demo",
+  "workpiece": {
+    "diameter_mm": 12.0,
+    "length_mm": 75.0,
+    "stickout_mm": 35.0
+  },
+  "waypoints": [
+    {
+      "label": "1. Load Pose",
+      "axes": { "X": -120.0, "Y": 0.0, "Z": 60.0, "C": 0.0 },
+      "spindle_on": false,
+      "is_rapid": true,
+      "arm_probe": false,
+      "steps": 10
+    },
+    {
+      "label": "2. Align Setter Y/Z",
+      "axes": { "X": -75.0, "Y": -90.0, "Z": -40.0, "C": 0.0 },
+      "spindle_on": false,
+      "is_rapid": true,
+      "arm_probe": false,
+      "steps": 15
+    },
+    {
+      "label": "3. Probe Touch Tip (LTC0)",
+      "axes": { "X": -54.0, "Y": -90.0, "Z": -40.0, "C": 0.0 },
+      "spindle_on": false,
+      "is_rapid": false,
+      "arm_probe": true,
+      "steps": 25
+    },
+    {
+      "label": "4. Retract After Probe",
+      "axes": { "X": -115.0, "Y": -45.0, "Z": 30.0, "C": 0.0 },
+      "spindle_on": false,
+      "is_rapid": true,
+      "arm_probe": false,
+      "steps": 15
+    },
+    {
+      "label": "5. Flute 1 Approach",
+      "axes": { "X": -82.0, "Y": -20.0, "Z": 0.0, "C": 0.0 },
+      "spindle_on": true,
+      "is_rapid": false,
+      "arm_probe": false,
+      "steps": 12
+    },
+    {
+      "label": "6. Flute 1 End-Face Pass",
+      "axes": { "X": -75.8, "Y": 20.0, "Z": 0.0, "C": 0.0 },
+      "spindle_on": true,
+      "is_rapid": false,
+      "arm_probe": false,
+      "steps": 20
+    },
+    {
+      "label": "7. Safe Retract Before Index",
+      "axes": { "X": -98.0, "Y": 0.0, "Z": 10.0, "C": 0.0 },
+      "spindle_on": true,
+      "is_rapid": true,
+      "arm_probe": false,
+      "steps": 10
+    },
+    {
+      "label": "8. Index C -> 90 deg (Flute 2)",
+      "axes": { "X": -98.0, "Y": 0.0, "Z": 10.0, "C": 90.0 },
+      "spindle_on": true,
+      "is_rapid": true,
+      "arm_probe": false,
+      "steps": 10
+    },
+    {
+      "label": "9. Flute 2 End-Face Pass",
+      "axes": { "X": -75.8, "Y": 20.0, "Z": 0.0, "C": 90.0 },
+      "spindle_on": true,
+      "is_rapid": false,
+      "arm_probe": false,
+      "steps": 20
+    },
+    {
+      "label": "10. Finish & Return Load Pose",
+      "axes": { "X": -120.0, "Y": 0.0, "Z": 60.0, "C": 90.0 },
+      "spindle_on": false,
+      "is_rapid": true,
+      "arm_probe": false,
+      "steps": 15
+    }
+  ]
+}
