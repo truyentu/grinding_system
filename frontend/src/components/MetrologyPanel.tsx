@@ -1,18 +1,22 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import type {
   DecodedWorkpieceMesh,
   GrinderCertificationReportDTO,
   MachineCategory,
   MetrologyQueryDTO,
   MetrologyReportDTO,
+  MetrologySliceMode,
 } from "../types/sim.ts";
 import {
   buildCamSynthesisArtifactUrl,
   buildCertificationArtifactUrl,
   buildSmc600PackageArtifactUrl,
+  buildSmc600PvtArtifactUrl,
   formatSignedDelta,
   formatSmc600PackageBadge,
+  formatSmc600PvtBadge,
   isSmc600PackageReadyForExport,
+  isSmc600PvtReadyForExport,
 } from "../utils/certificationHelpers.ts";
 import { CrossSectionView } from "./CrossSectionView.tsx";
 
@@ -30,9 +34,12 @@ export interface MetrologyPanelProps {
   certificationReport?: GrinderCertificationReportDTO | null;
   hasSynthesizedCam?: boolean;
   selectedFluteIndex?: number;
+  selectedSliceMode?: MetrologySliceMode;
+  selectedRadialZIndex?: number;
   certifying?: boolean;
   onCertifyActiveCam?: () => void;
   onSelectCertificationFlute?: (fluteIndex: number) => void;
+  onSelectSliceMode?: (mode: MetrologySliceMode, radialZIndex?: number) => void;
 }
 
 function formatMetric(
@@ -60,12 +67,33 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
   certificationReport = null,
   hasSynthesizedCam = false,
   selectedFluteIndex = 1,
+  selectedSliceMode,
+  selectedRadialZIndex = 0,
   certifying = false,
   onCertifyActiveCam,
   onSelectCertificationFlute,
+  onSelectSliceMode,
 }) => {
+  const [localSliceMode, setLocalSliceMode] =
+    useState<MetrologySliceMode>("endface");
   const [radiusInput, setRadiusInput] = useState("4.5");
+  const [zSliceInput, setZSliceInput] = useState("18.0");
   const [fluteAngleInput, setFluteAngleInput] = useState("0.0");
+
+  const effectiveSliceMode: MetrologySliceMode =
+    selectedSliceMode ?? localSliceMode;
+
+  const radialSlices = certificationReport?.radial_slice_results ?? [];
+  const activeRadialSlice =
+    radialSlices[
+      Math.max(0, Math.min(radialSlices.length - 1, selectedRadialZIndex))
+    ] ?? null;
+
+  useEffect(() => {
+    if (activeRadialSlice && effectiveSliceMode === "radial_od") {
+      setZSliceInput(String(activeRadialSlice.z_slice_mm));
+    }
+  }, [activeRadialSlice, effectiveSliceMode]);
 
   const activeCertFlute = useMemo(
     () =>
@@ -75,6 +103,16 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
       certificationReport?.flute_results[0] ??
       null,
     [certificationReport, selectedFluteIndex],
+  );
+
+  const activeRadialFlute = useMemo(
+    () =>
+      activeRadialSlice?.flute_results.find(
+        (f) => f.flute_index === selectedFluteIndex,
+      ) ??
+      activeRadialSlice?.flute_results[0] ??
+      null,
+    [activeRadialSlice, selectedFluteIndex],
   );
 
   const effectiveRemovedVol =
@@ -97,14 +135,28 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
   const handleSubmitInspect = (e: React.FormEvent) => {
     e.preventDefault();
     if (!wsConnected) return;
-    const parsedRadius = parseFloat(radiusInput);
     const parsedAngle = parseFloat(fluteAngleInput);
-
-    const radiusMm =
-      Number.isFinite(parsedRadius) && parsedRadius > 0 ? parsedRadius : 4.5;
     const fluteAngleDeg = Number.isFinite(parsedAngle) ? parsedAngle : 0.0;
 
+    if (effectiveSliceMode === "radial_od") {
+      const parsedZ = parseFloat(zSliceInput);
+      const zSliceMm =
+        Number.isFinite(parsedZ) && parsedZ > 0 ? parsedZ : 18.0;
+      onInspectMetrology({
+        slice_mode: "radial_od",
+        z_slice_mm: zSliceMm,
+        flute_angle_deg: fluteAngleDeg,
+        min_land_width_mm: 0.25,
+      });
+      return;
+    }
+
+    const parsedRadius = parseFloat(radiusInput);
+    const radiusMm =
+      Number.isFinite(parsedRadius) && parsedRadius > 0 ? parsedRadius : 4.5;
+
     onInspectMetrology({
+      slice_mode: "endface",
       radius_mm: radiusMm,
       flute_angle_deg: fluteAngleDeg,
       min_land_width_mm: 0.3,
@@ -269,30 +321,108 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
               </span>
             </div>
 
-            {/* Interactive Flute 1..Z Selector Pills */}
-            {certificationReport.flute_results.length > 0 && (
+            {/* M13.3 Slice Mode Switcher: End-Face Slice vs Multi-Height Radial OD Slices */}
+            {radialSlices.length > 0 && (
               <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-                {certificationReport.flute_results.map((fl) => {
-                  const isSelected =
-                    (activeCertFlute?.flute_index ?? 1) === fl.flute_index;
+                {certificationReport.flute_results.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLocalSliceMode("endface");
+                      onSelectSliceMode?.("endface", 0);
+                    }}
+                    style={{
+                      flex: 1,
+                      minWidth: 92,
+                      padding: "4px 6px",
+                      borderRadius: 5,
+                      border: `1px solid ${
+                        effectiveSliceMode === "endface" ? "#38bdf8" : "#334155"
+                      }`,
+                      background:
+                        effectiveSliceMode === "endface"
+                          ? "#0369a1"
+                          : "rgba(15, 23, 42, 0.85)",
+                      color:
+                        effectiveSliceMode === "endface" ? "#ffffff" : "#cbd5e1",
+                      fontSize: 9.5,
+                      fontWeight: 700,
+                      fontFamily:
+                        "ui-monospace, SFMono-Regular, Menlo, monospace",
+                      cursor: "pointer",
+                    }}
+                  >
+                    End-Face Slice
+                  </button>
+                )}
+                {radialSlices.map((rs, idx) => {
+                  const isActiveRadial =
+                    effectiveSliceMode === "radial_od" &&
+                    (activeRadialSlice?.z_slice_mm ?? -1) === rs.z_slice_mm;
                   return (
                     <button
-                      key={fl.flute_index}
+                      key={`rs-${rs.z_slice_mm}-${idx}`}
                       type="button"
                       onClick={() => {
-                        setFluteAngleInput(String(fl.slice_azimuth_deg));
-                        if (
-                          typeof certificationReport.targets.slice_radius_mm ===
-                            "number" &&
-                          certificationReport.targets.slice_radius_mm > 0
-                        ) {
-                          setRadiusInput(
-                            String(certificationReport.targets.slice_radius_mm),
-                          );
-                        }
-                        onSelectCertificationFlute?.(fl.flute_index);
+                        setLocalSliceMode("radial_od");
+                        setZSliceInput(String(rs.z_slice_mm));
+                        onSelectSliceMode?.("radial_od", idx);
                       }}
-                      title={`C=${fl.commanded_c_deg.toFixed(1)}° · Slice φ=${fl.slice_azimuth_deg.toFixed(1)}°`}
+                      style={{
+                        flex: 1,
+                        minWidth: 108,
+                        padding: "4px 6px",
+                        borderRadius: 5,
+                        border: `1px solid ${
+                          isActiveRadial
+                            ? "#38bdf8"
+                            : rs.slice_pass
+                              ? "#10b981"
+                              : "#ef4444"
+                        }`,
+                        background: isActiveRadial
+                          ? "#0369a1"
+                          : "rgba(15, 23, 42, 0.85)",
+                        color: isActiveRadial
+                          ? "#ffffff"
+                          : rs.slice_pass
+                            ? "#a7f3d0"
+                            : "#fecaca",
+                        fontSize: 9.5,
+                        fontWeight: 700,
+                        fontFamily:
+                          "ui-monospace, SFMono-Regular, Menlo, monospace",
+                        cursor: "pointer",
+                      }}
+                    >
+                      Radial OD Z={rs.z_slice_mm.toFixed(1)}mm{" "}
+                      {rs.slice_pass ? "✓" : "✕"}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Interactive Flute 1..Z Selector Pills */}
+            {effectiveSliceMode === "radial_od" && activeRadialSlice ? (
+              <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                {activeRadialSlice.flute_results.map((rfl) => {
+                  const isSelected =
+                    (activeRadialFlute?.flute_index ?? 1) === rfl.flute_index;
+                  return (
+                    <button
+                      key={`rfl-${rfl.flute_index}`}
+                      type="button"
+                      onClick={() => {
+                        const az =
+                          rfl.slice_azimuth_deg ?? rfl.expected_azimuth_deg ?? 0;
+                        setFluteAngleInput(
+                          String(Math.round(az * 100) / 100),
+                        );
+                        setZSliceInput(String(rfl.z_slice_mm));
+                        onSelectCertificationFlute?.(rfl.flute_index);
+                      }}
+                      title={`Radial Z=${rfl.z_slice_mm.toFixed(2)}mm · φ=${(rfl.slice_azimuth_deg ?? rfl.expected_azimuth_deg ?? 0).toFixed(1)}°`}
                       style={{
                         flex: 1,
                         minWidth: 66,
@@ -301,7 +431,7 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
                         border: `1px solid ${
                           isSelected
                             ? "#38bdf8"
-                            : fl.flute_pass
+                            : rfl.flute_pass
                               ? "#10b981"
                               : "#ef4444"
                         }`,
@@ -310,7 +440,7 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
                           : "rgba(15, 23, 42, 0.8)",
                         color: isSelected
                           ? "#ffffff"
-                          : fl.flute_pass
+                          : rfl.flute_pass
                             ? "#a7f3d0"
                             : "#fecaca",
                         fontSize: 10,
@@ -320,14 +450,82 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
                         cursor: "pointer",
                       }}
                     >
-                      Flute {fl.flute_index} {fl.flute_pass ? "✓" : "✕"}
+                      Flute {rfl.flute_index} {rfl.flute_pass ? "✓" : "✕"}
                       <div style={{ fontSize: 9, opacity: 0.85 }}>
-                        C{fl.commanded_c_deg.toFixed(1)}°
+                        φ
+                        {(
+                          rfl.slice_azimuth_deg ??
+                          rfl.expected_azimuth_deg ??
+                          0
+                        ).toFixed(1)}
+                        °
                       </div>
                     </button>
                   );
                 })}
               </div>
+            ) : (
+              certificationReport.flute_results.length > 0 && (
+                <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                  {certificationReport.flute_results.map((fl) => {
+                    const isSelected =
+                      (activeCertFlute?.flute_index ?? 1) === fl.flute_index;
+                    return (
+                      <button
+                        key={fl.flute_index}
+                        type="button"
+                        onClick={() => {
+                          setFluteAngleInput(String(fl.slice_azimuth_deg));
+                          if (
+                            typeof certificationReport.targets
+                              .slice_radius_mm === "number" &&
+                            certificationReport.targets.slice_radius_mm > 0
+                          ) {
+                            setRadiusInput(
+                              String(
+                                certificationReport.targets.slice_radius_mm,
+                              ),
+                            );
+                          }
+                          onSelectCertificationFlute?.(fl.flute_index);
+                        }}
+                        title={`C=${fl.commanded_c_deg.toFixed(1)}° · Slice φ=${fl.slice_azimuth_deg.toFixed(1)}°`}
+                        style={{
+                          flex: 1,
+                          minWidth: 66,
+                          padding: "4px 6px",
+                          borderRadius: 5,
+                          border: `1px solid ${
+                            isSelected
+                              ? "#38bdf8"
+                              : fl.flute_pass
+                                ? "#10b981"
+                                : "#ef4444"
+                          }`,
+                          background: isSelected
+                            ? "#0284c7"
+                            : "rgba(15, 23, 42, 0.8)",
+                          color: isSelected
+                            ? "#ffffff"
+                            : fl.flute_pass
+                              ? "#a7f3d0"
+                              : "#fecaca",
+                          fontSize: 10,
+                          fontWeight: 700,
+                          fontFamily:
+                            "ui-monospace, SFMono-Regular, Menlo, monospace",
+                          cursor: "pointer",
+                        }}
+                      >
+                        Flute {fl.flute_index} {fl.flute_pass ? "✓" : "✕"}
+                        <div style={{ fontSize: 9, opacity: 0.85 }}>
+                          C{fl.commanded_c_deg.toFixed(1)}°
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )
             )}
 
             {/* Failure Reasons Diagnostics */}
@@ -647,6 +845,104 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
                   </div>
                 </div>
               )}
+
+            {/* M13.3 Time-Explicit SMC604/606 PVT (ReviewOnly=1) Export Bar */}
+            {machineId &&
+              certificationReport.pvt_package &&
+              isSmc600PvtReadyForExport(
+                machineCategory,
+                certificationReport.verdict,
+                certificationReport.pvt_package,
+              ) && (
+                <div
+                  style={{
+                    padding: "6px 8px",
+                    borderRadius: 5,
+                    background: "rgba(30, 27, 75, 0.72)",
+                    border: "1px solid #a855f7",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 5,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 4,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <span
+                      style={{
+                        fontSize: 9.8,
+                        fontWeight: 800,
+                        color: "#e9d5ff",
+                        fontFamily:
+                          "ui-monospace, SFMono-Regular, Menlo, monospace",
+                      }}
+                    >
+                      {formatSmc600PvtBadge(certificationReport.pvt_package)}
+                    </span>
+                    <span
+                      style={{
+                        fontSize: 9,
+                        color: "#a7f3d0",
+                        fontFamily:
+                          "ui-monospace, SFMono-Regular, Menlo, monospace",
+                      }}
+                    >
+                      overshoot=0 · metric-invariant ·{" "}
+                      {certificationReport.pvt_package.sdk_export_count} SDK OK
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                    <a
+                      href={buildSmc600PvtArtifactUrl(machineId, "pvt")}
+                      download
+                      style={{
+                        flex: 1,
+                        minWidth: 72,
+                        textAlign: "center",
+                        textDecoration: "none",
+                        padding: "4px 5px",
+                        borderRadius: 4,
+                        background: "#0f172a",
+                        border: "1px solid #c084fc",
+                        color: "#f3e8ff",
+                        fontSize: 10,
+                        fontWeight: 700,
+                        fontFamily:
+                          "ui-monospace, SFMono-Regular, Menlo, monospace",
+                      }}
+                    >
+                      .pvt.json
+                    </a>
+                    <a
+                      href={buildSmc600PvtArtifactUrl(machineId, "bas")}
+                      download
+                      style={{
+                        flex: 1,
+                        minWidth: 72,
+                        textAlign: "center",
+                        textDecoration: "none",
+                        padding: "4px 5px",
+                        borderRadius: 4,
+                        background: "#0f172a",
+                        border: "1px solid #38bdf8",
+                        color: "#7dd3fc",
+                        fontSize: 10,
+                        fontWeight: 700,
+                        fontFamily:
+                          "ui-monospace, SFMono-Regular, Menlo, monospace",
+                      }}
+                    >
+                      .bas (PVT ReviewOnly=1)
+                    </a>
+                  </div>
+                </div>
+              )}
           </div>
         )}
 
@@ -682,6 +978,56 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
           onSubmit={handleSubmitInspect}
           style={{ display: "flex", flexDirection: "column", gap: 7 }}
         >
+          <div style={{ display: "flex", gap: 4 }}>
+            <button
+              type="button"
+              onClick={() => {
+                setLocalSliceMode("endface");
+                onSelectSliceMode?.("endface", 0);
+              }}
+              style={{
+                flex: 1,
+                padding: "4px 6px",
+                borderRadius: 5,
+                border: `1px solid ${
+                  effectiveSliceMode === "endface" ? "#38bdf8" : "#334155"
+                }`,
+                background:
+                  effectiveSliceMode === "endface" ? "#0369a1" : "#0f172a",
+                color: effectiveSliceMode === "endface" ? "#ffffff" : "#94a3b8",
+                fontSize: 10,
+                fontWeight: 700,
+                cursor: "pointer",
+              }}
+            >
+              End-Face Slice
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setLocalSliceMode("radial_od");
+                onSelectSliceMode?.("radial_od", selectedRadialZIndex);
+              }}
+              style={{
+                flex: 1,
+                padding: "4px 6px",
+                borderRadius: 5,
+                border: `1px solid ${
+                  effectiveSliceMode === "radial_od" ? "#38bdf8" : "#334155"
+                }`,
+                background:
+                  effectiveSliceMode === "radial_od" ? "#0369a1" : "#0f172a",
+                color:
+                  effectiveSliceMode === "radial_od" ? "#ffffff" : "#94a3b8",
+                fontSize: 10,
+                fontWeight: 700,
+                cursor: "pointer",
+              }}
+            >
+              Radial OD Slice
+            </button>
+          </div>
+
           <div
             style={{
               display: "grid",
@@ -689,35 +1035,69 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
               gap: 8,
             }}
           >
-            <label
-              style={{
-                display: "flex",
-                flexDirection: "column",
-                gap: 3,
-                fontSize: 10.5,
-                color: "#94a3b8",
-              }}
-            >
-              <span>Radius (mm)</span>
-              <input
-                type="number"
-                step={0.25}
-                min={0.1}
-                max={100}
-                value={radiusInput}
-                onChange={(e) => setRadiusInput(e.target.value)}
+            {effectiveSliceMode === "radial_od" ? (
+              <label
                 style={{
-                  width: "100%",
-                  padding: "5px 7px",
-                  borderRadius: 5,
-                  border: "1px solid #334155",
-                  background: "#0f172a",
-                  color: "#f1f5f9",
-                  fontSize: 12,
-                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 3,
+                  fontSize: 10.5,
+                  color: "#94a3b8",
                 }}
-              />
-            </label>
+              >
+                <span>Z Slice (mm)</span>
+                <input
+                  type="number"
+                  step={0.5}
+                  min={0.5}
+                  max={250}
+                  value={zSliceInput}
+                  onChange={(e) => setZSliceInput(e.target.value)}
+                  style={{
+                    width: "100%",
+                    padding: "5px 7px",
+                    borderRadius: 5,
+                    border: "1px solid #334155",
+                    background: "#0f172a",
+                    color: "#f1f5f9",
+                    fontSize: 12,
+                    fontFamily:
+                      "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  }}
+                />
+              </label>
+            ) : (
+              <label
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 3,
+                  fontSize: 10.5,
+                  color: "#94a3b8",
+                }}
+              >
+                <span>Radius (mm)</span>
+                <input
+                  type="number"
+                  step={0.25}
+                  min={0.1}
+                  max={100}
+                  value={radiusInput}
+                  onChange={(e) => setRadiusInput(e.target.value)}
+                  style={{
+                    width: "100%",
+                    padding: "5px 7px",
+                    borderRadius: 5,
+                    border: "1px solid #334155",
+                    background: "#0f172a",
+                    color: "#f1f5f9",
+                    fontSize: 12,
+                    fontFamily:
+                      "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  }}
+                />
+              </label>
+            )}
 
             <label
               style={{
@@ -788,6 +1168,66 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
             </button>
           </div>
         </form>
+
+        {/* Radial OD & Core Diameter Readout (M13.2 Transverse Slice) */}
+        {metrologyReport?.slice_mode === "radial_od" && (
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "1fr 1fr",
+              gap: 6,
+            }}
+          >
+            <div
+              style={{
+                padding: "6px 8px",
+                borderRadius: 6,
+                background: "#0f172a",
+                borderLeft: "3px solid #f59e0b",
+              }}
+            >
+              <div style={{ fontSize: 10, color: "#94a3b8" }}>
+                Outer Ø (OD)
+              </div>
+              <div
+                style={{
+                  fontSize: 13,
+                  fontWeight: 700,
+                  color: "#fcd34d",
+                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  marginTop: 2,
+                }}
+              >
+                {formatMetric(
+                  metrologyReport.measured_outer_diameter_mm,
+                  " mm",
+                  3,
+                )}
+              </div>
+            </div>
+            <div
+              style={{
+                padding: "6px 8px",
+                borderRadius: 6,
+                background: "#0f172a",
+                borderLeft: "3px solid #a855f7",
+              }}
+            >
+              <div style={{ fontSize: 10, color: "#94a3b8" }}>Core Ø</div>
+              <div
+                style={{
+                  fontSize: 13,
+                  fontWeight: 700,
+                  color: "#d8b4fe",
+                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  marginTop: 2,
+                }}
+              >
+                {formatMetric(metrologyReport.core_diameter_mm, " mm", 3)}
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* KPI Readout Grid */}
         <div

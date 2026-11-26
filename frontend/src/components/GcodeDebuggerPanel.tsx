@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
+  CamSynthesisMode,
   CertificationDatumMode,
   FeedMode,
   GcodeCompileRequestDTO,
@@ -15,6 +16,7 @@ import type {
   MachineCategory,
   SimStateFrame,
   Smc600PackageSummaryDTO,
+  Smc600PvtPackageSummaryDTO,
   WorkspaceGcodeSampleContentDTO,
   WorkspaceGcodeSampleDTO,
   WorkspaceGrinderLibraryDTO,
@@ -22,12 +24,16 @@ import type {
 import { CERTIFICATION_DATUM_MODES, GCODE_DIALECTS } from "../types/sim.ts";
 import {
   buildSmc600PackageArtifactUrl,
+  buildSmc600PvtArtifactUrl,
   buildTargetsFromRecipe,
   detectPitchMode,
   formatFluteAnglesCsv,
   formatSmc600PackageBadge,
+  formatSmc600PvtBadge,
   isSmc600PackageReadyForExport,
+  isSmc600PvtReadyForExport,
   normalizeEndfaceSynthesisInputs,
+  normalizeHelicalSynthesisInputs,
   parseFluteAnglesCsv,
 } from "../utils/certificationHelpers.ts";
 import {
@@ -57,6 +63,9 @@ export interface GcodeDebuggerPanelProps {
     req: GrinderCertificationRunRequestDTO,
   ) => Promise<GrinderCertificationReportDTO | null>;
   onSynthesizeCam?: (
+    req: GrinderCamSynthesizeRequestDTO,
+  ) => Promise<GrinderCamSynthesizeResponseDTO | null>;
+  onSynthesizeHelicalCam?: (
     req: GrinderCamSynthesizeRequestDTO,
   ) => Promise<GrinderCamSynthesizeResponseDTO | null>;
   onRegisterQuickCertify?: (trigger: (() => Promise<void>) | null) => void;
@@ -181,6 +190,7 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
   synthesizing = false,
   onRunCertification,
   onSynthesizeCam,
+  onSynthesizeHelicalCam,
   onRegisterQuickCertify,
 }) => {
   const defaultExpanded =
@@ -219,9 +229,15 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
   const [roughPassesInput, setRoughPassesInput] = useState<string>("2");
   const [finishPassesInput, setFinishPassesInput] = useState<string>("1");
   const [cutFeedInput, setCutFeedInput] = useState<string>("240");
+  const [camSynthesisMode, setCamSynthesisMode] =
+    useState<CamSynthesisMode>("endface_m11");
   const [latestSmc600Pkg, setLatestSmc600Pkg] = useState<{
     verdict: "PASS" | "FAIL";
     pkg: Smc600PackageSummaryDTO | null;
+  } | null>(null);
+  const [latestPvtPkg, setLatestPvtPkg] = useState<{
+    verdict: "PASS" | "FAIL";
+    pvt: Smc600PvtPackageSummaryDTO | null;
   } | null>(null);
 
   const [compileResult, setCompileResult] =
@@ -747,7 +763,10 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
   ]);
 
   const handleSynthesizeAndCertifyCam = useCallback(async () => {
-    if (!onSynthesizeCam) return;
+    const isHelical = camSynthesisMode !== "endface_m11";
+    if (isHelical ? !onSynthesizeHelicalCam && !onSynthesizeCam : !onSynthesizeCam) {
+      return;
+    }
     if (!parsedFluteAngles.valid) {
       setErrorText(parsedFluteAngles.error ?? "Invalid flute C angles.");
       return;
@@ -792,19 +811,37 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
           : baseTargets.target_land_width_mm,
     };
 
-    const tech = normalizeEndfaceSynthesisInputs({
-      roughPassesRaw: roughPassesInput,
-      finishPassesRaw: finishPassesInput,
-      cutFeedRaw: cutFeedInput,
-    });
+    const tech = isHelical
+      ? normalizeHelicalSynthesisInputs({
+          cycleModeRaw: camSynthesisMode,
+          roughPassesRaw: roughPassesInput,
+          finishPassesRaw: finishPassesInput,
+          cutFeedRaw: cutFeedInput,
+          includeEndGash: true,
+        })
+      : normalizeEndfaceSynthesisInputs({
+          roughPassesRaw: roughPassesInput,
+          finishPassesRaw: finishPassesInput,
+          cutFeedRaw: cutFeedInput,
+        });
 
     const reqPayload: GrinderCamSynthesizeRequestDTO = {
-      program_name: `m11_${machineId}_${selectedToolRecipeId || "endmill"}.nc`,
+      program_name: isHelical
+        ? `m13_${camSynthesisMode}_${machineId}_${selectedToolRecipeId || "endmill"}.nc`
+        : `m11_${machineId}_${selectedToolRecipeId || "endmill"}.nc`,
       tool_recipe_id: selectedToolRecipeId || "10mm_4flute_standard",
       flute_c_angles_deg:
         parsedFluteAngles.angles.length > 0 ? parsedFluteAngles.angles : null,
       c0_datum_deg: parseFiniteOrZero(c0DatumInput),
       wheel_recipe_id: selectedWheelRecipeId || null,
+      ...(isHelical
+        ? {
+            cycle_mode: camSynthesisMode,
+            include_end_gash: true,
+            include_gullet_pass: true,
+            include_pvt_package: true,
+          }
+        : {}),
       rough_stock_mm: tech.rough_stock_mm,
       rough_passes: tech.rough_passes,
       finish_passes: tech.finish_passes,
@@ -816,17 +853,24 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
       targets: targetsPayload,
       max_steps_per_block: 4,
       sync_to_session: true,
-      include_smc600_package: true,
+      include_smc600_package: !isHelical,
       allow_live_hardware: false,
     };
 
     setErrorText(null);
     setStatusMessage(null);
-    const resp = await onSynthesizeCam(reqPayload);
+    const resp =
+      isHelical && onSynthesizeHelicalCam
+        ? await onSynthesizeHelicalCam(reqPayload)
+        : await onSynthesizeCam!(reqPayload);
     if (!resp) return;
     setLatestSmc600Pkg({
       verdict: resp.verdict,
       pkg: resp.smc600_package ?? null,
+    });
+    setLatestPvtPkg({
+      verdict: resp.verdict,
+      pvt: resp.pvt_package ?? null,
     });
 
     setProgramName(resp.program_name);
@@ -844,10 +888,12 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
     );
   }, [
     c0DatumInput,
+    camSynthesisMode,
     cutFeedInput,
     finishPassesInput,
     machineId,
     onSynthesizeCam,
+    onSynthesizeHelicalCam,
     parsedFluteAngles,
     roughPassesInput,
     selectedToolRecipeId,
@@ -1538,6 +1584,37 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
                     borderTop: "1px solid #1e293b",
                   }}
                 >
+                  <label
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 2,
+                      fontSize: 10,
+                      color: "#94a3b8",
+                    }}
+                  >
+                    <span>CAM Cycle Mode</span>
+                    <select
+                      aria-label="CAM Cycle Mode"
+                      value={camSynthesisMode}
+                      disabled={busy || certifying || synthesizing}
+                      onChange={(e) =>
+                        setCamSynthesisMode(e.target.value as CamSynthesisMode)
+                      }
+                      style={COMPACT_INPUT_STYLE}
+                    >
+                      <option value="endface_m11">
+                        End-Face Relief (M11 · BASIC ReviewOnly=1)
+                      </option>
+                      <option value="helical_od_gash">
+                        Helical OD Relief + End-Gash (M13 · XYZ+C PVT)
+                      </option>
+                      <option value="complete_regrind">
+                        Complete Regrind: Helical OD + Gash + End-Face (M13 · PVT)
+                      </option>
+                    </select>
+                  </label>
+
                   <div
                     style={{
                       display: "grid",
@@ -1744,6 +1821,79 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
                             }}
                           >
                             .bench_sil.md
+                          </a>
+                        </div>
+                      </div>
+                    )}
+
+                  {latestPvtPkg?.pvt &&
+                    isSmc600PvtReadyForExport(
+                      machineCategory,
+                      latestPvtPkg.verdict,
+                      latestPvtPkg.pvt,
+                    ) && (
+                      <div
+                        style={{
+                          padding: "5px 7px",
+                          borderRadius: 5,
+                          background: "rgba(30, 27, 75, 0.72)",
+                          border: "1px solid #a855f7",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 4,
+                        }}
+                      >
+                        <span
+                          style={{
+                            fontSize: 9.5,
+                            fontWeight: 700,
+                            color: "#e9d5ff",
+                            fontFamily:
+                              "ui-monospace, SFMono-Regular, Menlo, monospace",
+                          }}
+                        >
+                          {formatSmc600PvtBadge(latestPvtPkg.pvt)}
+                        </span>
+                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                          <a
+                            href={buildSmc600PvtArtifactUrl(machineId, "pvt")}
+                            download
+                            style={{
+                              flex: 1,
+                              textAlign: "center",
+                              textDecoration: "none",
+                              padding: "3px 5px",
+                              borderRadius: 4,
+                              background: "#0f172a",
+                              border: "1px solid #c084fc",
+                              color: "#f3e8ff",
+                              fontSize: 9.5,
+                              fontWeight: 700,
+                              fontFamily:
+                                "ui-monospace, SFMono-Regular, Menlo, monospace",
+                            }}
+                          >
+                            .pvt.json
+                          </a>
+                          <a
+                            href={buildSmc600PvtArtifactUrl(machineId, "bas")}
+                            download
+                            style={{
+                              flex: 1,
+                              textAlign: "center",
+                              textDecoration: "none",
+                              padding: "3px 5px",
+                              borderRadius: 4,
+                              background: "#0f172a",
+                              border: "1px solid #38bdf8",
+                              color: "#7dd3fc",
+                              fontSize: 9.5,
+                              fontWeight: 700,
+                              fontFamily:
+                                "ui-monospace, SFMono-Regular, Menlo, monospace",
+                            }}
+                          >
+                            .bas (PVT ReviewOnly=1)
                           </a>
                         </div>
                       </div>

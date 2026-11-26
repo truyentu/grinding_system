@@ -6,12 +6,18 @@ import type {
   EndfaceCamParamsDTO,
   FluteCertificationResultDTO,
   GrinderToolRecipeDTO,
+  HelicalCycleMode,
+  HelicalRegrindParamsDTO,
   MachineCategory,
   MetrologyReportDTO,
   MetrologySlicePlaneDTO,
   PitchMode,
+  RadialFluteSliceResultDTO,
+  RadialSliceCertificationSummaryDTO,
   Smc600PackageArtifactKind,
   Smc600PackageSummaryDTO,
+  Smc600PvtArtifactKind,
+  Smc600PvtPackageSummaryDTO,
   SubtractiveSummaryDTO,
 } from "../types/sim.ts";
 
@@ -122,8 +128,8 @@ export function buildTargetsFromRecipe(
 ): CertificationTargetsDTO {
   const effDiameter =
     typeof recipe.measured_diameter_mm === "number" &&
-    Number.isFinite(recipe.measured_diameter_mm) &&
-    recipe.measured_diameter_mm > 0
+      Number.isFinite(recipe.measured_diameter_mm) &&
+      recipe.measured_diameter_mm > 0
       ? recipe.measured_diameter_mm
       : recipe.diameter_mm;
 
@@ -132,7 +138,7 @@ export function buildTargetsFromRecipe(
     primary_tol_deg: 0.5,
     target_secondary_clearance_deg:
       typeof recipe.secondary_clearance_deg === "number" &&
-      Number.isFinite(recipe.secondary_clearance_deg)
+        Number.isFinite(recipe.secondary_clearance_deg)
         ? recipe.secondary_clearance_deg
         : null,
     secondary_tol_deg: 0.8,
@@ -180,10 +186,10 @@ export function fluteResultToMetrologyReport(
   const sp = flute.slice_plane;
   const validSlicePlane: MetrologySlicePlaneDTO =
     sp &&
-    Array.isArray(sp.origin) &&
-    Array.isArray(sp.normal) &&
-    Array.isArray(sp.u_axis) &&
-    Array.isArray(sp.v_axis)
+      Array.isArray(sp.origin) &&
+      Array.isArray(sp.normal) &&
+      Array.isArray(sp.u_axis) &&
+      Array.isArray(sp.v_axis)
       ? sp
       : DEFAULT_SLICE_PLANE;
 
@@ -201,19 +207,71 @@ export function fluteResultToMetrologyReport(
   };
 }
 
+export function radialFluteResultToMetrologyReport(
+  radialSlice: RadialSliceCertificationSummaryDTO,
+  flute: RadialFluteSliceResultDTO,
+  subtractive: SubtractiveSummaryDTO,
+): MetrologyReportDTO {
+  const sp = flute.slice_plane;
+  const validSlicePlane: MetrologySlicePlaneDTO =
+    sp &&
+      Array.isArray(sp.origin) &&
+      Array.isArray(sp.normal) &&
+      Array.isArray(sp.u_axis) &&
+      Array.isArray(sp.v_axis)
+      ? sp
+      : {
+          origin: [0, 0, radialSlice.z_slice_mm],
+          normal: [0, 0, -1],
+          u_axis: [0, 1, 0],
+          v_axis: [1, 0, 0],
+        };
+
+  return {
+    slice_mode: "radial_od",
+    z_slice_mm: flute.z_slice_mm ?? radialSlice.z_slice_mm,
+    measured_outer_diameter_mm:
+      flute.measured_outer_diameter_mm ?? radialSlice.measured_outer_diameter_mm,
+    core_diameter_mm:
+      flute.measured_core_diameter_mm ?? radialSlice.measured_core_diameter_mm,
+    od_primary_clearance_deg: flute.measured_od_primary_deg,
+    od_secondary_clearance_deg: flute.measured_od_secondary_deg,
+    od_land_width_mm: flute.measured_od_land_width_mm,
+    overcut_detected: flute.overcut_detected ?? false,
+    overcut_reasons: flute.overcut_reasons ?? [],
+    primary_clearance_deg: flute.measured_od_primary_deg,
+    secondary_clearance_deg: flute.measured_od_secondary_deg,
+    land_width_mm: flute.measured_od_land_width_mm,
+    undercut_detected: flute.undercut_detected || flute.overcut_detected,
+    undercut_reasons: [
+      ...(flute.undercut_reasons ?? []),
+      ...(flute.overcut_reasons ?? []),
+    ],
+    removed_volume_mm3: subtractive.removed_volume_mm3,
+    remaining_volume_mm3: subtractive.remaining_volume_mm3,
+    slice_plane: validSlicePlane,
+    profile_2d: flute.profile_2d ?? [],
+    facets: flute.facets ?? [],
+  };
+}
+
 export function buildCertificationArtifactUrl(
   machineId: string,
   kind:
     | CertificationArtifactKind
     | CamSynthesisArtifactKind
-    | Smc600PackageArtifactKind,
+    | Smc600PackageArtifactKind
+    | Smc600PvtArtifactKind,
 ): string {
   return `/api/machines/${encodeURIComponent(machineId)}/certification/latest/${kind}`;
 }
 
 export function buildCamSynthesisArtifactUrl(
   machineId: string,
-  kind: CamSynthesisArtifactKind | Smc600PackageArtifactKind,
+  kind:
+    | CamSynthesisArtifactKind
+    | Smc600PackageArtifactKind
+    | Smc600PvtArtifactKind,
 ): string {
   return `/api/machines/${encodeURIComponent(machineId)}/cam/latest/${kind}`;
 }
@@ -223,6 +281,36 @@ export function buildSmc600PackageArtifactUrl(
   kind: Smc600PackageArtifactKind,
 ): string {
   return `/api/machines/${encodeURIComponent(machineId)}/cam/latest/${kind}`;
+}
+
+export function buildSmc600PvtArtifactUrl(
+  machineId: string,
+  kind: Smc600PvtArtifactKind,
+): string {
+  return `/api/machines/${encodeURIComponent(machineId)}/cam/latest/${kind}`;
+}
+
+export function isSmc600PvtReadyForExport(
+  machineCategory?: MachineCategory,
+  verdict?: CertificationVerdict | null,
+  pvt?: Smc600PvtPackageSummaryDTO | null,
+): boolean {
+  if (machineCategory !== "grinder" || verdict !== "PASS" || !pvt) {
+    return false;
+  }
+  return (
+    pvt.review_only === 1 &&
+    pvt.allow_live_hardware === false &&
+    pvt.static_audit_pass === true &&
+    pvt.kinematic_audit_pass === true &&
+    pvt.feed_metric_invariant === true &&
+    Math.abs(pvt.max_overshoot) <= 1e-9 &&
+    pvt.total_pvt_tables > 0
+  );
+}
+
+export function formatSmc600PvtBadge(pvt: Smc600PvtPackageSummaryDTO): string {
+  return `${pvt.controller_family} PVT (ReviewOnly=${pvt.review_only}) · ${pvt.total_pvt_tables} tables / ${pvt.total_pvt_knots} knots`;
 }
 
 export function isSmc600PackageReadyForExport(
@@ -306,5 +394,26 @@ export function normalizeEndfaceSynthesisInputs(
     plunge_feed_mm_min,
     safe_retract_mm,
     include_setter_probe: true,
+  };
+}
+
+export interface RawHelicalSynthesisInputs extends RawEndfaceSynthesisInputs {
+  cycleModeRaw?: string;
+  includeEndGash?: boolean;
+}
+
+export function normalizeHelicalSynthesisInputs(
+  raw: RawHelicalSynthesisInputs,
+): HelicalRegrindParamsDTO {
+  const base = normalizeEndfaceSynthesisInputs(raw);
+  const cycle_mode: HelicalCycleMode =
+    raw.cycleModeRaw === "complete_regrind"
+      ? "complete_regrind"
+      : "helical_od_gash";
+  return {
+    ...base,
+    cycle_mode,
+    include_end_gash: raw.includeEndGash ?? true,
+    include_gullet_pass: true,
   };
 }

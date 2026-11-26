@@ -57,7 +57,7 @@ from machine_sim.plugins.grinding_subtractive import (
 )
 from machine_sim.tooling.tool_library import build_tool_link_solid
 
-MotionDomain = Literal["stationary", "xyz_linear_mm", "rotary_deg"]
+MotionDomain = Literal["stationary", "xyz_linear_mm", "rotary_deg", "xyz_c_helical"]
 ProfileShape = Literal["stationary", "trapezoidal", "triangular"]
 SegmentPhase = Literal[
     "home",
@@ -70,6 +70,8 @@ SegmentPhase = Literal[
     "rough_pass",
     "finish_pass",
     "spark_out_pass",
+    "gullet_pass",
+    "gash_pass",
     "retract",
     "return_home",
 ]
@@ -135,7 +137,7 @@ class Smc606MotionSegment(BaseModel):
     phase: SegmentPhase
     motion_domain: MotionDomain
     flute_index: Optional[int] = None
-    facet_kind: Optional[Literal["primary", "secondary"]] = None
+    facet_kind: Optional[Literal["primary", "secondary", "gullet", "gash"]] = None
     pass_index: Optional[int] = None
     start_axes: Dict[str, float]
     target_axes: Dict[str, float]
@@ -167,7 +169,11 @@ class Smc606MotionPlan(BaseModel):
     program_name: str
     allow_live_hardware: Literal[False] = False
     latch_mode: Literal["single_shot_in20"] = "single_shot_in20"
-    feed_metric_policy: Literal["per_domain_no_mixed_mm_deg"] = "per_domain_no_mixed_mm_deg"
+    feed_metric_policy: Literal[
+        "per_domain_no_mixed_mm_deg",
+        "helical_contact_arc_mm_pvt",
+        "pvt_common_timebase_contact_arc_mm",
+    ] = "per_domain_no_mixed_mm_deg"
     c0_datum_deg: float
     unwrapped_flute_c_deg: List[float]
     axis_limits: Dict[str, AxisMotionLimits]
@@ -412,6 +418,80 @@ def compute_t_profile_timing(
         tacc_s=float(tacc_s),
         tdec_s=float(tdec_s),
         segment_time_s=round(t_lin, 12),
+    )
+
+
+def compute_helical_t_profile_timing(
+    delta_axes: Mapping[str, float],
+    *,
+    effective_diameter_mm: float,
+    requested_contact_speed_mm_s: float,
+    axis_limits: Mapping[str, AxisMotionLimits],
+    tacc_s: float = 0.08,
+    tdec_s: float = 0.08,
+) -> TProfileTiming:
+    """Compute exact rest-to-rest T-profile timing for simultaneous `XYZ+C` helical segments.
+
+    Measures physical 3D peripheral contact arc length in pure `mm`:
+        L_contact_mm = sqrt(dX^2 + dY^2 + dZ^2 + (0.5 * D_eff * dC_rad)^2)
+    and clamps contact speed against every active axis's velocity, acceleration, deceleration,
+    and pulse-rate limit (`max_pulse_hz / pulse_equiv`) without ever mixing raw `mm` and `deg`.
+    """
+    if effective_diameter_mm <= 0.0:
+        raise ValueError(f"effective_diameter_mm must be > 0, got {effective_diameter_mm}")
+    if requested_contact_speed_mm_s <= 0.0:
+        raise ValueError("requested_contact_speed_mm_s must be strictly positive")
+    if tacc_s <= 0.0 or tdec_s <= 0.0:
+        raise ValueError("tacc_s and tdec_s must be strictly positive")
+
+    dx = float(delta_axes.get("X", 0.0))
+    dy = float(delta_axes.get("Y", 0.0))
+    dz = float(delta_axes.get("Z", 0.0))
+    lin_dist_mm = math.hypot(dx, dy, dz)
+
+    rot_deltas = {
+        ax: float(delta_axes.get(ax, 0.0))
+        for ax in delta_axes
+        if ax not in _LINEAR_AXES
+    }
+    rot_span_deg = max((abs(v) for v in rot_deltas.values()), default=0.0)
+    dc_deg = abs(float(delta_axes.get("C", 0.0)))
+    arc_c_mm = 0.5 * float(effective_diameter_mm) * math.radians(dc_deg)
+    contact_len_mm = math.hypot(lin_dist_mm, arc_c_mm)
+
+    if contact_len_mm <= 1e-9 or lin_dist_mm <= 1e-9 or dc_deg <= 1e-9:
+        return compute_t_profile_timing(
+            delta_axes,
+            requested_linear_speed_mm_s=requested_contact_speed_mm_s,
+            requested_rotary_speed_deg_s=max(
+                1.0,
+                math.degrees(requested_contact_speed_mm_s / (0.5 * float(effective_diameter_mm))),
+            ),
+            axis_limits=axis_limits,
+            tacc_s=tacc_s,
+            tdec_s=tdec_s,
+        )
+
+    v_cap = _cap_domain_vector_speed(
+        {ax: float(v) for ax, v in delta_axes.items()},
+        contact_len_mm,
+        requested_contact_speed_mm_s,
+        axis_limits,
+        tacc_s,
+        tdec_s,
+    )
+    dur, v_peak, shape = _eval_scalar_t_profile(contact_len_mm, v_cap, tacc_s, tdec_s)
+    return TProfileTiming(
+        motion_domain="xyz_c_helical",
+        distance_mm=round(contact_len_mm, 12),
+        rotary_span_deg=round(rot_span_deg, 12),
+        requested_speed=round(float(requested_contact_speed_mm_s), 12),
+        capped_speed=round(v_cap, 12),
+        peak_speed=round(v_peak, 12),
+        profile_shape=shape,
+        tacc_s=float(tacc_s),
+        tdec_s=float(tdec_s),
+        segment_time_s=round(dur, 12),
     )
 
 

@@ -1,9 +1,9 @@
 # 02 — Project Status & Environment Baseline
 
 - **Last Updated:** 2026-11-26
-- **Active Milestone:** `M12` — `SMC604/606-BAS` Stand-Alone BASIC (`ReviewOnly=1`) Post-Processor, HMI Handshake Simulator & `F01..C01` SIL Bench Qualification Harness (`PASSED`)
-- **Current State:** `M12_ALL_GATES_PASSED_SMC600_BASIC_POST_AND_BENCH_SIL_VERIFIED`
-- **Active Milestone Plan:** *(None — `M0` through `M12` completed & verified)*
+- **Active Milestone:** `M13` — Parametric Helical Peripheral OD Relief & End-Gash CAM (`XYZ+C`), Transverse Radial 2D Metrology & `SMC604/606` Time-Explicit `PVT` (`ReviewOnly=1`) Post-Processor (`PASSED`)
+- **Current State:** `M13_ALL_GATES_PASSED_HELICAL_OD_GASH_CAM_RADIAL_METROLOGY_AND_PVT_POST_VERIFIED`
+- **Active Milestone Plan:** *(None — `M0` through `M13` completed & verified)*
 - **Completed Milestone Plans:**
   - `docs/plans/M1-CORE-ENGINE-PLAN.md`
   - `docs/plans/M2-STUDIO-AND-GRINDERS-PLAN.md`
@@ -17,7 +17,8 @@
   - `docs/plans/M10-GIT-BASELINE-AND-CAM-CERTIFICATION-PLAN.md`
   - `docs/plans/M11-PARAMETRIC-ENDFACE-CAM-AND-SMC606-SIL-PLAN.md`
   - `docs/plans/M12-SMC600-BASIC-POST-AND-BENCH-SIL-PLAN.md`
-- **Next Action:** Synthesize `M13` Helical Flute / Gash & Ball / Corner-Radius 4/5-Axis Tool Grinding CAM + Synchronized `XYZ+C` (`PVT` / Continuous Mode-1) Post & Radial Cross-Section Metrology on top of the verified `M10..M12` stack.
+  - `docs/plans/M13-HELICAL-OD-GASH-CAM-AND-PVT-POST-PLAN.md`
+- **Next Action:** Synthesize `M14` 5-Axis Ball-Nose / Corner-Radius (`Toroidal`) Swept-Envelope CAM (`XYZ+B+C`), 3D Meridional Ball/Corner Profile Metrology & `SMC606` 5-Axis `PVT` + `F01..C01` Helical/Ball Bench SIL Qualification on top of the verified `M10..M13` stack.
 
 ---
 
@@ -39,6 +40,7 @@
 | **M10** | Internal Git Baseline (`v1.1.0-hardened` = `4534a66`) & Closed-Loop Grinder CAM Certification Gate | `PASSED` *(Verified)* | `verify_gate.ps1 -Milestone All -CheckGitCleanOutsideStudio` (`355/355`, `151/151 pytest`, `59/59` FE tests, `npm run build` 0 errors, 3 real `output/*.nc` audited, `2,483` outside-studio files intact) |
 | **M11** | Parametric Multi-Pass End-Face Grinder CAM Synthesizer & `SMC604/606` Closed-Loop SIL Verification | `PASSED` *(Verified)* | `verify_gate.ps1 -Milestone All -CheckGitCleanOutsideStudio` (`369/369`, `157/157 pytest`, `62/62` FE tests, `npm run build` 0 errors, 4-axis/5-axis `Ø4–20 mm` equal & unequal flutes + `127.0.0.1` SIL verified, `2,483` outside-studio files intact) |
 | **M12** | `SMC604/606-BAS` Stand-Alone BASIC (`ReviewOnly=1`) Post-Processor, HMI Protocol v1 Simulator & `F01..C01` SIL Bench Qualification | `PASSED` *(Verified)* | `verify_gate.ps1 -Milestone All -CheckGitCleanOutsideStudio` (`386/386`, `164/164 pytest`, `65/65` FE tests, `npm run build` 0 errors, `1,014` PE SDK symbols verified, `9/9` SIL bench cases `SIL_SIMULATED_PASS`, `2,483` outside-studio files intact) |
+| **M13** | Parametric Helical Peripheral OD Relief & End-Gash CAM (`XYZ+C`), Transverse Radial 2D Metrology & `SMC604/606` Time-Explicit `PVT` (`ReviewOnly=1`) Post-Processor | `PASSED` *(Verified)* | `verify_gate.ps1 -Milestone All -CheckGitCleanOutsideStudio` (`400/400`, `167/167 pytest`, `70/70` FE tests, `npm run build` 0 errors, 4-axis/5-axis `Ø4–20 mm` `β=25°..45°` equal & unequal flutes + `Complete Regrind` + `127.0.0.1` SIL + `SMCPvtTableUnit`/`SMCPvtMove` `overshoot=0` verified, `2,483` outside-studio files intact) |
 
 ---
 

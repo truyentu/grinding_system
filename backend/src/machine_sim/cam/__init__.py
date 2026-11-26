@@ -1,4 +1,4 @@
-"""Parametric End-Face Grinder CAM Synthesizer, SMC600 BASIC Post & SIL Bench Suite (M11/M12)."""
+"""Parametric End-Face & Helical Grinder CAM Synthesizers, SMC600 BASIC/PVT Posts & SIL Suite (M11..M13)."""
 
 from machine_sim.cam.endface_synthesizer import (
     AxisMotionLimits,
@@ -7,10 +7,18 @@ from machine_sim.cam.endface_synthesizer import (
     Smc606MotionPlan,
     Smc606MotionSegment,
     TProfileTiming,
+    compute_helical_t_profile_timing,
     compute_t_profile_timing,
     default_axis_limits_for_manifest,
     synthesize_endface_cam,
     unwrap_flute_c_angles_deg,
+)
+from machine_sim.cam.helical_flute_synthesizer import (
+    HelicalCycleMode,
+    HelicalRegrindParams,
+    HelicalRegrindSynthesisResult,
+    compute_helical_delta_c_deg,
+    synthesize_helical_regrind_cam,
 )
 from machine_sim.cam.smc600_basic_post import (
     Smc600BasicStaticAuditReport,
@@ -22,6 +30,14 @@ from machine_sim.cam.smc600_basic_post import (
     compile_smc600_basic_package,
     load_smc600_sdk_symbol_index,
     verify_smc600_basic_source,
+)
+from machine_sim.cam.smc600_pvt_post import (
+    Smc600PvtCompiledPackage,
+    Smc600PvtJsonDocument,
+    Smc600PvtKinematicAudit,
+    Smc600PvtKnotTable,
+    compile_smc600_pvt_package,
+    verify_pvt_table_kinematics,
 )
 from machine_sim.cam.smc600_bench_sil import (
     Smc600BenchSilCaseResult,
@@ -43,6 +59,9 @@ __all__ = [
     "AxisMotionLimits",
     "EndfaceCamParams",
     "EndfaceCamSynthesisResult",
+    "HelicalCycleMode",
+    "HelicalRegrindParams",
+    "HelicalRegrindSynthesisResult",
     "Smc600BasicStaticAuditReport",
     "Smc600BenchSilCaseResult",
     "Smc600BenchSilReport",
@@ -55,12 +74,19 @@ __all__ = [
     "Smc600HmiStatusSnapshot",
     "Smc600HmiStepPayload",
     "Smc600LoopbackBenchHarness",
+    "Smc600PvtCompiledPackage",
+    "Smc600PvtJsonDocument",
+    "Smc600PvtKinematicAudit",
+    "Smc600PvtKnotTable",
     "Smc600SdkSymbolIndex",
     "Smc606MotionPlan",
     "Smc606MotionSegment",
     "Smc606SilVerificationReport",
     "TProfileTiming",
     "compile_smc600_basic_package",
+    "compile_smc600_pvt_package",
+    "compute_helical_delta_c_deg",
+    "compute_helical_t_profile_timing",
     "compute_t_profile_timing",
     "default_axis_limits_for_manifest",
     "load_smc600_sdk_symbol_index",
@@ -68,6 +94,8 @@ __all__ = [
     "run_smc600_bench_sil_qualification",
     "run_smc606_closed_loop_sil",
     "synthesize_endface_cam",
+    "synthesize_helical_regrind_cam",
     "unwrap_flute_c_angles_deg",
+    "verify_pvt_table_kinematics",
     "verify_smc600_basic_source",
 ]

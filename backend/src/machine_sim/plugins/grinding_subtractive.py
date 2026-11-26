@@ -332,6 +332,40 @@ def _extract_cw_upper_chain(cw_loop: Sequence[Tuple[float, float]]) -> List[Tupl
     return chain
 
 
+def _clip_polyline_u_max(
+    chain: Sequence[Tuple[float, float]],
+    u_max: float,
+) -> List[Tuple[float, float]]:
+    """Clip an ordered 2D polyline to `u <= u_max` with exact linear boundary interpolation."""
+    if len(chain) < 2:
+        return [p for p in chain if p[0] <= u_max + 1e-9]
+
+    eps = 1e-9
+    out: List[Tuple[float, float]] = []
+
+    def append_pt(pt: Tuple[float, float]) -> None:
+        if not out or math.hypot(pt[0] - out[-1][0], pt[1] - out[-1][1]) > 1e-9:
+            out.append(pt)
+
+    for i in range(len(chain) - 1):
+        u0, v0 = chain[i]
+        u1, v1 = chain[i + 1]
+        in0 = u0 <= u_max + eps
+        in1 = u1 <= u_max + eps
+        if in0 and in1:
+            append_pt((u0, v0))
+            append_pt((u1, v1))
+        elif in0 and (not in1):
+            du = u1 - u0
+            t = (u_max - u0) / du if abs(du) > 1e-15 else 0.0
+            t = max(0.0, min(1.0, t))
+            vc = v0 + t * (v1 - v0)
+            append_pt((u0, v0))
+            append_pt((u_max, vc))
+            break
+    return out
+
+
 def _clip_polyline_u_min(
     chain: Sequence[Tuple[float, float]],
     u_min: float,
@@ -894,39 +928,37 @@ def _subtract_batches_with_spatial_z_sectioning(
     cutter_batches: Sequence[Sequence[m3d.Manifold]],
     z_cut_bounds: Tuple[float, float],
 ) -> m3d.Manifold:
-    """Subtract sequential cutter batches directly on a Z-sectioned active workpiece slab."""
-    if not cutter_batches:
+    """Subtract sequential cutter batches on a shank-isolated workpiece slab (`DEF-05` preserved)."""
+    if not cutter_batches or stock.is_empty():
         return stock
+
     z_stock_span = float(stock_bb[5] - stock_bb[2])
     z_lo = float(z_cut_bounds[0]) - 0.5
     z_hi = float(z_cut_bounds[1]) + 0.5
 
-    use_z_slab = (
-        z_stock_span > 10.0
-        and (z_hi - z_lo) < 0.75 * z_stock_span
-        and (z_lo > float(stock_bb[2]) + 1.0 or z_hi < float(stock_bb[5]) - 1.0)
-    )
     parts: List[m3d.Manifold] = []
     active = stock
-    if use_z_slab:
-        if z_lo > float(stock_bb[2]) + 1.0:
-            bot = active.trim_by_plane([0.0, 0.0, -1.0], -(z_lo + 1e-3))
-            active = active.trim_by_plane([0.0, 0.0, 1.0], z_lo)
+    # Isolate deep collet/shank cylinder below cut zone (deterministic non-repeating split plane)
+    if (
+        z_stock_span > 20.0
+        and (z_hi - z_lo) < 0.65 * z_stock_span
+        and z_lo > float(stock_bb[2]) + 4.0
+    ):
+        z_split = math.floor(z_lo) - 0.137
+        if z_split > float(stock_bb[2]) + 1.0:
+            bot = active.trim_by_plane([0.0, 0.0, -1.0], -(z_split + 1e-3))
+            active = active.trim_by_plane([0.0, 0.0, 1.0], z_split)
             if not bot.is_empty():
                 parts.append(bot)
-        if z_hi < float(stock_bb[5]) - 1.0:
-            top = active.trim_by_plane([0.0, 0.0, 1.0], z_hi - 1e-3)
-            active = active.trim_by_plane([0.0, 0.0, -1.0], -z_hi)
-            if not top.is_empty():
-                parts.append(top)
 
     for batch in cutter_batches:
         if active.is_empty():
             break
-        if len(batch) == 1:
-            active = active - batch[0]
-        elif len(batch) > 1:
-            active = m3d.Manifold.batch_boolean([active, *batch], m3d.OpType.Subtract)
+        valid = [h for h in batch if not h.is_empty()]
+        if len(valid) == 1:
+            active = active - valid[0]
+        elif len(valid) > 1:
+            active = m3d.Manifold.batch_boolean([active, *valid], m3d.OpType.Subtract)
 
     if not active.is_empty():
         parts.append(active)
@@ -1237,23 +1269,40 @@ class GrindingSubtractivePlugin:
 
         if self._stock is None or self._stock.is_empty():
             raise RuntimeError("Cannot export STL from uninitialized or empty workpiece stock")
-        export_mf = self._stock.as_original().simplify(1e-3)
-        if export_mf.is_empty():
-            export_mf = self._stock
-        mesh_f32 = export_mf.to_mesh()
-        mesh_f32.merge()
-        mf_f32 = m3d.Manifold(mesh_f32)
-        if mf_f32.status() == m3d.Error.NoError and not mf_f32.is_empty():
-            mesh_out = mf_f32.to_mesh()
-            tm = trimesh.Trimesh(
-                vertices=np.asarray(mesh_out.vert_properties[:, :3], dtype=np.float32),
-                faces=np.asarray(mesh_out.tri_verts, dtype=np.int64),
-                process=False,
-            )
-        else:
-            tm = manifold_to_trimesh(export_mf)
-        exported = tm.export(file_type="stl")
-        return exported if isinstance(exported, bytes) else bytes(exported)
+
+        base_mf = self._stock
+        parts = [p for p in base_mf.decompose() if float(p.volume()) > 1e-3]
+        if parts and len(parts) < 64:
+            base_mf = parts[0] if len(parts) == 1 else m3d.Manifold.compose(parts)
+
+        best_bytes = b""
+        for tol in (1e-3, 5e-3, 1e-2, 2e-2):
+            export_mf = base_mf.as_original().simplify(tol)
+            if export_mf.is_empty():
+                export_mf = base_mf
+            mesh_f32 = export_mf.to_mesh()
+            mesh_f32.merge()
+            mf_f32 = m3d.Manifold(mesh_f32)
+            if mf_f32.status() == m3d.Error.NoError and not mf_f32.is_empty():
+                mesh_out = mf_f32.to_mesh()
+                verts = np.asarray(mesh_out.vert_properties[:, :3], dtype=np.float64)
+                faces = np.asarray(mesh_out.tri_verts, dtype=np.int64)
+                tm = trimesh.Trimesh(
+                    vertices=verts.astype(np.float32),
+                    faces=faces,
+                    process=False,
+                )
+            else:
+                tm = manifold_to_trimesh(export_mf)
+            exported = tm.export(file_type="stl")
+            cand = exported if isinstance(exported, bytes) else bytes(exported)
+            if not best_bytes:
+                best_bytes = cand
+            if len(cand) > 84:
+                tm_chk = trimesh.load_mesh(trimesh.util.wrap_as_stream(cand), file_type="stl")
+                if tm_chk.is_watertight:
+                    return cand
+        return best_bytes
 
     def _build_interpolated_poses(
         self,
@@ -1342,7 +1391,20 @@ class GrindingSubtractivePlugin:
 
         t_prev = np.asarray(t_work_tool_prev, dtype=np.float64)
         t_curr = np.asarray(t_work_tool_curr, dtype=np.float64)
-        poses, is_sweep = self._build_interpolated_poses(t_prev, t_curr)
+        saved_trans = self.max_trans_step_mm
+        saved_rot = self.max_rot_step_deg
+        try:
+            if bool(process_io.get("defer_mesh_data", False)):
+                r_rel = t_prev[:3, :3].T @ t_curr[:3, :3]
+                tr_val = max(-1.0, min(3.0, float(np.trace(r_rel))))
+                rot_span = math.degrees(math.acos(max(-1.0, min(1.0, 0.5 * (tr_val - 1.0)))))
+                if rot_span > 0.25:
+                    self.max_trans_step_mm = max(saved_trans, 0.85)
+                    self.max_rot_step_deg = saved_rot
+            poses, is_sweep = self._build_interpolated_poses(t_prev, t_curr)
+        finally:
+            self.max_trans_step_mm = saved_trans
+            self.max_rot_step_deg = saved_rot
 
         # Fast local-frame Arvo AABB broadphase reject (per pose / per segment)
         wheel_c = self._wheel_local_center
@@ -1518,7 +1580,7 @@ class GrindingSubtractivePlugin:
         self._cached_mesh_binary = None
         self._cached_link_solid = None
 
-        mesh_data = self.get_mesh_data()
+        mesh_data = None if bool(process_io.get("defer_mesh_data", False)) else self.get_mesh_data()
         return ProcessStepOutput(
             modified=True,
             removed_volume_mm3=delta_vol,
@@ -1527,6 +1589,200 @@ class GrindingSubtractivePlugin:
             mesh_data=mesh_data,
             metrics={
                 "sub_steps": len(poses),
+                "total_removed_volume_mm3": self._removed_volume_mm3,
+            },
+        )
+
+    def step_process_sequence(
+        self,
+        poses_seq: Sequence[np.ndarray],
+        process_io: Mapping[str, Any],
+    ) -> ProcessStepOutput:
+        """Batch-subtract an entire contiguous cutting stroke (`[T_0, T_1, ..., T_K]`) in one BVH pass."""
+        if len(poses_seq) < 2:
+            if not poses_seq:
+                return ProcessStepOutput(
+                    modified=False,
+                    removed_volume_mm3=0.0,
+                    remaining_volume_mm3=self._remaining_volume_mm3,
+                    mesh_version=self._mesh_version,
+                    mesh_data=None,
+                    metrics={"skipped": True},
+                )
+            return self.step_process(poses_seq[0], poses_seq[0], process_io)
+
+        if self._stock is None:
+            raise RuntimeError("Workpiece stock has not been initialized")
+        if (
+            self._wheel_manifold is None
+            or self._wheel_local_center is None
+            or self._wheel_local_half is None
+        ):
+            raise RuntimeError("Grinding wheel manifold has not been configured")
+
+        if (
+            (not bool(process_io.get("spindle_on", False)))
+            or bool(process_io.get("is_rapid", False))
+            or self._stock_bounds is None
+            or self._stock.is_empty()
+        ):
+            return ProcessStepOutput(
+                modified=False,
+                removed_volume_mm3=0.0,
+                remaining_volume_mm3=self._remaining_volume_mm3,
+                mesh_version=self._mesh_version,
+                mesh_data=None,
+                metrics={"skipped": True},
+            )
+
+        dense_poses: List[np.ndarray] = []
+        saved_trans = self.max_trans_step_mm
+        saved_rot = self.max_rot_step_deg
+        try:
+            for idx in range(len(poses_seq) - 1):
+                pa = np.asarray(poses_seq[idx], dtype=np.float64)
+                pb = np.asarray(poses_seq[idx + 1], dtype=np.float64)
+                # For coordinated rotary/helical sweeps, bound sub-stepping by rotary angle (2.5 deg -> <16 um sagitta)
+                # rather than 0.5 mm axial subdivisions that oversample long helical strokes 4x.
+                r_rel = pa[:3, :3].T @ pb[:3, :3]
+                tr_val = max(-1.0, min(3.0, float(np.trace(r_rel))))
+                rot_span = math.degrees(math.acos(max(-1.0, min(1.0, 0.5 * (tr_val - 1.0)))))
+                if rot_span > 0.25:
+                    self.max_trans_step_mm = max(saved_trans, 0.85)
+                    self.max_rot_step_deg = saved_rot
+                else:
+                    self.max_trans_step_mm = saved_trans
+                    self.max_rot_step_deg = saved_rot
+                sub_p, _ = self._build_interpolated_poses(pa, pb)
+                if idx == 0:
+                    dense_poses.extend(sub_p)
+                else:
+                    dense_poses.extend(sub_p[1:])
+        finally:
+            self.max_trans_step_mm = saved_trans
+            self.max_rot_step_deg = saved_rot
+
+        if len(dense_poses) < 2 or (
+            self._wedge_verts is None and (not self._is_convex_wheel)
+        ):
+            # Fallback to sequential steps for arbitrary custom non-convex meshes
+            last_out: Optional[ProcessStepOutput] = None
+            for idx in range(len(poses_seq) - 1):
+                last_out = self.step_process(poses_seq[idx], poses_seq[idx + 1], process_io)
+            assert last_out is not None
+            return last_out
+
+        wheel_c = self._wheel_local_center
+        wheel_h = self._wheel_local_half
+        stock_bb = self._stock_bounds
+        pose_aabbs = [_arvo_aabb_tuple(wheel_c, wheel_h, p) for p in dense_poses]
+        overlapping_segs = [
+            i
+            for i in range(len(dense_poses) - 1)
+            if _aabbs_overlap(_aabb_union(pose_aabbs[i], pose_aabbs[i + 1]), stock_bb)
+        ]
+        if not overlapping_segs:
+            return ProcessStepOutput(
+                modified=False,
+                removed_volume_mm3=0.0,
+                remaining_volume_mm3=self._remaining_volume_mm3,
+                mesh_version=self._mesh_version,
+                mesh_data=None,
+                metrics={"aabb_rejected": True},
+            )
+
+        all_hulls: List[m3d.Manifold] = []
+        if self._is_convex_wheel:
+            t_cache: Dict[int, m3d.Manifold] = {}
+
+            def _get_pl(i_p: int) -> m3d.Manifold:
+                mf = t_cache.get(i_p)
+                if mf is None:
+                    assert self._wheel_manifold is not None
+                    mf = self._wheel_manifold.transform(dense_poses[i_p][:3, :])
+                    t_cache[i_p] = mf
+                return mf
+
+            all_hulls = [
+                m3d.Manifold.batch_hull([_get_pl(i), _get_pl(i + 1)])
+                for i in overlapping_segs
+            ]
+        else:
+            assert (
+                self._wedge_verts is not None
+                and self._wedge_centers is not None
+                and self._wedge_halves is not None
+            )
+            for seg_i in overlapping_segs:
+                hit_w = _filter_overlapping_wedges_segment(
+                    self._wedge_centers,
+                    self._wedge_halves,
+                    dense_poses[seg_i],
+                    dense_poses[seg_i + 1],
+                    stock_bb,
+                )
+                if len(hit_w) == 0:
+                    continue
+                vs = self._wedge_verts[hit_w]
+                va = vs @ dense_poses[seg_i][:3, :3].T + dense_poses[seg_i][:3, 3]
+                vb = vs @ dense_poses[seg_i + 1][:3, :3].T + dense_poses[seg_i + 1][:3, 3]
+                pts_pair = np.ascontiguousarray(
+                    np.concatenate([va, vb], axis=1), dtype=np.float64
+                )
+                all_hulls.extend(
+                    m3d.Manifold.hull_points(pts_pair[k]) for k in range(len(hit_w))
+                )
+
+        if not all_hulls:
+            return ProcessStepOutput(
+                modified=False,
+                removed_volume_mm3=0.0,
+                remaining_volume_mm3=self._remaining_volume_mm3,
+                mesh_version=self._mesh_version,
+                mesh_data=None,
+                metrics={"aabb_rejected": True},
+            )
+
+        vol_before = self._remaining_volume_mm3
+        new_stock = (
+            self._stock - all_hulls[0]
+            if len(all_hulls) == 1
+            else m3d.Manifold.batch_boolean([self._stock, *all_hulls], m3d.OpType.Subtract)
+        )
+        if not new_stock.is_empty():
+            simplified = new_stock.as_original().simplify(1e-5)
+            if not simplified.is_empty():
+                new_stock = simplified
+        vol_after = 0.0 if new_stock.is_empty() else float(new_stock.volume())
+        delta_vol = max(0.0, vol_before - vol_after)
+        if delta_vol <= self.volume_eps_mm3:
+            return ProcessStepOutput(
+                modified=False,
+                removed_volume_mm3=0.0,
+                remaining_volume_mm3=self._remaining_volume_mm3,
+                mesh_version=self._mesh_version,
+                mesh_data=None,
+                metrics={"sub_steps": len(dense_poses)},
+            )
+
+        self._stock = new_stock
+        self._stock_bounds = _aabb_from_manifold(new_stock)
+        self._remaining_volume_mm3 = vol_after
+        self._removed_volume_mm3 = max(0.0, self._initial_volume_mm3 - vol_after)
+        self._mesh_version += 1
+        self._cached_mesh_data = None
+        self._cached_mesh_binary = None
+        self._cached_link_solid = None
+
+        mesh_data = None if bool(process_io.get("defer_mesh_data", False)) else self.get_mesh_data()
+        return ProcessStepOutput(
+            modified=True,
+            removed_volume_mm3=delta_vol,
+            remaining_volume_mm3=self._remaining_volume_mm3,
+            mesh_version=self._mesh_version,
+            mesh_data=mesh_data,
+            metrics={
+                "sub_steps": len(dense_poses),
                 "total_removed_volume_mm3": self._removed_volume_mm3,
             },
         )
@@ -1587,10 +1843,328 @@ class GrindingSubtractivePlugin:
         v_axis = np.array([0.0, 0.0, 1.0], dtype=np.float64)
         return origin, normal, u_axis, v_axis
 
-    def inspect_result(self, query: Mapping[str, Any]) -> Dict[str, Any]:
-        """Compute exact 2D planar cross-section and end-face edge metrology."""
+    def inspect_radial_cross_section(self, query: Mapping[str, Any]) -> Dict[str, Any]:
+        """Compute exact transverse radial 2D cross-section (`Z_work = z_slice_mm`) metrology (M13.2).
+
+        Measures:
+        - `measured_outer_diameter_mm` (`OD`) and `flute_edge_diameter_mm`
+        - `core_diameter_mm` (exact point-to-segment distance from tool centerline `(0, 0)`)
+        - `od_primary_clearance_deg`, `od_secondary_clearance_deg`, `od_land_width_mm`
+        - `undercut_detected` (negative/zero clearance, polar heel drag beyond cutting circle,
+          narrow OD land, re-entrant overhang / step-up) and `overcut_detected` (chipped/gouged
+          cutting edge or severed center web).
+        """
         if self._stock is None:
             raise RuntimeError("Workpiece stock has not been initialized")
+
+        stickout_ref = float(
+            self._stock_stickout_mm
+            if self._stock_stickout_mm is not None
+            else self._initial_z_max
+        )
+        z_slice_raw = query.get("z_slice_mm")
+        z_slice_mm = (
+            float(z_slice_raw)
+            if z_slice_raw is not None
+            else round(max(1.0, 0.5 * stickout_ref), 6)
+        )
+
+        nominal_d = float(
+            query["nominal_diameter_mm"]
+            if query.get("nominal_diameter_mm") is not None
+            else (self._stock_diameter_mm if self._stock_diameter_mm is not None else 0.0)
+        )
+        min_land_width_mm = float(query.get("min_land_width_mm", 0.25))
+        max_od_overcut_mm = float(query.get("max_od_overcut_mm", 0.08))
+        pitch_span_deg = max(25.0, min(360.0, float(query.get("pitch_span_deg", 85.0))))
+
+        flute_deg = float(query.get("flute_angle_deg", 0.0))
+        if query.get("helix_angle_deg") is not None and query.get("z_ref_mm") is not None and nominal_d > 1e-6:
+            dz_ref = float(query["z_ref_mm"]) - z_slice_mm
+            flute_deg = flute_deg + (
+                360.0 * dz_ref * math.tan(math.radians(float(query["helix_angle_deg"])))
+                / (math.pi * nominal_d)
+            )
+
+        phi = math.radians(flute_deg)
+        c_phi = math.cos(phi)
+        s_phi = math.sin(phi)
+
+        # Right-handed transverse basis `(u_axis, v_axis, normal)`:
+        # - `v_axis`: outward radial along expected cutting edge `[cos(phi), sin(phi), 0]`
+        # - `u_axis`: trailing `+theta` relief tangent `[-sin(phi), cos(phi), 0]`
+        # - `normal`: `u_axis x v_axis = [0, 0, -1]`
+        origin = np.array([0.0, 0.0, z_slice_mm], dtype=np.float64)
+        u_axis = np.array([-s_phi, c_phi, 0.0], dtype=np.float64)
+        v_axis = np.array([c_phi, s_phi, 0.0], dtype=np.float64)
+        normal = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+
+        slice_plane_dto = {
+            "origin": [round(float(x), 6) for x in origin],
+            "normal": [round(float(x), 6) for x in normal],
+            "u_axis": [round(float(x), 6) for x in u_axis],
+            "v_axis": [round(float(x), 6) for x in v_axis],
+        }
+
+        segs = _slice_manifold_to_ccw_segments_2d(
+            self._stock, origin, normal, u_axis, v_axis
+        )
+        loops = _chain_directed_segments(segs)
+
+        if not loops:
+            return {
+                "slice_mode": "radial_od",
+                "z_slice_mm": round(z_slice_mm, 6),
+                "measured_outer_diameter_mm": 0.0,
+                "flute_edge_diameter_mm": 0.0,
+                "core_diameter_mm": 0.0,
+                "od_primary_clearance_deg": None,
+                "od_secondary_clearance_deg": None,
+                "od_land_width_mm": 0.0,
+                "primary_clearance_deg": None,
+                "secondary_clearance_deg": None,
+                "land_width_mm": 0.0,
+                "overcut_detected": True,
+                "overcut_reasons": ["empty_radial_cross_section"],
+                "undercut_detected": True,
+                "undercut_reasons": ["empty_radial_cross_section"],
+                "removed_volume_mm3": round(float(self._removed_volume_mm3), 6),
+                "remaining_volume_mm3": round(float(self._remaining_volume_mm3), 6),
+                "is_unmodified_blank": bool(self._removed_volume_mm3 <= self.volume_eps_mm3),
+                "slice_plane": slice_plane_dto,
+                "profile_2d": [],
+                "transverse_loop_2d": [],
+                "facets": [],
+            }
+
+        main_loop = max(loops, key=lambda lp: abs(_polygon_signed_area_2d(lp)))
+        if _polygon_signed_area_2d(main_loop) > 0.0:
+            cw_loop = list(reversed(main_loop))
+        else:
+            cw_loop = list(main_loop)
+
+        n_pts = len(cw_loop)
+        radii_all = [math.hypot(pt[0], pt[1]) for pt in cw_loop]
+        max_r = max(radii_all) if radii_all else 0.0
+        measured_od_mm = 2.0 * max_r
+
+        # Point-in-polygon & exact origin-to-segment distance for core_diameter_mm
+        origin_inside = False
+        j_prev = n_pts - 1
+        for i_cur in range(n_pts):
+            ui, vi = cw_loop[i_cur]
+            uj, vj = cw_loop[j_prev]
+            if (vi > 0.0) != (vj > 0.0):
+                u_cross = (uj - ui) * (-vi) / (vj - vi) + ui
+                if 0.0 < u_cross:
+                    origin_inside = not origin_inside
+            j_prev = i_cur
+
+        overcut_reasons: List[str] = []
+        undercut_reasons: List[str] = []
+
+        if not origin_inside:
+            core_diameter_mm = 0.0
+            overcut_reasons.append(
+                f"center_core_severed: tool axis (0,0) lies outside transverse section at z={z_slice_mm:.3f} mm"
+            )
+        else:
+            min_seg_r = max_r
+            for i_cur in range(n_pts):
+                u0, v0 = cw_loop[i_cur]
+                u1, v1 = cw_loop[(i_cur + 1) % n_pts]
+                du = u1 - u0
+                dv = v1 - v0
+                len2 = du * du + dv * dv
+                if len2 <= 1e-18:
+                    d_pt = math.hypot(u0, v0)
+                else:
+                    t_proj = max(0.0, min(1.0, -(u0 * du + v0 * dv) / len2))
+                    d_pt = math.hypot(u0 + t_proj * du, v0 + t_proj * dv)
+                if d_pt < min_seg_r:
+                    min_seg_r = d_pt
+            core_diameter_mm = 2.0 * min_seg_r
+
+        transverse_xy = _simplify_collinear_profile(
+            [
+                (pt[0] * (-s_phi) + pt[1] * c_phi, pt[0] * c_phi + pt[1] * s_phi)
+                for pt in cw_loop
+            ],
+            tol_mm=2e-4,
+        )
+
+        # Locate cutting-edge apex near psi = atan2(u, v) == 0 deg
+        search_half_deg = min(28.0, 0.36 * pitch_span_deg)
+        cand_indices: List[int] = []
+        for idx_p, (u_p, v_p) in enumerate(cw_loop):
+            if v_p <= 0.0:
+                continue
+            psi_p = math.degrees(math.atan2(u_p, v_p))
+            if abs(psi_p) <= search_half_deg:
+                cand_indices.append(idx_p)
+
+        if not cand_indices:
+            cand_indices = list(range(n_pts))
+
+        idx_apex = max(
+            cand_indices,
+            key=lambda idx_p: cw_loop[idx_p][1] - 0.15 * abs(cw_loop[idx_p][0]),
+        )
+        u_apex, v_apex = cw_loop[idx_apex]
+        r_apex = math.hypot(u_apex, v_apex)
+        flute_edge_od_mm = 2.0 * r_apex
+
+        if nominal_d > 1e-6:
+            if (nominal_d - flute_edge_od_mm) > max_od_overcut_mm:
+                overcut_reasons.append(
+                    f"cutting_edge_overcut: flute_edge_od={flute_edge_od_mm:.4f} mm < "
+                    f"nominal_od={nominal_d:.4f} mm - tol={max_od_overcut_mm:.4f} mm"
+                )
+            elif (nominal_d - measured_od_mm) > max_od_overcut_mm:
+                overcut_reasons.append(
+                    f"outer_diameter_overcut: measured_od={measured_od_mm:.4f} mm < "
+                    f"nominal_od={nominal_d:.4f} mm - tol={max_od_overcut_mm:.4f} mm"
+                )
+
+        # Walk CW (`+u` / `+theta`) from `idx_apex` across primary & secondary flank up to gullet valley
+        max_flank_psi_deg = min(75.0, 0.72 * pitch_span_deg)
+        flank_chain: List[Tuple[float, float]] = [(u_apex, v_apex)]
+        curr_idx = idx_apex
+        min_seen_r = r_apex
+        for _ in range(n_pts - 1):
+            nxt_idx = (curr_idx + 1) % n_pts
+            u_n, v_n = cw_loop[nxt_idx]
+            psi_n = math.degrees(math.atan2(u_n, v_n))
+            if psi_n < -2.0 or psi_n > max_flank_psi_deg:
+                break
+            r_n = math.hypot(u_n, v_n)
+            # Stop at gullet valley minimum before climbing wheel exit arc / adjacent rake face
+            if (
+                (u_n - u_apex) > max(1.15, 2.2 * min_land_width_mm)
+                and min_seen_r < r_apex - max(0.08, 0.025 * r_apex)
+                and r_n > min_seen_r + 0.015
+            ):
+                break
+            flank_chain.append((u_n, v_n))
+            if r_n < min_seen_r:
+                min_seen_r = r_n
+            curr_idx = nxt_idx
+
+        # Geometric overhang, step-up, and polar cutting-circle heel-drag checks
+        for i in range(len(flank_chain) - 1):
+            u0, v0 = flank_chain[i]
+            u1, v1 = flank_chain[i + 1]
+            du = u1 - u0
+            dv = v1 - v0
+            if du < -1e-4:
+                undercut_reasons.append(
+                    f"reentrant_overhang_undercut: du={du:.4f} mm < -1e-4 mm at u={u0:.3f} mm"
+                )
+                break
+
+        for i in range(len(flank_chain) - 1):
+            u0, v0 = flank_chain[i]
+            u1, v1 = flank_chain[i + 1]
+            du = u1 - u0
+            dv = v1 - v0
+            if -1e-4 <= du <= 1e-2 and dv > 1e-2:
+                undercut_reasons.append(
+                    f"heel_step_up_undercut: dv=+{dv:.4f} mm at u={u0:.3f} mm"
+                )
+                break
+
+        for u_pt, v_pt in flank_chain[1:]:
+            if (u_pt - u_apex) > 0.02:
+                r_pt = math.hypot(u_pt, v_pt)
+                if r_pt > r_apex + 5e-3:
+                    undercut_reasons.append(
+                        f"radial_heel_drag_exceeds_cutting_circle: r={r_pt:.4f} mm > "
+                        f"r_apex={r_apex:.4f} mm at u={u_pt:.3f} mm"
+                    )
+                    break
+
+        raw_facets = _extract_facets_from_upper_chain(
+            flank_chain,
+            merge_angle_tol_deg=4.2,
+            merge_dist_tol_mm=0.03,
+        )
+        for rf in raw_facets:
+            du_f = float(rf["p_end"][0]) - float(rf["p_start"][0])
+            dv_f = float(rf["p_end"][1]) - float(rf["p_start"][1])
+            if du_f > 1e-6:
+                rf["angle_deg"] = round(math.degrees(math.atan2(-dv_f, du_f)), 4)
+        profile_2d = _simplify_collinear_profile(flank_chain, tol_mm=1e-4)
+
+        primary_deg: Optional[float] = None
+        secondary_deg: Optional[float] = None
+        land_width_mm: float = 0.0
+
+        if not raw_facets:
+            undercut_reasons.append("no_valid_od_clearance_facets")
+        else:
+            primary_deg = float(raw_facets[0]["angle_deg"])
+            land_width_mm = float(raw_facets[0]["width_mm"])
+            if len(raw_facets) >= 2:
+                secondary_deg = float(raw_facets[1]["angle_deg"])
+
+            if primary_deg <= 1e-4:
+                undercut_reasons.append(
+                    f"negative_or_zero_od_primary_clearance: {primary_deg:.2f} deg <= 0.00 deg (heel drag)"
+                )
+            for facet in raw_facets[1:]:
+                f_ang = float(facet["angle_deg"])
+                if f_ang <= 1e-4:
+                    undercut_reasons.append(
+                        f"negative_or_zero_od_trailing_clearance ({facet['kind']}): {f_ang:.2f} deg <= 0.00 deg"
+                    )
+                    break
+
+            if land_width_mm < min_land_width_mm:
+                undercut_reasons.append(
+                    f"od_primary_land_too_narrow: {land_width_mm:.3f} mm < min_land_width_mm ({min_land_width_mm:.3f} mm)"
+                )
+
+        combined_reasons = list(undercut_reasons) + [
+            r for r in overcut_reasons if r not in undercut_reasons
+        ]
+
+        return {
+            "slice_mode": "radial_od",
+            "z_slice_mm": round(z_slice_mm, 6),
+            "measured_outer_diameter_mm": round(measured_od_mm, 5),
+            "flute_edge_diameter_mm": round(flute_edge_od_mm, 5),
+            "core_diameter_mm": round(core_diameter_mm, 5),
+            "od_primary_clearance_deg": primary_deg,
+            "od_secondary_clearance_deg": secondary_deg,
+            "od_land_width_mm": round(float(land_width_mm), 5),
+            "primary_clearance_deg": primary_deg,
+            "secondary_clearance_deg": secondary_deg,
+            "land_width_mm": round(float(land_width_mm), 5),
+            "overcut_detected": len(overcut_reasons) > 0,
+            "overcut_reasons": overcut_reasons,
+            "undercut_detected": len(combined_reasons) > 0,
+            "undercut_reasons": combined_reasons,
+            "removed_volume_mm3": round(float(self._removed_volume_mm3), 6),
+            "remaining_volume_mm3": round(float(self._remaining_volume_mm3), 6),
+            "is_unmodified_blank": bool(self._removed_volume_mm3 <= self.volume_eps_mm3),
+            "slice_plane": slice_plane_dto,
+            "profile_2d": profile_2d,
+            "transverse_loop_2d": transverse_xy,
+            "facets": raw_facets,
+        }
+
+    def inspect_result(self, query: Mapping[str, Any]) -> Dict[str, Any]:
+        """Compute exact 2D planar cross-section and end-face or transverse radial metrology."""
+        if self._stock is None:
+            raise RuntimeError("Workpiece stock has not been initialized")
+
+        slice_mode_raw = str(query.get("slice_mode") or "").strip().lower()
+        if slice_mode_raw == "radial_od" or (
+            query.get("z_slice_mm") is not None
+            and query.get("plane_origin") is None
+            and slice_mode_raw in ("", "radial_od")
+        ):
+            return self.inspect_radial_cross_section(query)
 
         origin, normal, u_axis, v_axis = self._resolve_slice_frame(query)
         min_land_width_mm = float(query.get("min_land_width_mm", 0.3))
@@ -1635,6 +2209,9 @@ class GrindingSubtractivePlugin:
         clipped_upper = _clip_polyline_u_min(raw_upper, u_min)
         if len(clipped_upper) < 2 and u_min_explicit is None:
             clipped_upper = raw_upper
+        u_max_explicit = query.get("u_max")
+        if u_max_explicit is not None:
+            clipped_upper = _clip_polyline_u_max(clipped_upper, float(u_max_explicit))
 
         undercut_reasons: List[str] = []
 

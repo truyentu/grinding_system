@@ -791,7 +791,20 @@ export interface MetrologySlicePlaneDTO {
   v_axis: Vec3;
 }
 
+export const METROLOGY_SLICE_MODES = ["endface", "radial_od"] as const;
+export type MetrologySliceMode = (typeof METROLOGY_SLICE_MODES)[number];
+
 export interface MetrologyReportDTO {
+  slice_mode?: MetrologySliceMode;
+  z_slice_mm?: number | null;
+  measured_outer_diameter_mm?: number | null;
+  flute_edge_diameter_mm?: number | null;
+  core_diameter_mm?: number | null;
+  od_primary_clearance_deg?: number | null;
+  od_secondary_clearance_deg?: number | null;
+  od_land_width_mm?: number | null;
+  overcut_detected?: boolean;
+  overcut_reasons?: string[];
   primary_clearance_deg: number | null;
   secondary_clearance_deg: number | null;
   land_width_mm: number | null;
@@ -805,6 +818,10 @@ export interface MetrologyReportDTO {
 }
 
 export interface MetrologyQueryDTO {
+  slice_mode?: MetrologySliceMode;
+  z_slice_mm?: number | null;
+  nominal_diameter_mm?: number | null;
+  max_od_overcut_mm?: number | null;
   radius_mm?: number;
   flute_angle_deg?: number;
   min_land_width_mm?: number;
@@ -1249,6 +1266,20 @@ export interface CertificationTargetsDTO {
   min_land_width_mm: number;
   max_apex_drop_mm: number;
   slice_radius_mm?: number | null;
+  check_endface_metrology?: boolean;
+  check_radial_metrology?: boolean;
+  radial_z_slices_mm?: number[];
+  target_outer_diameter_mm?: number | null;
+  outer_diameter_tol_mm?: number;
+  target_core_diameter_mm?: number | null;
+  core_diameter_tol_mm?: number;
+  target_od_primary_clearance_deg?: number | null;
+  od_primary_tol_deg?: number;
+  target_od_secondary_clearance_deg?: number | null;
+  od_secondary_tol_deg?: number;
+  target_od_land_width_mm?: number | null;
+  od_land_tol_mm?: number;
+  min_od_land_width_mm?: number;
 }
 
 export interface DatumCertificationSummaryDTO {
@@ -1302,6 +1333,49 @@ export interface FluteCertificationResultDTO {
   flute_pass: boolean;
 }
 
+export interface RadialFluteSliceResultDTO {
+  flute_index: number;
+  z_slice_mm: number;
+  commanded_c_at_slice_deg?: number;
+  slice_azimuth_deg: number;
+  expected_azimuth_deg?: number;
+  measured_outer_diameter_mm: number;
+  od_error_mm?: number | null;
+  od_pass?: boolean;
+  outer_diameter_error_mm?: number | null;
+  outer_diameter_pass?: boolean;
+  measured_core_diameter_mm: number;
+  core_error_mm?: number | null;
+  core_pass?: boolean;
+  core_diameter_error_mm?: number | null;
+  core_diameter_pass?: boolean;
+  measured_od_primary_deg: number | null;
+  od_primary_error_deg: number | null;
+  od_primary_pass: boolean;
+  measured_od_secondary_deg: number | null;
+  od_secondary_error_deg: number | null;
+  od_secondary_pass: boolean;
+  measured_od_land_width_mm: number;
+  od_land_error_mm: number | null;
+  od_land_pass: boolean;
+  undercut_detected: boolean;
+  undercut_reasons: string[];
+  overcut_detected: boolean;
+  overcut_reasons: string[];
+  facets: MetrologyFacetDTO[];
+  profile_2d: Vec2[];
+  slice_plane: MetrologySlicePlaneDTO;
+  flute_pass: boolean;
+}
+
+export interface RadialSliceCertificationSummaryDTO {
+  z_slice_mm: number;
+  slice_pass: boolean;
+  measured_outer_diameter_mm: number;
+  measured_core_diameter_mm: number;
+  flute_results: RadialFluteSliceResultDTO[];
+}
+
 export interface GrinderCertificationReportDTO {
   verdict: CertificationVerdict;
   smc604_606_release_authorized: boolean;
@@ -1318,11 +1392,13 @@ export interface GrinderCertificationReportDTO {
   trajectory_safety: TrajectorySafetySummaryDTO;
   subtractive_summary: SubtractiveSummaryDTO;
   flute_results: FluteCertificationResultDTO[];
+  radial_slice_results?: RadialSliceCertificationSummaryDTO[];
   gate_checks: Record<string, boolean>;
   failure_reasons: string[];
   elapsed_wall_s: number;
   compile_result?: GcodeCompileResponseDTO;
   smc600_package?: Smc600PackageSummaryDTO | null;
+  pvt_package?: Smc600PvtPackageSummaryDTO | null;
 }
 
 export interface GrinderCertificationRunRequestDTO {
@@ -1365,7 +1441,33 @@ export const SMC600_PACKAGE_ARTIFACT_KINDS = [
 export type Smc600PackageArtifactKind =
   (typeof SMC600_PACKAGE_ARTIFACT_KINDS)[number];
 
+export const SMC600_PVT_ARTIFACT_KINDS = ["pvt", "bas"] as const;
+export type Smc600PvtArtifactKind = (typeof SMC600_PVT_ARTIFACT_KINDS)[number];
+
+export const HELICAL_CYCLE_MODES = [
+  "helical_od_gash",
+  "complete_regrind",
+] as const;
+export type HelicalCycleMode = (typeof HELICAL_CYCLE_MODES)[number];
+export type CamSynthesisMode = "endface_m11" | HelicalCycleMode;
+
 export type Smc600LatchFamily = "channel_20170308" | "legacy_axis";
+
+export interface Smc600PvtPackageSummaryDTO {
+  controller_family: "SMC604-BAS" | "SMC606-BAS";
+  review_only: 1;
+  allow_live_hardware: false;
+  total_pvt_tables: number;
+  total_pvt_knots: number;
+  static_audit_pass: boolean;
+  sdk_export_count: number;
+  kinematic_audit_pass: boolean;
+  feed_metric_invariant: boolean;
+  max_overshoot: number;
+  max_helical_sync_error_deg: number;
+  basic_sha256: string;
+  pvt_json_sha256: string;
+}
 
 export interface Smc600PackageSummaryDTO {
   controller_family: "SMC604-BAS" | "SMC606-BAS";
@@ -1395,12 +1497,18 @@ export interface EndfaceCamParamsDTO {
   [key: string]: unknown;
 }
 
+export interface HelicalRegrindParamsDTO extends EndfaceCamParamsDTO {
+  cycle_mode: HelicalCycleMode;
+  include_end_gash: boolean;
+  include_gullet_pass?: boolean;
+}
+
 export interface Smc606MotionSegmentDTO {
   segment_index: number;
   phase: string;
-  motion_domain: "stationary" | "xyz_linear_mm" | "rotary_deg";
+  motion_domain: "stationary" | "xyz_linear_mm" | "rotary_deg" | "xyz_c_helical";
   flute_index?: number | null;
-  facet_kind?: "primary" | "secondary" | null;
+  facet_kind?: "primary" | "secondary" | "gullet" | "gash" | null;
   pass_index?: number | null;
   start_axes: Record<string, number>;
   target_axes: Record<string, number>;
@@ -1423,7 +1531,9 @@ export interface Smc606MotionPlanDTO {
   program_name: string;
   allow_live_hardware: false;
   latch_mode: "single_shot_in20";
-  feed_metric_policy: "per_domain_no_mixed_mm_deg";
+  feed_metric_policy:
+    | "per_domain_no_mixed_mm_deg"
+    | "helical_contact_arc_mm_pvt";
   c0_datum_deg: number;
   unwrapped_flute_c_deg: number[];
   total_segments: number;
@@ -1438,8 +1548,12 @@ export interface GrinderCamSynthesizeRequestDTO {
   tool_recipe?: Record<string, unknown> | null;
   flute_c_angles_deg?: number[] | null;
   c0_datum_deg?: number | null;
+  helix_angle_deg?: number | null;
   wheel_recipe_id?: string | null;
   wheel_wear_mm?: number | null;
+  cycle_mode?: HelicalCycleMode;
+  include_end_gash?: boolean;
+  include_gullet_pass?: boolean;
   rough_stock_mm?: number;
   rough_passes?: number;
   finish_passes?: number;
@@ -1453,6 +1567,7 @@ export interface GrinderCamSynthesizeRequestDTO {
   sync_to_session?: boolean;
   run_sil_verification?: boolean;
   include_smc600_package?: boolean;
+  include_pvt_package?: boolean;
   latch_family?: Smc600LatchFamily;
   allow_live_hardware?: false;
 }
@@ -1461,7 +1576,8 @@ export interface GrinderCamSynthesizeResponseDTO
   extends GrinderCertificationReportDTO {
   gcode_text: string;
   smc606_plan: Smc606MotionPlanDTO;
-  synthesis_params: EndfaceCamParamsDTO;
+  synthesis_params: EndfaceCamParamsDTO | HelicalRegrindParamsDTO;
   smc600_package?: Smc600PackageSummaryDTO | null;
+  pvt_package?: Smc600PvtPackageSummaryDTO | null;
   sil_report?: Record<string, unknown>;
 }

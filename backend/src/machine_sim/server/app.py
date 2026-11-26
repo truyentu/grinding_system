@@ -59,12 +59,16 @@ from machine_sim.builder import (
 )
 from machine_sim.cam import (
     EndfaceCamParams,
+    HelicalCycleMode,
+    HelicalRegrindParams,
     Smc606MotionPlan,
     compile_smc600_basic_package,
+    compile_smc600_pvt_package,
     render_smc600_bench_sil_markdown,
     run_smc600_bench_sil_qualification,
     run_smc606_closed_loop_sil,
     synthesize_endface_cam,
+    synthesize_helical_regrind_cam,
 )
 from machine_sim.cam.smc600_basic_post import LatchFamily
 from machine_sim.certification.grinder_cert_gate import GrinderCertificationReport
@@ -394,6 +398,39 @@ class GrinderCamSynthesizeRequest(BaseModel):
     allow_live_hardware: bool = False
 
 
+class GrinderHelicalSynthesizeRequest(BaseModel):
+    """Request body for `POST /api/machines/{machine_id}/cam/synthesize-helical-regrind` (M13.3)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    program_name: Optional[str] = None
+    tool_recipe_id: Optional[str] = "10mm_4flute_standard"
+    tool_recipe: Optional[Dict[str, Any]] = None
+    flute_c_angles_deg: Optional[List[float]] = None
+    c0_datum_deg: Optional[float] = None
+    helix_angle_deg: Optional[float] = Field(default=None, gt=-85.0, lt=85.0)
+    wheel_recipe_id: Optional[str] = None
+    wheel_wear_mm: Optional[float] = Field(default=None, ge=0.0, le=20.0)
+    cycle_mode: HelicalCycleMode = "helical_od_gash"
+    include_end_gash: bool = True
+    include_gullet_pass: bool = True
+    rough_stock_mm: float = Field(default=0.08, ge=0.0, le=2.0)
+    rough_passes: int = Field(default=1, ge=0, le=25)
+    finish_passes: int = Field(default=1, ge=1, le=15)
+    spark_out_passes: int = Field(default=1, ge=0, le=10)
+    cut_feed_mm_min: float = Field(default=240.0, gt=1.0, le=10000.0)
+    plunge_feed_mm_min: Optional[float] = Field(default=None, gt=1.0, le=5000.0)
+    safe_retract_mm: float = Field(default=14.0, ge=2.0, le=80.0)
+    include_setter_probe: bool = True
+    targets: Optional[Dict[str, Any]] = None
+    max_steps_per_block: int = Field(default=4, ge=1, le=200)
+    sync_to_session: bool = True
+    run_sil_verification: bool = False
+    include_pvt_package: bool = True
+    latch_family: LatchFamily = "channel_20170308"
+    allow_live_hardware: bool = False
+
+
 class Smc600ExportPackageRequest(BaseModel):
     """Request body for `POST /api/machines/{machine_id}/cam/export-smc600-package` (M12.3)."""
 
@@ -413,6 +450,7 @@ class _CachedCertificationArtifacts:
     stl_bytes: bytes
     nc_bytes: bytes = b""
     smc606_bytes: bytes = b""
+    pvt_bytes: bytes = b""
     bas_bytes: bytes = b""
     hmi_recipe_bytes: bytes = b""
     bench_sil_json_bytes: bytes = b""
@@ -420,7 +458,7 @@ class _CachedCertificationArtifacts:
 
 
 class CertificationArtifactCache:
-    """Thread-safe per-machine cache of latest CAM, certification, and SMC600 BASIC/SIL artifacts."""
+    """Thread-safe per-machine cache of latest CAM, certification, and SMC600 BASIC/PVT/SIL artifacts."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -436,6 +474,7 @@ class CertificationArtifactCache:
         stl_bytes: bytes,
         nc_bytes: bytes = b"",
         smc606_bytes: bytes = b"",
+        pvt_bytes: bytes = b"",
         bas_bytes: bytes = b"",
         hmi_recipe_bytes: bytes = b"",
         bench_sil_json_bytes: bytes = b"",
@@ -451,6 +490,7 @@ class CertificationArtifactCache:
                 stl_bytes=stl_bytes,
                 nc_bytes=nc_bytes,
                 smc606_bytes=smc606_bytes,
+                pvt_bytes=pvt_bytes,
                 bas_bytes=bas_bytes,
                 hmi_recipe_bytes=hmi_recipe_bytes,
                 bench_sil_json_bytes=bench_sil_json_bytes,
@@ -1215,6 +1255,7 @@ class GcodeProgramManager:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._programs: Dict[str, Tuple[MachineStepsDocument, List[FrameRecord], str]] = {}
+        self._terminal_checkpoints: Dict[str, Dict[str, Any]] = {}
 
     def set_program(
         self,
@@ -1222,9 +1263,19 @@ class GcodeProgramManager:
         doc: MachineStepsDocument,
         frames: List[FrameRecord],
         program_name: str,
+        *,
+        terminal_checkpoint: Optional[Dict[str, Any]] = None,
     ) -> None:
         with self._lock:
             self._programs[machine_id] = (doc, list(frames), program_name)
+            if terminal_checkpoint is not None:
+                self._terminal_checkpoints[machine_id] = terminal_checkpoint
+            else:
+                self._terminal_checkpoints.pop(machine_id, None)
+
+    def get_terminal_checkpoint(self, machine_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            return self._terminal_checkpoints.get(machine_id)
 
     def get_program(
         self, machine_id: str
@@ -1239,6 +1290,7 @@ class GcodeProgramManager:
     def clear_program(self, machine_id: str) -> None:
         with self._lock:
             self._programs.pop(machine_id, None)
+            self._terminal_checkpoints.pop(machine_id, None)
 
     def reload_from_dir(
         self,
@@ -1457,8 +1509,20 @@ class SimSession:
             else:
                 tooling_cfg = None
 
-            session_manifest = bundle.base_manifest or bundle.manifest
-            session_solids = dict(bundle.base_solids or bundle.solids)
+            has_mounted_bundle_tool = (
+                self.tooling_manager is not None
+                and self.tooling_manager.get_mounted_tool_id(bundle.machine_id) is not None
+            )
+            session_manifest = (
+                bundle.manifest
+                if has_mounted_bundle_tool
+                else (bundle.base_manifest or bundle.manifest)
+            )
+            session_solids = dict(
+                bundle.solids
+                if has_mounted_bundle_tool
+                else (bundle.base_solids or bundle.solids)
+            )
             solver = KinematicTreeSolver(session_manifest)
             collision = CollisionEngine(session_manifest, session_solids)
             sensors = VirtualSensorEngine(session_manifest, solver, session_solids)
@@ -1547,6 +1611,9 @@ class SimSession:
                         start_axes=prog_doc.initial_axes or home_axes_for_manifest(session_manifest),
                     )
                     player.tool_swap_callback = self._maybe_swap_tool_for_frame_unlocked
+                    term_cp = self.program_manager.get_terminal_checkpoint(bundle.machine_id)
+                    if term_cp is not None and prog_frames and (not is_m6):
+                        player._plugin_checkpoints[len(prog_frames) - 1] = term_cp
                 elif bundle.cycle_data is not None:
                     player = TrajectoryPlayer.from_manifest_and_cycle(
                         session_manifest,
@@ -2322,6 +2389,9 @@ class SimSession:
                     self._plc_setter_overtravel_broken = bool(ev.overtravel_exceeded)
 
             armed_for_collision = set(sensor_ids) if arm_probe else set()
+            headless_sil = bool(getattr(self, "_plc_headless_sil_mode", False))
+            if headless_sil and ((not self.spindle_on) or self.is_rapid or arm_probe):
+                self._sync_cut_stock_to_engines_unlocked()
             report = self.collision.check(
                 kin_state,
                 ProcessIOState(
@@ -2362,16 +2432,17 @@ class SimSession:
                         {
                             "spindle_on": self.spindle_on,
                             "is_rapid": self.is_rapid,
+                            "defer_mesh_data": headless_sil,
                             "label": "PLC Live Sync",
                         },
                     )
                     modified = bool(out.modified)
-                if modified:
+                if modified and (not headless_sil):
                     self._sync_cut_stock_to_engines_unlocked()
 
             mesh_bytes = (
                 self.plugin.get_mesh_binary()
-                if (modified and self.plugin is not None)
+                if (modified and self.plugin is not None and (not headless_sil))
                 else None
             )
             total_frames = len(self.player.frames) if self.player is not None else 0
@@ -5118,6 +5189,295 @@ def create_app(
             payload["sil_report"] = sil_rep.model_dump()
         return payload
 
+    @app.post("/api/machines/{machine_id}/cam/synthesize-helical-regrind")
+    async def post_synthesize_grinder_helical_regrind_cam(
+        machine_id: str,
+        body: GrinderHelicalSynthesizeRequest,
+    ) -> Dict[str, Any]:
+        if body.allow_live_hardware:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Live hardware execution is strictly locked off "
+                    "(allow_live_hardware=False required)."
+                ),
+            )
+        bundle = store.get_bundle(machine_id)
+        base_manifest = bundle.base_manifest or bundle.manifest
+        if base_manifest.machine_category != "grinder" or not any(
+            lk.id == "grinding_wheel" for lk in base_manifest.links
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Machine '{bundle.machine_id}' is not a grinder package",
+            )
+
+        cert_like_req = GrinderCertificationRunRequest(
+            program_name=body.program_name,
+            tool_recipe_id=body.tool_recipe_id,
+            tool_recipe=body.tool_recipe,
+            flute_c_angles_deg=body.flute_c_angles_deg,
+            c0_datum_deg=body.c0_datum_deg,
+            wheel_recipe_id=body.wheel_recipe_id,
+            targets=body.targets,
+            datum_mode="raw_wcs",
+            max_steps_per_block=body.max_steps_per_block,
+            sync_to_session=body.sync_to_session,
+            allow_live_hardware=False,
+        )
+        resolved_tool = _resolve_cert_tool_recipe(cert_like_req)
+        if body.helix_angle_deg is not None:
+            resolved_tool = resolved_tool.model_copy(
+                update={"helix_angle_deg": float(body.helix_angle_deg)}
+            )
+
+        resolved_wheel = _resolve_cert_wheel_recipe(body.wheel_recipe_id)
+        if resolved_wheel is not None:
+            if body.wheel_wear_mm is not None:
+                resolved_wheel = resolved_wheel.model_copy(
+                    update={"current_wear_mm": float(body.wheel_wear_mm)}
+                )
+            synced = sync_workspace_wheels_to_store(resolved_wheel_lib_dir, tool_library)
+            synced_wheel_tool_ids_set.update(t.tool_id for t in synced)
+            if body.wheel_wear_mm is not None:
+                w_worn_def = wheel_recipe_to_tool_definition(resolved_wheel)
+                tool_library.upsert_tool(w_worn_def)
+                synced_wheel_tool_ids_set.add(w_worn_def.tool_id)
+
+        try:
+            base_targets = CertificationTargets.from_tool_recipe(resolved_tool).model_dump()
+            if body.targets is not None:
+                for k, v in body.targets.items():
+                    if k == "target_secondary_clearance_deg" or v is not None:
+                        base_targets[k] = v
+            resolved_targets = CertificationTargets.model_validate(base_targets)
+        except (ValidationError, ValueError, TypeError) as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid certification targets: {exc}",
+            ) from exc
+
+        plunge_feed = (
+            float(body.plunge_feed_mm_min)
+            if body.plunge_feed_mm_min is not None
+            else max(25.0, round(0.5 * float(body.cut_feed_mm_min), 3))
+        )
+        hel_params = HelicalRegrindParams(
+            cycle_mode=body.cycle_mode,
+            include_end_gash=body.include_end_gash,
+            include_gullet_pass=body.include_gullet_pass,
+            rough_stock_mm=body.rough_stock_mm,
+            rough_passes=body.rough_passes,
+            finish_passes=body.finish_passes,
+            spark_out_passes=body.spark_out_passes,
+            cut_feed_mm_min=body.cut_feed_mm_min,
+            plunge_feed_mm_min=plunge_feed,
+            safe_retract_mm=body.safe_retract_mm,
+            include_setter_probe=body.include_setter_probe,
+        )
+        resolved_prog_name = (
+            (body.program_name or "").strip()
+            or f"m13_{body.cycle_mode}_{bundle.machine_id}_{resolved_tool.recipe_id}.nc"
+        )
+
+        def _exec_helical_synthesize() -> Tuple[
+            Any,
+            Any,
+            LinkSolid,
+            Optional[ToolDefinition],
+            Optional[Any],
+            Optional[Any],
+        ]:
+            syn_res = synthesize_helical_regrind_cam(
+                base_manifest,
+                resolved_tool,
+                wheel_recipe=resolved_wheel,
+                params=hel_params,
+                targets=resolved_targets,
+                machine_dir=bundle.machine_dir,
+                program_name=resolved_prog_name,
+                max_steps_per_block=body.max_steps_per_block,
+                output_dir=None,
+                wheel_library_dir=resolved_wheel_lib_dir,
+            )
+            wp_solid = build_workpiece_blank_solid(
+                diameter_mm=resolved_tool.effective_diameter_mm,
+                length_mm=resolved_tool.effective_length_mm,
+                stickout_mm=resolved_tool.effective_stickout_mm,
+            )
+            wheel_def_opt = (
+                wheel_recipe_to_tool_definition(resolved_wheel)
+                if resolved_wheel is not None
+                else None
+            )
+            active_wheel_solid = (
+                build_tool_link_solid(wheel_def_opt)
+                if wheel_def_opt is not None
+                else (bundle.base_solids or bundle.solids).get("grinding_wheel")
+            )
+            compile_res_obj, _ = compile_gcode_to_frames(
+                syn_res.gcode_text,
+                base_manifest,
+                program_name=resolved_prog_name,
+                touch_off_workpiece_tip=False,
+                max_steps_per_block=body.max_steps_per_block,
+                tool_solid=active_wheel_solid,
+                workpiece_solid=wp_solid,
+            )
+            sil_rep = (
+                run_smc606_closed_loop_sil(
+                    syn_res.smc606_plan,
+                    base_manifest,
+                    tool_recipe=syn_res.certification_report.tool_recipe,
+                    wheel_recipe=resolved_wheel,
+                    targets=syn_res.certification_report.targets,
+                    host="127.0.0.1",
+                    allow_live_hardware=False,
+                    machine_dir=bundle.machine_dir,
+                )
+                if body.run_sil_verification
+                else None
+            )
+            pvt_pkg_opt: Optional[Any] = None
+            if (
+                body.include_pvt_package
+                and syn_res.certification_report.verdict == "PASS"
+                and syn_res.certification_report.smc604_606_release_authorized
+            ):
+                pvt_pkg_opt = compile_smc600_pvt_package(
+                    syn_res.smc606_plan,
+                    syn_res.certification_report,
+                    latch_family=body.latch_family,
+                    allow_live_hardware=False,
+                )
+            return (
+                syn_res,
+                compile_res_obj,
+                wp_solid,
+                wheel_def_opt,
+                sil_rep,
+                pvt_pkg_opt,
+            )
+
+        try:
+            (
+                syn_res,
+                compile_res,
+                wp_solid,
+                wheel_def_opt,
+                sil_rep,
+                pvt_pkg_opt,
+            ) = await asyncio.to_thread(_exec_helical_synthesize)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        report = syn_res.certification_report
+        cert_artifact_cache.put(
+            bundle.machine_id,
+            program_name=resolved_prog_name,
+            json_bytes=report.model_dump_json(indent=2).encode("utf-8"),
+            markdown_bytes=syn_res.markdown_report.encode("utf-8"),
+            stl_bytes=syn_res.stl_bytes,
+            nc_bytes=syn_res.gcode_text.encode("utf-8"),
+            smc606_bytes=syn_res.smc606_plan.model_dump_json(indent=2).encode("utf-8"),
+            pvt_bytes=pvt_pkg_opt.pvt_json_text.encode("utf-8") if pvt_pkg_opt is not None else b"",
+            bas_bytes=pvt_pkg_opt.basic_source.encode("utf-8") if pvt_pkg_opt is not None else b"",
+        )
+
+        if body.sync_to_session:
+            bundle.workpiece_solid = wp_solid
+            bundle.glb_cache.pop(WORKPIECE_ID, None)
+            if wheel_def_opt is not None:
+                tooling_manager.mount_tool_on_bundle(
+                    bundle.machine_id,
+                    tool_id=wheel_def_opt.tool_id,
+                    target_link_id="grinding_wheel",
+                )
+
+            term_cp: Optional[Dict[str, Any]] = None
+            if syn_res.frames:
+                last_idx_f = len(syn_res.frames) - 1
+                last_rec_f = syn_res.frames[last_idx_f]
+                last_kin_f = (
+                    last_rec_f.kin_state
+                    if last_rec_f.kin_state is not None
+                    else KinematicTreeSolver(base_manifest).solve(
+                        last_rec_f.axes, enforce_limits=False
+                    )
+                )
+                term_cp = {
+                    "plugin": syn_res.plugin.capture_checkpoint(),
+                    "last_work_to_tool": last_kin_f.work_to_tool.copy(),
+                    "last_plugin_frame_index": last_idx_f,
+                }
+
+            program_manager.set_program(
+                bundle.machine_id,
+                compile_res.msteps_doc,
+                syn_res.frames,
+                resolved_prog_name,
+                terminal_checkpoint=term_cp,
+            )
+
+            fallback_probe: Optional[ProbeTriggerEvent] = None
+            if report.datum_summary.probe_events:
+                pe0 = report.datum_summary.probe_events[-1]
+                fallback_probe = ProbeTriggerEvent(
+                    sensor_id=str(pe0.get("sensor_id", "LTC0_TOOL_SETTER")),
+                    plc_input=str(pe0.get("plc_input", "IN20")),
+                    fraction_t=float(pe0.get("fraction_t", 0.5)),
+                    latched_axes={
+                        str(k): float(v)
+                        for k, v in dict(pe0.get("latched_axes", {})).items()
+                    },
+                    overtravel_mm=float(pe0.get("overtravel_mm", 0.0)),
+                    overtravel_exceeded=bool(pe0.get("overtravel_exceeded", False)),
+                    fault_code=pe0.get("fault_code"),
+                    bisection_iterations=int(pe0.get("bisection_iterations", 14)),
+                )
+
+            sessions = session_registry.sessions_for_machine(bundle.machine_id)
+            bcast_frame: Optional[Dict[str, Any]] = None
+            bcast_mesh: Optional[bytes] = None
+            for idx_s, sess in enumerate(sessions):
+                s_frame, s_mesh = await asyncio.to_thread(
+                    sess.sync_certified_run,
+                    frames=syn_res.frames,
+                    cert_plugin=syn_res.plugin,
+                    tool_recipe=report.tool_recipe,
+                    wheel_def=wheel_def_opt,
+                    workpiece_solid=wp_solid,
+                    program_name=resolved_prog_name,
+                    verdict=report.verdict,
+                    initial_axes=compile_res.msteps_doc.initial_axes or None,
+                    fallback_latch=fallback_probe,
+                )
+                if idx_s == 0:
+                    bcast_frame = s_frame
+                    bcast_mesh = s_mesh
+
+            if bcast_frame is not None:
+                await sim_subscribers.broadcast(
+                    bundle.machine_id,
+                    bcast_frame,
+                    bcast_mesh,
+                    throttle_mesh=False,
+                )
+
+        payload = report.model_dump()
+        payload["gcode_text"] = syn_res.gcode_text
+        payload["smc606_plan"] = syn_res.smc606_plan.model_dump()
+        payload["synthesis_params"] = syn_res.params.model_dump()
+        payload["compile_result"] = compile_res.model_dump()
+        payload["pvt_package"] = (
+            pvt_pkg_opt.to_summary_dict() if pvt_pkg_opt is not None else None
+        )
+        if sil_rep is not None:
+            payload["sil_report"] = sil_rep.model_dump()
+        return payload
+
     @app.post("/api/machines/{machine_id}/cam/export-smc600-package")
     async def post_export_smc600_package(
         machine_id: str,
@@ -5259,6 +5619,8 @@ def create_app(
             "nc",
             "gcode",
             "smc606",
+            "pvt",
+            "pvt_json",
             "bas",
             "basic",
             "hmi_recipe",
@@ -5270,7 +5632,7 @@ def create_app(
                 status_code=400,
                 detail=(
                     f"Unsupported artifact_kind '{artifact_kind}'. "
-                    "Expected nc, smc606, bas, hmi_recipe, bench_sil_json, bench_sil_md, json, markdown, or stl."
+                    "Expected nc, smc606, pvt, bas, hmi_recipe, bench_sil_json, bench_sil_md, json, markdown, or stl."
                 ),
             )
         cached = cert_artifact_cache.get(bundle.machine_id)
@@ -5316,6 +5678,19 @@ def create_app(
                 media_type="application/json",
                 headers={
                     "Content-Disposition": f'attachment; filename="{cached.program_stem}.smc606.json"'
+                },
+            )
+        if kind in ("pvt", "pvt_json"):
+            if not cached.pvt_bytes:
+                raise HTTPException(
+                    status_code=404,
+                    detail="SMC600 PVT knot table (.pvt.json) unavailable (requires certified PASS helical run).",
+                )
+            return Response(
+                content=cached.pvt_bytes,
+                media_type="application/json",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{cached.program_stem}.pvt.json"'
                 },
             )
         if kind in ("bas", "basic"):

@@ -1364,6 +1364,7 @@ class HeadlessBatchRunner:
         io_cache: Dict[Tuple[bool, bool, FrozenSet[str]], Tuple[ProcessIOState, Set[str]]] = {}
         frame_io_states: List[ProcessIOState] = []
         frame_armed_ids: List[Set[str]] = []
+
         for idx, rec in enumerate(self.frames):
             latched_info = latched_segments.get(rec.segment_index)
             if latched_info is not None and idx >= latched_info[0]:
@@ -1632,6 +1633,12 @@ class HeadlessBatchRunner:
             min_clearance_mm=global_min_clearance,
         )
 
+        has_seq_batch = (
+            self.process_plugin is not None
+            and hasattr(self.process_plugin, "step_process_sequence")
+        )
+        pending_cut_poses: List[np.ndarray] = []
+
         for idx, rec in enumerate(self.frames):
             evs = frame_events[idx]
             if not evs:
@@ -1686,48 +1693,79 @@ class HeadlessBatchRunner:
                 else:
                     t_curr = eye4
 
-                # Coalesce pure-translation sub-frames within the same straight G1 segment
-                # (for convex wedges, Union_s Hull(T_s, T_{s+1}) == Hull(T_0, T_m) identically).
-                coalesce_with_next = False
-                if (
-                    has_wt
-                    and rec.spindle_on
-                    and (not rec.is_rapid)
-                    and (idx + 1) < n_frames
-                ):
-                    nxt = self.frames[idx + 1]
-                    if (
-                        nxt.segment_index == rec.segment_index
-                        and nxt.spindle_on
-                        and (not nxt.is_rapid)
-                    ):
-                        t_next = (
-                            _invert_orthonormal(mount_poses_batch["workpiece"][idx + 1])
-                            @ mount_poses_batch["active_tool"][idx + 1]
-                        )
-                        if (
-                            float(np.max(np.abs(t_curr[:3, :3] - last_work_to_tool[:3, :3]))) <= 1e-7
-                            and float(np.max(np.abs(t_next[:3, :3] - t_curr[:3, :3]))) <= 1e-7
-                        ):
-                            v1 = t_curr[:3, 3] - last_work_to_tool[:3, 3]
-                            v2 = t_next[:3, 3] - t_curr[:3, 3]
-                            n1 = float(np.linalg.norm(v1))
-                            n2 = float(np.linalg.norm(v2))
-                            if n1 <= 1e-9 or n2 <= 1e-9 or float(np.dot(v1, v2)) >= 0.999999 * n1 * n2:
-                                coalesce_with_next = True
-
-                if not coalesce_with_next:
-                    rec.process_output = self.process_plugin.step_process(
-                        last_work_to_tool,
-                        t_curr,
-                        {
-                            "spindle_on": rec.spindle_on,
-                            "is_rapid": rec.is_rapid,
-                            "frame_index": idx,
-                            "label": rec.label,
-                        },
-                    )
+                if has_seq_batch and rec.spindle_on and (not rec.is_rapid):
+                    if not pending_cut_poses:
+                        pending_cut_poses.append(last_work_to_tool)
+                    pending_cut_poses.append(t_curr)
                     last_work_to_tool = t_curr
+
+                    flush_now = (
+                        (idx + 1) >= n_frames
+                        or (not self.frames[idx + 1].spindle_on)
+                        or self.frames[idx + 1].is_rapid
+                        or len(pending_cut_poses) >= 16
+                    )
+                    if flush_now:
+                        rec.process_output = self.process_plugin.step_process_sequence(  # type: ignore[attr-defined]
+                            pending_cut_poses,
+                            {
+                                "spindle_on": True,
+                                "is_rapid": False,
+                                "defer_mesh_data": True,
+                                "frame_index": idx,
+                                "label": rec.label,
+                            },
+                        )
+                        pending_cut_poses = []
+                else:
+                    # Coalesce pure-translation sub-frames within the same straight G1 segment
+                    # (for convex wedges, Union_s Hull(T_s, T_{s+1}) == Hull(T_0, T_m) identically).
+                    coalesce_with_next = False
+                    if (
+                        has_wt
+                        and rec.spindle_on
+                        and (not rec.is_rapid)
+                        and (idx + 1) < n_frames
+                    ):
+                        nxt = self.frames[idx + 1]
+                        if (
+                            nxt.segment_index == rec.segment_index
+                            and nxt.spindle_on
+                            and (not nxt.is_rapid)
+                        ):
+                            t_next = (
+                                _invert_orthonormal(mount_poses_batch["workpiece"][idx + 1])
+                                @ mount_poses_batch["active_tool"][idx + 1]
+                            )
+                            if (
+                                float(np.max(np.abs(t_curr[:3, :3] - last_work_to_tool[:3, :3])))
+                                <= 1e-7
+                                and float(np.max(np.abs(t_next[:3, :3] - t_curr[:3, :3]))) <= 1e-7
+                            ):
+                                v1 = t_curr[:3, 3] - last_work_to_tool[:3, 3]
+                                v2 = t_next[:3, 3] - t_curr[:3, 3]
+                                n1 = float(np.linalg.norm(v1))
+                                n2 = float(np.linalg.norm(v2))
+                                if (
+                                    n1 <= 1e-9
+                                    or n2 <= 1e-9
+                                    or float(np.dot(v1, v2)) >= 0.999999 * n1 * n2
+                                ):
+                                    coalesce_with_next = True
+
+                    if not coalesce_with_next:
+                        rec.process_output = self.process_plugin.step_process(
+                            last_work_to_tool,
+                            t_curr,
+                            {
+                                "spindle_on": rec.spindle_on,
+                                "is_rapid": rec.is_rapid,
+                                "defer_mesh_data": True,
+                                "frame_index": idx,
+                                "label": rec.label,
+                            },
+                        )
+                        last_work_to_tool = t_curr
 
         removed_vol = 0.0
         remaining_vol: Optional[float] = None

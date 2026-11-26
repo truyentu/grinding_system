@@ -84,6 +84,10 @@ _AXIS_FIRST_ARG_CALLS = frozenset(
         "smcresetlatchflag",
         "smcgetlatchflag",
         "smcgetlatchvalueunit",
+        "smcpvttableunit",
+        "smcptstableunit",
+        "smcpvtstableunit",
+        "smcptttableunit",
     }
 )
 # Calls whose second argument is `axis` (`channel, axis, ...`)

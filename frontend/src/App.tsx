@@ -24,6 +24,7 @@ import type {
   ManifestMutationResponseDTO,
   MetrologyQueryDTO,
   MetrologyReportDTO,
+  MetrologySliceMode,
   ShellVisibilityMode,
   SimStateFrame,
   StudioMode,
@@ -35,7 +36,10 @@ import type {
   WsSimCommand,
 } from "./types/sim.ts";
 import { SHELL_VISIBILITY_MODES } from "./types/sim.ts";
-import { fluteResultToMetrologyReport } from "./utils/certificationHelpers.ts";
+import {
+  fluteResultToMetrologyReport,
+  radialFluteResultToMetrologyReport,
+} from "./utils/certificationHelpers.ts";
 import {
   buildCollisionAlertMessage,
   buildErrorMessage,
@@ -123,6 +127,9 @@ export const App: React.FC = () => {
   const [hasSynthesizedCam, setHasSynthesizedCam] = useState<boolean>(false);
   const [selectedCertFluteIndex, setSelectedCertFluteIndex] =
     useState<number>(1);
+  const [selectedSliceMode, setSelectedSliceMode] =
+    useState<MetrologySliceMode>("endface");
+  const [selectedRadialZIndex, setSelectedRadialZIndex] = useState<number>(0);
   const [certifyingCam, setCertifyingCam] = useState<boolean>(false);
   const [synthesizingCam, setSynthesizingCam] = useState<boolean>(false);
   const quickCertifyTriggerRef = useRef<(() => Promise<void>) | null>(null);
@@ -912,6 +919,8 @@ export const App: React.FC = () => {
         const synResp = (await res.json()) as GrinderCamSynthesizeResponseDTO;
         setCertificationReport(synResp);
         setHasSynthesizedCam(true);
+        setSelectedSliceMode("endface");
+        setSelectedRadialZIndex(0);
         const firstFlute = synResp.flute_results[0] ?? null;
         setSelectedCertFluteIndex(firstFlute?.flute_index ?? 1);
         if (firstFlute) {
@@ -947,6 +956,107 @@ export const App: React.FC = () => {
     [emitHostError, sendWsCommand],
   );
 
+  const handleSynthesizeHelicalCam = useCallback(
+    async (
+      req: GrinderCamSynthesizeRequestDTO,
+    ): Promise<GrinderCamSynthesizeResponseDTO | null> => {
+      const targetMachineId =
+        manifestRef.current?.machine_id ?? selectedMachineIdRef.current;
+      if (!targetMachineId) return null;
+
+      if (playingRef.current) {
+        playingRef.current = false;
+        setPlaying(false);
+        sendWsCommand({ cmd: "pause" });
+      }
+
+      setSynthesizingCam(true);
+      setErrorBanner(null);
+      try {
+        const res = await fetch(
+          `/api/machines/${encodeURIComponent(targetMachineId)}/cam/synthesize-helical-regrind`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              ...req,
+              sync_to_session: true,
+              allow_live_hardware: false,
+            }),
+          },
+        );
+        if (!res.ok) {
+          let detail = `HTTP ${res.status}`;
+          try {
+            const parsedErr = (await res.json()) as { detail?: unknown };
+            if (typeof parsedErr.detail === "string") {
+              detail = parsedErr.detail;
+            }
+          } catch {
+            // keep status fallback
+          }
+          emitHostError("HELICAL_CAM_SYNTHESIS_FAILED", detail);
+          return null;
+        }
+
+        const synResp = (await res.json()) as GrinderCamSynthesizeResponseDTO;
+        setCertificationReport(synResp);
+        setHasSynthesizedCam(true);
+
+        const radialSlices = synResp.radial_slice_results ?? [];
+        if (radialSlices.length > 0 && synResp.flute_results.length === 0) {
+          setSelectedSliceMode("radial_od");
+          setSelectedRadialZIndex(0);
+          const firstRFlute = radialSlices[0].flute_results[0] ?? null;
+          setSelectedCertFluteIndex(firstRFlute?.flute_index ?? 1);
+          if (firstRFlute) {
+            setMetrologyReport(
+              radialFluteResultToMetrologyReport(
+                radialSlices[0],
+                firstRFlute,
+                synResp.subtractive_summary,
+              ),
+            );
+          }
+        } else {
+          setSelectedSliceMode("endface");
+          setSelectedRadialZIndex(0);
+          const firstFlute = synResp.flute_results[0] ?? null;
+          setSelectedCertFluteIndex(firstFlute?.flute_index ?? 1);
+          if (firstFlute) {
+            setMetrologyReport(
+              fluteResultToMetrologyReport(
+                firstFlute,
+                synResp.subtractive_summary,
+              ),
+            );
+          }
+        }
+        setMetrologyInspecting(false);
+
+        if (synResp.active_wheel_tool_id) {
+          void fetch(
+            `/api/machines/${encodeURIComponent(targetMachineId)}`,
+          ).then(async (mRes) => {
+            if (!mRes.ok) return;
+            const dto = (await mRes.json()) as MachineManifestDTO;
+            if (selectedMachineIdRef.current === dto.machine_id) {
+              setManifest(dto);
+            }
+          });
+        }
+        return synResp;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        emitHostError("HELICAL_CAM_SYNTHESIS_ERROR", msg);
+        return null;
+      } finally {
+        setSynthesizingCam(false);
+      }
+    },
+    [emitHostError, sendWsCommand],
+  );
+
   const handleCertifyActiveCam = useCallback(() => {
     if (quickCertifyTriggerRef.current) {
       void quickCertifyTriggerRef.current();
@@ -965,6 +1075,24 @@ export const App: React.FC = () => {
     (fluteIndex: number) => {
       setSelectedCertFluteIndex(fluteIndex);
       if (!certificationReport) return;
+      if (selectedSliceMode === "radial_od") {
+        const rsList = certificationReport.radial_slice_results ?? [];
+        const activeRs =
+          rsList[Math.max(0, Math.min(rsList.length - 1, selectedRadialZIndex))];
+        const matchedR = activeRs?.flute_results.find(
+          (f) => f.flute_index === fluteIndex,
+        );
+        if (activeRs && matchedR) {
+          setMetrologyReport(
+            radialFluteResultToMetrologyReport(
+              activeRs,
+              matchedR,
+              certificationReport.subtractive_summary,
+            ),
+          );
+          return;
+        }
+      }
       const matched = certificationReport.flute_results.find(
         (f) => f.flute_index === fluteIndex,
       );
@@ -977,7 +1105,47 @@ export const App: React.FC = () => {
         );
       }
     },
-    [certificationReport],
+    [certificationReport, selectedRadialZIndex, selectedSliceMode],
+  );
+
+  const handleSelectSliceMode = useCallback(
+    (mode: MetrologySliceMode, radialZIndex = 0) => {
+      setSelectedSliceMode(mode);
+      setSelectedRadialZIndex(radialZIndex);
+      if (!certificationReport) return;
+      if (mode === "radial_od") {
+        const rsList = certificationReport.radial_slice_results ?? [];
+        const activeRs =
+          rsList[Math.max(0, Math.min(rsList.length - 1, radialZIndex))];
+        const matchedR =
+          activeRs?.flute_results.find(
+            (f) => f.flute_index === selectedCertFluteIndex,
+          ) ?? activeRs?.flute_results[0];
+        if (activeRs && matchedR) {
+          setMetrologyReport(
+            radialFluteResultToMetrologyReport(
+              activeRs,
+              matchedR,
+              certificationReport.subtractive_summary,
+            ),
+          );
+        }
+      } else {
+        const matched =
+          certificationReport.flute_results.find(
+            (f) => f.flute_index === selectedCertFluteIndex,
+          ) ?? certificationReport.flute_results[0];
+        if (matched) {
+          setMetrologyReport(
+            fluteResultToMetrologyReport(
+              matched,
+              certificationReport.subtractive_summary,
+            ),
+          );
+        }
+      }
+    },
+    [certificationReport, selectedCertFluteIndex],
   );
 
   const handleTogglePlay = useCallback(() => {
@@ -1934,6 +2102,7 @@ export const App: React.FC = () => {
                 synthesizing={synthesizingCam}
                 onRunCertification={handleRunCertification}
                 onSynthesizeCam={handleSynthesizeCam}
+                onSynthesizeHelicalCam={handleSynthesizeHelicalCam}
                 onRegisterQuickCertify={handleRegisterQuickCertify}
               />
             )}
@@ -2062,9 +2231,12 @@ export const App: React.FC = () => {
               certificationReport={certificationReport}
               hasSynthesizedCam={hasSynthesizedCam}
               selectedFluteIndex={selectedCertFluteIndex}
+              selectedSliceMode={selectedSliceMode}
+              selectedRadialZIndex={selectedRadialZIndex}
               certifying={certifyingCam}
               onCertifyActiveCam={handleCertifyActiveCam}
               onSelectCertificationFlute={handleSelectCertificationFlute}
+              onSelectSliceMode={handleSelectSliceMode}
             />
           )}
 

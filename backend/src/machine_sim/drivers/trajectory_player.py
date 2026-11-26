@@ -686,6 +686,31 @@ class TrajectoryPlayer:
         )
         self.plugin_replay_epoch += 1
 
+        if index in self._plugin_checkpoints:
+            self._rewind_latches_after(index)
+            self._restore_checkpoint(index)
+            if self.tool_swap_callback is not None:
+                self.tool_swap_callback(self.frames[index])
+            rec = self._evaluate_single_step(index, run_plugin=False)
+            self._last_plugin_frame_index = index
+            if rec.kin_state is not None:
+                self._last_work_to_tool = rec.kin_state.work_to_tool
+            stock_after_id = (
+                id(getattr(self.process_plugin, "stock_manifold", None))
+                if hasattr(self.process_plugin, "stock_manifold")
+                else None
+            )
+            if stock_before_id != stock_after_id and hasattr(self.process_plugin, "get_mesh_data"):
+                rec.process_output = ProcessStepOutput(
+                    modified=True,
+                    removed_volume_mm3=float(getattr(self.process_plugin, "removed_volume_mm3", 0.0)),
+                    remaining_volume_mm3=float(getattr(self.process_plugin, "remaining_volume_mm3", 0.0)),
+                    mesh_version=int(getattr(self.process_plugin, "mesh_version", 1)),
+                    mesh_data=self.process_plugin.get_mesh_data(),  # type: ignore[attr-defined]
+                    metrics={"restored_checkpoint": index},
+                )
+            return rec
+
         cp_idx = max(k for k in self._plugin_checkpoints if k < index)
         self._restore_checkpoint(cp_idx)
 

@@ -26,7 +26,9 @@ from machine_sim.cam.endface_synthesizer import ControllerFamily, Smc606MotionPl
 from machine_sim.certification.grinder_cert_gate import (
     CertificationTargets,
     FluteCertificationResult,
+    RadialSliceCertificationSummary,
     _infer_workhead_reference_azimuth_deg,
+    evaluate_radial_slices_for_plugin,
 )
 from machine_sim.certification.workspace_catalog import (
     GrinderToolRecipe,
@@ -80,6 +82,8 @@ class Smc606SilVerificationReport(BaseModel):
     returned_to_home: bool = False
     all_flutes_pass: bool = False
     flute_results: List[FluteCertificationResult] = Field(default_factory=list)
+    all_radial_slices_pass: bool = True
+    radial_slice_results: List[RadialSliceCertificationSummary] = Field(default_factory=list)
     final_axes: Dict[str, float] = Field(default_factory=dict)
     failure_reasons: List[str] = Field(default_factory=list)
 
@@ -191,6 +195,7 @@ def run_smc606_closed_loop_sil(
         store.register_manifest(manifest, persist=False, machine_dir_override=resolved_m_dir)
 
     session = SimSession(store)
+    session._plc_headless_sil_mode = True  # type: ignore[attr-defined]
     session.load_machine(manifest.machine_id)
 
     wp_solid = build_workpiece_blank_solid(
@@ -296,7 +301,11 @@ def run_smc606_closed_loop_sil(
             elif seg.is_rapid:
                 n_sub = 1 if seg.motion_domain == "stationary" else max(1, int(steps_per_rapid_segment))
             else:
-                n_sub = max(1, int(steps_per_cut_segment))
+                n_sub = max(
+                    1,
+                    int(steps_per_cut_segment),
+                    int(math.ceil(float(seg.rotary_span_deg) / 2.0)),
+                )
 
             seg_origin = dict(curr_actual_axes)
             seg_target = {
@@ -407,7 +416,11 @@ def run_smc606_closed_loop_sil(
         targets if targets is not None else CertificationTargets.from_tool_recipe(tool_recipe)
     )
     solver = KinematicTreeSolver(manifest)
-    c_cmd_list = plan.unwrapped_flute_c_deg or tool_recipe.commanded_flute_c_angles_deg
+    c_cmd_list = (
+        list(resolved_targets.endface_flute_c_deg)
+        if resolved_targets.endface_flute_c_deg
+        else (plan.unwrapped_flute_c_deg or tool_recipe.commanded_flute_c_angles_deg)
+    )
     c_joint_sign = 1.0
     if "C" in manifest.axis_mapping:
         try:
@@ -428,71 +441,91 @@ def run_smc606_closed_loop_sil(
     )
 
     flute_results: List[FluteCertificationResult] = []
-    for idx_f, c_cmd in enumerate(c_cmd_list, start=1):
-        phi_deg = round((phi_wh_ref - c_joint_sign * float(c_cmd)) % 360.0, 5)
-        met = post_plugin.inspect_result(
-            {
+    if resolved_targets.check_endface_metrology:
+        ef_u_max = (
+            round(2.15 * float(resolved_targets.target_land_width_mm), 4)
+            if resolved_targets.check_radial_metrology
+            else None
+        )
+        for idx_f, c_cmd in enumerate(c_cmd_list, start=1):
+            phi_deg = round((phi_wh_ref - c_joint_sign * float(c_cmd)) % 360.0, 5)
+            ef_q: Dict[str, Any] = {
                 "radius_mm": slice_r,
                 "flute_angle_deg": phi_deg,
                 "min_land_width_mm": resolved_targets.min_land_width_mm,
                 "max_apex_drop_mm": resolved_targets.max_apex_drop_mm,
             }
-        )
-        m_prim = met.get("primary_clearance_deg")
-        m_sec = met.get("secondary_clearance_deg")
-        m_land = float(met.get("land_width_mm", 0.0))
-        undercut = bool(met.get("undercut_detected", False))
-        u_reasons = [str(r) for r in met.get("undercut_reasons", [])]
+            if ef_u_max is not None:
+                ef_q["u_max"] = ef_u_max
+            met = post_plugin.inspect_result(ef_q)
+            m_prim = met.get("primary_clearance_deg")
+            m_sec = met.get("secondary_clearance_deg")
+            m_land = float(met.get("land_width_mm", 0.0))
+            undercut = bool(met.get("undercut_detected", False))
+            u_reasons = [str(r) for r in met.get("undercut_reasons", [])]
 
-        prim_err = (
-            round(float(m_prim) - float(resolved_targets.target_primary_clearance_deg), 4)
-            if m_prim is not None
-            else None
-        )
-        prim_ok = prim_err is not None and abs(prim_err) <= float(resolved_targets.primary_tol_deg)
-
-        if resolved_targets.target_secondary_clearance_deg is None:
-            sec_err = None
-            sec_ok = True
-            land_err = round(m_land - float(resolved_targets.target_land_width_mm), 5)
-            land_ok = m_land >= max(
-                float(resolved_targets.min_land_width_mm),
-                float(resolved_targets.target_land_width_mm) - float(resolved_targets.land_tol_mm),
-            )
-        else:
-            sec_err = (
-                round(float(m_sec) - float(resolved_targets.target_secondary_clearance_deg), 4)
-                if m_sec is not None
+            prim_err = (
+                round(float(m_prim) - float(resolved_targets.target_primary_clearance_deg), 4)
+                if m_prim is not None
                 else None
             )
-            sec_ok = (
-                sec_err is not None and abs(sec_err) <= float(resolved_targets.secondary_tol_deg)
+            prim_ok = (
+                prim_err is not None and abs(prim_err) <= float(resolved_targets.primary_tol_deg)
             )
-            land_err = round(m_land - float(resolved_targets.target_land_width_mm), 5)
-            land_ok = abs(land_err) <= float(resolved_targets.land_tol_mm)
 
-        fl_pass = bool(prim_ok and sec_ok and land_ok and (not undercut))
-        flute_results.append(
-            FluteCertificationResult(
-                flute_index=idx_f,
-                commanded_c_deg=round(float(c_cmd), 5),
-                slice_azimuth_deg=phi_deg,
-                measured_primary_deg=round(float(m_prim), 4) if m_prim is not None else None,
-                primary_error_deg=prim_err,
-                primary_pass=prim_ok,
-                measured_secondary_deg=round(float(m_sec), 4) if m_sec is not None else None,
-                secondary_error_deg=sec_err,
-                secondary_pass=sec_ok,
-                measured_land_width_mm=round(m_land, 5),
-                land_error_mm=land_err,
-                land_pass=land_ok,
-                undercut_detected=undercut,
-                undercut_reasons=u_reasons,
-                facets=list(met.get("facets", [])),
-                profile_2d=list(met.get("profile_2d", [])),
-                slice_plane=dict(met.get("slice_plane", {})),
-                flute_pass=fl_pass,
+            if resolved_targets.target_secondary_clearance_deg is None:
+                sec_err = None
+                sec_ok = True
+                land_err = round(m_land - float(resolved_targets.target_land_width_mm), 5)
+                land_ok = m_land >= max(
+                    float(resolved_targets.min_land_width_mm),
+                    float(resolved_targets.target_land_width_mm)
+                    - float(resolved_targets.land_tol_mm),
+                )
+            else:
+                sec_err = (
+                    round(float(m_sec) - float(resolved_targets.target_secondary_clearance_deg), 4)
+                    if m_sec is not None
+                    else None
+                )
+                sec_ok = (
+                    sec_err is not None
+                    and abs(sec_err) <= float(resolved_targets.secondary_tol_deg)
+                )
+                land_err = round(m_land - float(resolved_targets.target_land_width_mm), 5)
+                land_ok = abs(land_err) <= float(resolved_targets.land_tol_mm)
+
+            fl_pass = bool(prim_ok and sec_ok and land_ok and (not undercut))
+            flute_results.append(
+                FluteCertificationResult(
+                    flute_index=idx_f,
+                    commanded_c_deg=round(float(c_cmd), 5),
+                    slice_azimuth_deg=phi_deg,
+                    measured_primary_deg=round(float(m_prim), 4) if m_prim is not None else None,
+                    primary_error_deg=prim_err,
+                    primary_pass=prim_ok,
+                    measured_secondary_deg=round(float(m_sec), 4) if m_sec is not None else None,
+                    secondary_error_deg=sec_err,
+                    secondary_pass=sec_ok,
+                    measured_land_width_mm=round(m_land, 5),
+                    land_error_mm=land_err,
+                    land_pass=land_ok,
+                    undercut_detected=undercut,
+                    undercut_reasons=u_reasons,
+                    facets=list(met.get("facets", [])),
+                    profile_2d=list(met.get("profile_2d", [])),
+                    slice_plane=dict(met.get("slice_plane", {})),
+                    flute_pass=fl_pass,
+                )
             )
+
+    radial_slice_results: List[RadialSliceCertificationSummary] = []
+    if resolved_targets.check_radial_metrology:
+        radial_slice_results = evaluate_radial_slices_for_plugin(
+            post_plugin,
+            manifest,
+            tool_recipe,
+            resolved_targets,
         )
 
     final_axes = {k: round(float(v), 5) for k, v in session.axes.items()}
@@ -501,8 +534,21 @@ def run_smc606_closed_loop_sil(
         for ax in ("X", "Y", "Z")
         if ax in manifest.axis_mapping
     )
-    all_flutes_ok = len(flute_results) == tool_recipe.num_flutes and all(
-        f.flute_pass for f in flute_results
+    all_flutes_ok = (
+        (
+            len(flute_results) == tool_recipe.num_flutes
+            and all(f.flute_pass for f in flute_results)
+        )
+        if resolved_targets.check_endface_metrology
+        else True
+    )
+    all_radial_ok = (
+        (
+            len(radial_slice_results) > 0
+            and all(rs.slice_pass for rs in radial_slice_results)
+        )
+        if resolved_targets.check_radial_metrology
+        else True
     )
 
     failure_reasons: List[str] = []
@@ -526,6 +572,10 @@ def run_smc606_closed_loop_sil(
         failure_reasons.append(f"Cycle did not return linear axes to home: {final_axes}")
     if not all_flutes_ok:
         failure_reasons.append("One or more flutes failed post-SIL 2D slice metrology.")
+    if not all_radial_ok:
+        failure_reasons.append(
+            "One or more axial heights failed post-SIL transverse radial 2D slice metrology."
+        )
 
     sil_pass = len(failure_reasons) == 0
     return Smc606SilVerificationReport(
@@ -553,6 +603,8 @@ def run_smc606_closed_loop_sil(
         returned_to_home=returned_to_home,
         all_flutes_pass=all_flutes_ok,
         flute_results=flute_results,
+        all_radial_slices_pass=all_radial_ok,
+        radial_slice_results=radial_slice_results,
         final_axes=final_axes,
         failure_reasons=failure_reasons,
     )

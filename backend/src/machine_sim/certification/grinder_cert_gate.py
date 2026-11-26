@@ -73,6 +73,8 @@ class CertificationTargets(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
+    check_endface_metrology: bool = True
+    endface_flute_c_deg: Optional[List[float]] = None
     target_primary_clearance_deg: float = Field(default=8.0, gt=0.0, lt=60.0)
     primary_tol_deg: float = Field(default=0.5, gt=0.0)
     target_secondary_clearance_deg: Optional[float] = Field(default=20.0, gt=0.0, lt=75.0)
@@ -82,6 +84,25 @@ class CertificationTargets(BaseModel):
     min_land_width_mm: float = Field(default=0.30, gt=0.0)
     max_apex_drop_mm: float = Field(default=0.25, gt=0.0)
     slice_radius_mm: Optional[float] = Field(default=None, gt=0.0)
+
+    # M13.2 Transverse Radial 2D Cross-Section Metrology Targets (`Z_work = z_slice`)
+    check_radial_metrology: bool = False
+    radial_z_slices_mm: List[float] = Field(default_factory=list)
+    radial_flute_c_at_z_start_deg: List[float] = Field(default_factory=list)
+    radial_z_start_mm: float = Field(default=7.0, ge=0.0)
+    radial_helix_angle_deg: Optional[float] = Field(default=None, ge=0.0, lt=85.0)
+    radial_workhead_top_azimuth_deg: float = Field(default=180.0)
+    target_outer_diameter_mm: Optional[float] = Field(default=None, gt=0.0)
+    od_tol_mm: float = Field(default=0.08, gt=0.0)
+    target_core_diameter_mm: Optional[float] = Field(default=None, gt=0.0)
+    core_diameter_tol_mm: float = Field(default=0.35, gt=0.0)
+    target_od_primary_clearance_deg: Optional[float] = Field(default=None, gt=0.0, lt=60.0)
+    od_primary_tol_deg: float = Field(default=0.8, gt=0.0)
+    target_od_secondary_clearance_deg: Optional[float] = Field(default=None, gt=0.0, lt=75.0)
+    od_secondary_tol_deg: float = Field(default=1.2, gt=0.0)
+    target_od_land_width_mm: Optional[float] = Field(default=None, gt=0.0)
+    od_land_tol_mm: float = Field(default=0.18, gt=0.0)
+    min_od_land_width_mm: float = Field(default=0.18, gt=0.0)
 
     @classmethod
     def from_tool_recipe(
@@ -163,6 +184,49 @@ class FluteCertificationResult(BaseModel):
     flute_pass: bool
 
 
+class RadialFluteSliceResult(BaseModel):
+    """Transverse radial 2D cross-section (`Z_work = z_slice`) metrology for a single flute (M13.2)."""
+
+    flute_index: int
+    z_slice_mm: float
+    commanded_c_at_slice_deg: float
+    slice_azimuth_deg: float
+    measured_outer_diameter_mm: float
+    od_error_mm: Optional[float] = None
+    od_pass: bool
+    measured_core_diameter_mm: float
+    core_error_mm: Optional[float] = None
+    core_pass: bool
+    measured_od_primary_deg: Optional[float] = None
+    od_primary_error_deg: Optional[float] = None
+    od_primary_pass: bool
+    measured_od_secondary_deg: Optional[float] = None
+    od_secondary_error_deg: Optional[float] = None
+    od_secondary_pass: bool
+    measured_od_land_width_mm: float
+    od_land_error_mm: Optional[float] = None
+    od_land_pass: bool
+    undercut_detected: bool
+    overcut_detected: bool = False
+    undercut_reasons: List[str] = Field(default_factory=list)
+    facets: List[Dict[str, Any]] = Field(default_factory=list)
+    profile_2d: List[List[float]] = Field(default_factory=list)
+    slice_plane: Dict[str, Any] = Field(default_factory=dict)
+    flute_pass: bool
+
+
+class RadialSliceCertificationSummary(BaseModel):
+    """Multi-flute transverse radial 2D slice certification summary at axial height `z_slice_mm`."""
+
+    z_slice_mm: float
+    measured_outer_diameter_mm: float
+    measured_core_diameter_mm: float
+    od_pass: bool
+    core_pass: bool
+    flute_results: List[RadialFluteSliceResult] = Field(default_factory=list)
+    slice_pass: bool
+
+
 class GrinderCertificationReport(BaseModel):
     """Authoritative closed-loop CAM certification report (`PASS` / `FAIL`)."""
 
@@ -181,6 +245,7 @@ class GrinderCertificationReport(BaseModel):
     trajectory_safety: TrajectorySafetySummary
     subtractive_summary: SubtractiveSummary
     flute_results: List[FluteCertificationResult]
+    radial_slice_results: List[RadialSliceCertificationSummary] = Field(default_factory=list)
     gate_checks: Dict[str, bool]
     failure_reasons: List[str]
     elapsed_wall_s: float
@@ -279,8 +344,19 @@ def _infer_workhead_reference_azimuth_deg(
     if not cutting_frames:
         return 180.0 if "B" in manifest.axis_mapping else 90.0
 
+    # Prefer stationary-C end-face cutting frames over simultaneous XYZ+C helical frames
+    stationary_c_frames: List[FrameRecord] = []
+    for i_cf, cf in enumerate(cutting_frames):
+        if i_cf > 0 and cutting_frames[i_cf - 1].segment_index == cf.segment_index:
+            dc_step = abs(
+                float(cf.axes.get("C", 0.0)) - float(cutting_frames[i_cf - 1].axes.get("C", 0.0))
+            )
+            if dc_step <= 1e-4:
+                stationary_c_frames.append(cf)
+    candidate_pool = stationary_c_frames if stationary_c_frames else cutting_frames
+
     best_f = min(
-        cutting_frames,
+        candidate_pool,
         key=lambda f: _circular_diff_deg(float(f.axes.get("C", 0.0)), commanded_c1_deg),
     )
     kin_st = (
@@ -551,6 +627,32 @@ def render_certification_markdown(report: GrinderCertificationReport) -> str:
             f"| {fl.flute_index} | {fl.commanded_c_deg:.2f} | {fl.slice_azimuth_deg:.2f} | {p_txt} | {s_txt} | {fl.measured_land_width_mm:.3f} | {fl.undercut_detected} | **{st_txt}** |"
         )
 
+    if report.radial_slice_results:
+        lines.append("")
+        lines.append("## 4B. Transverse Radial 2D Cross-Section Metrology (`Z_work = z_slice`)")
+        lines.append(
+            "| `z_slice` (mm) | Flute | Slice `θ` (°) | OD (mm) | Core (mm) | OD Prim (°) | OD Sec (°) | OD Land (mm) | Status |"
+        )
+        lines.append("|---:|---:|---:|---:|---:|---:|---:|---:|:---:|")
+        for sl in report.radial_slice_results:
+            for rf in sl.flute_results:
+                op_txt = (
+                    f"{rf.measured_od_primary_deg:.2f}"
+                    if rf.measured_od_primary_deg is not None
+                    else "N/A"
+                )
+                os_txt = (
+                    f"{rf.measured_od_secondary_deg:.2f}"
+                    if rf.measured_od_secondary_deg is not None
+                    else "N/A"
+                )
+                rst_txt = "PASS" if rf.flute_pass else "FAIL"
+                lines.append(
+                    f"| {sl.z_slice_mm:.2f} | {rf.flute_index} | {rf.slice_azimuth_deg:.2f} "
+                    f"| {rf.measured_outer_diameter_mm:.3f} | {rf.measured_core_diameter_mm:.3f} "
+                    f"| {op_txt} | {os_txt} | {rf.measured_od_land_width_mm:.3f} | **{rst_txt}** |"
+                )
+
     lines.append("")
     lines.append("## 5. Gate Checks & Failure Diagnostics")
     for k, ok_val in report.gate_checks.items():
@@ -561,6 +663,187 @@ def render_certification_markdown(report: GrinderCertificationReport) -> str:
         for reason in report.failure_reasons:
             lines.append(f"1. {reason}")
     return "\n".join(lines) + "\n"
+
+
+def evaluate_radial_slices_for_plugin(
+    plugin: GrindingSubtractivePlugin,
+    manifest: MachineManifest,
+    tool_recipe: GrinderToolRecipe,
+    resolved_targets: CertificationTargets,
+) -> List[RadialSliceCertificationSummary]:
+    """Evaluate multi-height transverse radial 2D cross-sections (`Z_work = z_slice`) across `1..Z` flutes."""
+    if not resolved_targets.check_radial_metrology:
+        return []
+
+    d_eff = float(tool_recipe.effective_diameter_mm)
+    stickout = float(tool_recipe.effective_stickout_mm)
+    z_start = float(resolved_targets.radial_z_start_mm)
+    z_slices = (
+        [float(z) for z in resolved_targets.radial_z_slices_mm]
+        if resolved_targets.radial_z_slices_mm
+        else [
+            round(z_start + 0.35 * max(2.0, stickout - 1.0 - z_start), 4),
+            round(z_start + 0.68 * max(2.0, stickout - 1.0 - z_start), 4),
+        ]
+    )
+    c_start_list = (
+        [float(c) for c in resolved_targets.radial_flute_c_at_z_start_deg]
+        if resolved_targets.radial_flute_c_at_z_start_deg
+        else list(tool_recipe.commanded_flute_c_angles_deg)
+    )
+    helix_deg = (
+        float(resolved_targets.radial_helix_angle_deg)
+        if resolved_targets.radial_helix_angle_deg is not None
+        else float(tool_recipe.helix_angle_deg)
+    )
+    phi_top = float(resolved_targets.radial_workhead_top_azimuth_deg)
+
+    c_joint_sign = 1.0
+    if "C" in manifest.axis_mapping:
+        try:
+            c_joint_sign = float(manifest.get_joint(manifest.axis_mapping["C"]).sign)
+        except KeyError:
+            c_joint_sign = 1.0
+
+    tgt_od = (
+        float(resolved_targets.target_outer_diameter_mm)
+        if resolved_targets.target_outer_diameter_mm is not None
+        else d_eff
+    )
+    tgt_core = resolved_targets.target_core_diameter_mm
+    tgt_prim = (
+        float(resolved_targets.target_od_primary_clearance_deg)
+        if resolved_targets.target_od_primary_clearance_deg is not None
+        else float(resolved_targets.target_primary_clearance_deg)
+    )
+    tgt_sec = (
+        resolved_targets.target_od_secondary_clearance_deg
+        if resolved_targets.target_od_secondary_clearance_deg is not None
+        else resolved_targets.target_secondary_clearance_deg
+    )
+    tgt_land = (
+        float(resolved_targets.target_od_land_width_mm)
+        if resolved_targets.target_od_land_width_mm is not None
+        else float(resolved_targets.target_land_width_mm)
+    )
+
+    out_slices: List[RadialSliceCertificationSummary] = []
+    for z_sl in z_slices:
+        dc_slice = (
+            360.0 * (z_sl - z_start) * math.tan(math.radians(helix_deg)) / (math.pi * d_eff)
+        )
+        fl_list: List[RadialFluteSliceResult] = []
+        measured_ods: List[float] = []
+        measured_cores: List[float] = []
+
+        for idx_f, c_s in enumerate(c_start_list, start=1):
+            c_at_z = c_s + dc_slice
+            theta_deg = round((phi_top - c_joint_sign * c_at_z) % 360.0, 5)
+            met = plugin.inspect_radial_cross_section(
+                {
+                    "z_slice_mm": z_sl,
+                    "flute_angle_deg": theta_deg,
+                    "nominal_diameter_mm": tgt_od,
+                    "min_land_width_mm": resolved_targets.min_od_land_width_mm,
+                    "od_tol_mm": resolved_targets.od_tol_mm,
+                }
+            )
+            m_od = float(met.get("measured_outer_diameter_mm", 0.0))
+            m_core = float(met.get("core_diameter_mm", 0.0))
+            m_p = met.get("od_primary_clearance_deg")
+            m_s = met.get("od_secondary_clearance_deg")
+            m_l = float(met.get("od_land_width_mm", 0.0))
+            undercut = bool(met.get("undercut_detected", False))
+            overcut = bool(met.get("overcut_detected", False))
+            u_reasons = [str(r) for r in met.get("undercut_reasons", [])]
+
+            measured_ods.append(m_od)
+            measured_cores.append(m_core)
+
+            od_err = round(m_od - tgt_od, 5)
+            od_ok = abs(od_err) <= float(resolved_targets.od_tol_mm)
+
+            if tgt_core is not None:
+                core_err = round(m_core - float(tgt_core), 5)
+                core_ok = abs(core_err) <= float(resolved_targets.core_diameter_tol_mm)
+            else:
+                core_err = None
+                core_ok = 0.15 * tgt_od <= m_core <= 0.995 * tgt_od
+
+            p_err = round(float(m_p) - tgt_prim, 4) if m_p is not None else None
+            p_ok = p_err is not None and abs(p_err) <= float(resolved_targets.od_primary_tol_deg)
+
+            if tgt_sec is None:
+                s_err = None
+                s_ok = True
+                l_err = round(m_l - tgt_land, 5)
+                l_ok = m_l >= float(resolved_targets.min_od_land_width_mm)
+            else:
+                s_err = round(float(m_s) - float(tgt_sec), 4) if m_s is not None else None
+                s_ok = (
+                    s_err is not None
+                    and abs(s_err) <= float(resolved_targets.od_secondary_tol_deg)
+                )
+                l_err = round(m_l - tgt_land, 5)
+                l_ok = abs(l_err) <= float(resolved_targets.od_land_tol_mm)
+
+            fl_ok = bool(
+                od_ok
+                and core_ok
+                and p_ok
+                and s_ok
+                and l_ok
+                and (not undercut)
+                and (not overcut)
+            )
+            fl_list.append(
+                RadialFluteSliceResult(
+                    flute_index=idx_f,
+                    z_slice_mm=round(z_sl, 5),
+                    commanded_c_at_slice_deg=round(c_at_z, 5),
+                    slice_azimuth_deg=theta_deg,
+                    measured_outer_diameter_mm=round(m_od, 5),
+                    od_error_mm=od_err,
+                    od_pass=od_ok,
+                    measured_core_diameter_mm=round(m_core, 5),
+                    core_error_mm=core_err,
+                    core_pass=core_ok,
+                    measured_od_primary_deg=round(float(m_p), 4) if m_p is not None else None,
+                    od_primary_error_deg=p_err,
+                    od_primary_pass=p_ok,
+                    measured_od_secondary_deg=round(float(m_s), 4) if m_s is not None else None,
+                    od_secondary_error_deg=s_err,
+                    od_secondary_pass=s_ok,
+                    measured_od_land_width_mm=round(m_l, 5),
+                    od_land_error_mm=l_err,
+                    od_land_pass=l_ok,
+                    undercut_detected=undercut,
+                    overcut_detected=overcut,
+                    undercut_reasons=u_reasons,
+                    facets=list(met.get("facets", [])),
+                    profile_2d=list(met.get("profile_2d", [])),
+                    slice_plane=dict(met.get("slice_plane", {})),
+                    flute_pass=fl_ok,
+                )
+            )
+
+        agg_od = max(measured_ods) if measured_ods else 0.0
+        agg_core = min(measured_cores) if measured_cores else 0.0
+        sl_od_ok = all(f.od_pass for f in fl_list)
+        sl_core_ok = all(f.core_pass for f in fl_list)
+        sl_pass = len(fl_list) == tool_recipe.num_flutes and all(f.flute_pass for f in fl_list)
+        out_slices.append(
+            RadialSliceCertificationSummary(
+                z_slice_mm=round(z_sl, 5),
+                measured_outer_diameter_mm=round(agg_od, 5),
+                measured_core_diameter_mm=round(agg_core, 5),
+                od_pass=sl_od_ok,
+                core_pass=sl_core_ok,
+                flute_results=fl_list,
+                slice_pass=sl_pass,
+            )
+        )
+    return out_slices
 
 
 def run_grinder_cam_certification(
@@ -757,7 +1040,11 @@ def run_grinder_cam_certification(
     probe_overtravel_ok = all(not p.overtravel_exceeded for p in all_probes)
 
     # 6. Multi-Flute 2D Slice Metrology (`2 / 3 / 4+` equal or unequal C flute angles)
-    c_cmd_list = tool_recipe.commanded_flute_c_angles_deg
+    c_cmd_list = (
+        list(resolved_targets.endface_flute_c_deg)
+        if resolved_targets.endface_flute_c_deg
+        else tool_recipe.commanded_flute_c_angles_deg
+    )
     c_joint_sign = 1.0
     if "C" in manifest.axis_mapping:
         try:
@@ -775,73 +1062,91 @@ def run_grinder_cam_certification(
     )
 
     flute_results: List[FluteCertificationResult] = []
-    for idx_f, c_cmd in enumerate(c_cmd_list, start=1):
-        phi_deg = round((phi_wh_ref - c_joint_sign * float(c_cmd)) % 360.0, 5)
-        met = plugin.inspect_result(
-            {
+    if resolved_targets.check_endface_metrology:
+        ef_u_max = (
+            round(2.15 * float(resolved_targets.target_land_width_mm), 4)
+            if resolved_targets.check_radial_metrology
+            else None
+        )
+        for idx_f, c_cmd in enumerate(c_cmd_list, start=1):
+            phi_deg = round((phi_wh_ref - c_joint_sign * float(c_cmd)) % 360.0, 5)
+            ef_q: Dict[str, Any] = {
                 "radius_mm": slice_r,
                 "flute_angle_deg": phi_deg,
                 "min_land_width_mm": resolved_targets.min_land_width_mm,
                 "max_apex_drop_mm": resolved_targets.max_apex_drop_mm,
             }
-        )
-        m_prim = met.get("primary_clearance_deg")
-        m_sec = met.get("secondary_clearance_deg")
-        m_land = float(met.get("land_width_mm", 0.0))
-        undercut = bool(met.get("undercut_detected", False))
-        u_reasons = [str(r) for r in met.get("undercut_reasons", [])]
+            if ef_u_max is not None:
+                ef_q["u_max"] = ef_u_max
+            met = plugin.inspect_result(ef_q)
+            m_prim = met.get("primary_clearance_deg")
+            m_sec = met.get("secondary_clearance_deg")
+            m_land = float(met.get("land_width_mm", 0.0))
+            undercut = bool(met.get("undercut_detected", False))
+            u_reasons = [str(r) for r in met.get("undercut_reasons", [])]
 
-        prim_err = (
-            round(float(m_prim) - float(resolved_targets.target_primary_clearance_deg), 4)
-            if m_prim is not None
-            else None
-        )
-        prim_ok = (
-            prim_err is not None and abs(prim_err) <= float(resolved_targets.primary_tol_deg)
-        )
-
-        if resolved_targets.target_secondary_clearance_deg is None:
-            sec_err = None
-            sec_ok = True
-            land_err = round(m_land - float(resolved_targets.target_land_width_mm), 5)
-            land_ok = m_land >= max(
-                float(resolved_targets.min_land_width_mm),
-                float(resolved_targets.target_land_width_mm) - float(resolved_targets.land_tol_mm),
-            )
-        else:
-            sec_err = (
-                round(float(m_sec) - float(resolved_targets.target_secondary_clearance_deg), 4)
-                if m_sec is not None
+            prim_err = (
+                round(float(m_prim) - float(resolved_targets.target_primary_clearance_deg), 4)
+                if m_prim is not None
                 else None
             )
-            sec_ok = (
-                sec_err is not None and abs(sec_err) <= float(resolved_targets.secondary_tol_deg)
+            prim_ok = (
+                prim_err is not None and abs(prim_err) <= float(resolved_targets.primary_tol_deg)
             )
-            land_err = round(m_land - float(resolved_targets.target_land_width_mm), 5)
-            land_ok = abs(land_err) <= float(resolved_targets.land_tol_mm)
 
-        fl_pass = bool(prim_ok and sec_ok and land_ok and (not undercut))
-        flute_results.append(
-            FluteCertificationResult(
-                flute_index=idx_f,
-                commanded_c_deg=round(float(c_cmd), 5),
-                slice_azimuth_deg=phi_deg,
-                measured_primary_deg=round(float(m_prim), 4) if m_prim is not None else None,
-                primary_error_deg=prim_err,
-                primary_pass=prim_ok,
-                measured_secondary_deg=round(float(m_sec), 4) if m_sec is not None else None,
-                secondary_error_deg=sec_err,
-                secondary_pass=sec_ok,
-                measured_land_width_mm=round(m_land, 5),
-                land_error_mm=land_err,
-                land_pass=land_ok,
-                undercut_detected=undercut,
-                undercut_reasons=u_reasons,
-                facets=list(met.get("facets", [])),
-                profile_2d=list(met.get("profile_2d", [])),
-                slice_plane=dict(met.get("slice_plane", {})),
-                flute_pass=fl_pass,
+            if resolved_targets.target_secondary_clearance_deg is None:
+                sec_err = None
+                sec_ok = True
+                land_err = round(m_land - float(resolved_targets.target_land_width_mm), 5)
+                land_ok = m_land >= max(
+                    float(resolved_targets.min_land_width_mm),
+                    float(resolved_targets.target_land_width_mm)
+                    - float(resolved_targets.land_tol_mm),
+                )
+            else:
+                sec_err = (
+                    round(float(m_sec) - float(resolved_targets.target_secondary_clearance_deg), 4)
+                    if m_sec is not None
+                    else None
+                )
+                sec_ok = (
+                    sec_err is not None
+                    and abs(sec_err) <= float(resolved_targets.secondary_tol_deg)
+                )
+                land_err = round(m_land - float(resolved_targets.target_land_width_mm), 5)
+                land_ok = abs(land_err) <= float(resolved_targets.land_tol_mm)
+
+            fl_pass = bool(prim_ok and sec_ok and land_ok and (not undercut))
+            flute_results.append(
+                FluteCertificationResult(
+                    flute_index=idx_f,
+                    commanded_c_deg=round(float(c_cmd), 5),
+                    slice_azimuth_deg=phi_deg,
+                    measured_primary_deg=round(float(m_prim), 4) if m_prim is not None else None,
+                    primary_error_deg=prim_err,
+                    primary_pass=prim_ok,
+                    measured_secondary_deg=round(float(m_sec), 4) if m_sec is not None else None,
+                    secondary_error_deg=sec_err,
+                    secondary_pass=sec_ok,
+                    measured_land_width_mm=round(m_land, 5),
+                    land_error_mm=land_err,
+                    land_pass=land_ok,
+                    undercut_detected=undercut,
+                    undercut_reasons=u_reasons,
+                    facets=list(met.get("facets", [])),
+                    profile_2d=list(met.get("profile_2d", [])),
+                    slice_plane=dict(met.get("slice_plane", {})),
+                    flute_pass=fl_pass,
+                )
             )
+
+    radial_slice_results: List[RadialSliceCertificationSummary] = []
+    if resolved_targets.check_radial_metrology:
+        radial_slice_results = evaluate_radial_slices_for_plugin(
+            plugin,
+            manifest,
+            tool_recipe,
+            resolved_targets,
         )
 
     # 7. Export watertight post-grind STL bytes (graceful empty handling if stock wiped out)
@@ -858,6 +1163,14 @@ def run_grinder_cam_certification(
 
     # 8. Authoritative Gate Checks & Failure Reasons
     soft_warn_count = len(compile_res.soft_limit_warnings)
+    endface_flutes_ok = (
+        (
+            len(flute_results) == tool_recipe.num_flutes
+            and all(f.flute_pass for f in flute_results)
+        )
+        if resolved_targets.check_endface_metrology
+        else True
+    )
     gate_checks: Dict[str, bool] = {
         "datum_probe_ok": bool(
             probe_overtravel_ok
@@ -870,9 +1183,13 @@ def run_grinder_cam_certification(
             plugin.removed_volume_mm3 > 1e-3 and plugin.remaining_volume_mm3 > 1.0
         ),
         "stl_watertight": bool(is_watertight_stl),
-        "all_flutes_in_tolerance": len(flute_results) == tool_recipe.num_flutes
-        and all(f.flute_pass for f in flute_results),
+        "all_flutes_in_tolerance": bool(endface_flutes_ok),
     }
+    if resolved_targets.check_radial_metrology:
+        gate_checks["all_radial_slices_in_tolerance"] = (
+            len(radial_slice_results) > 0
+            and all(rs.slice_pass for rs in radial_slice_results)
+        )
 
     failure_reasons: List[str] = []
     if not gate_checks["datum_probe_ok"]:
@@ -923,6 +1240,41 @@ def run_grinder_cam_certification(
                 + "; ".join(reasons_fl)
             )
 
+    if resolved_targets.check_radial_metrology and not radial_slice_results:
+        failure_reasons.append(
+            "Radial 2D cross-section metrology enabled but no radial_z_slices_mm were evaluated."
+        )
+    for rs in radial_slice_results:
+        for rfl in rs.flute_results:
+            if not rfl.flute_pass:
+                reasons_rfl: List[str] = []
+                if not rfl.od_pass:
+                    reasons_rfl.append(
+                        f"OD={rfl.measured_outer_diameter_mm:.3f}mm (target {resolved_targets.target_outer_diameter_mm}±{resolved_targets.od_tol_mm}mm)"
+                    )
+                if not rfl.core_pass:
+                    reasons_rfl.append(
+                        f"core={rfl.measured_core_diameter_mm:.3f}mm (target {resolved_targets.target_core_diameter_mm}±{resolved_targets.core_diameter_tol_mm}mm)"
+                    )
+                if not rfl.od_primary_pass:
+                    reasons_rfl.append(
+                        f"od_primary={rfl.measured_od_primary_deg}° (target {resolved_targets.target_od_primary_clearance_deg}±{resolved_targets.od_primary_tol_deg}°)"
+                    )
+                if not rfl.od_secondary_pass:
+                    reasons_rfl.append(
+                        f"od_secondary={rfl.measured_od_secondary_deg}° (target {resolved_targets.target_od_secondary_clearance_deg}±{resolved_targets.od_secondary_tol_deg}°)"
+                    )
+                if not rfl.od_land_pass:
+                    reasons_rfl.append(
+                        f"od_land={rfl.measured_od_land_width_mm:.3f}mm (target {resolved_targets.target_od_land_width_mm}±{resolved_targets.od_land_tol_mm}mm)"
+                    )
+                if rfl.undercut_detected:
+                    reasons_rfl.extend(rfl.undercut_reasons)
+                failure_reasons.append(
+                    f"Radial Slice z={rs.z_slice_mm:.2f}mm Flute {rfl.flute_index} (slice={rfl.slice_azimuth_deg:.2f}°) FAILED: "
+                    + "; ".join(reasons_rfl)
+                )
+
     all_passed = all(gate_checks.values()) and len(failure_reasons) == 0
     verdict: Literal["PASS", "FAIL"] = "PASS" if all_passed else "FAIL"
     elapsed = round(time.perf_counter() - t_start, 4)
@@ -972,6 +1324,7 @@ def run_grinder_cam_certification(
             is_watertight_stl=is_watertight_stl,
         ),
         flute_results=flute_results,
+        radial_slice_results=radial_slice_results,
         gate_checks=gate_checks,
         failure_reasons=failure_reasons,
         elapsed_wall_s=elapsed,
