@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet("M0", "M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9", "All")]
+    [ValidateSet("M0", "M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9", "M10", "All")]
     [string]$Milestone = "M0",
     [string]$StudioRoot = "",
     [switch]$CheckGitCleanOutsideStudio
@@ -227,10 +227,62 @@ function Parse-JsonFile {
     }
 }
 
+function Test-OutsideStudioWorkspaceClean {
+    $workspaceRoot = Split-Path -Path $StudioRoot -Parent
+    if (-not (Test-Path -LiteralPath $workspaceRoot -PathType Container)) {
+        return
+    }
+
+    $wsOutputDir = Join-Path $workspaceRoot "output"
+    $wsToolLibDir = Join-Path $workspaceRoot "resources\tool_library"
+    $wsWheelLibDir = Join-Path $workspaceRoot "resources\wheel_library"
+
+    foreach ($guardedDir in @($wsOutputDir, $wsToolLibDir, $wsWheelLibDir)) {
+        if (Test-Path -LiteralPath $guardedDir -PathType Container) {
+            $leaked = @(
+                Get-ChildItem -LiteralPath $guardedDir -File -Force |
+                Where-Object {
+                    $_.Name -like "*.cert.json" -or
+                    $_.Name -like "*.cert.md" -or
+                    $_.Name -like "*_ground.stl"
+                }
+            )
+            if ($leaked.Count -gt 0) {
+                Add-Fail "Certification artifact leaked outside machine_sim_studio/ in ${guardedDir}: $($leaked[0].Name)"
+            } else {
+                Add-Pass "Read-only boundary clean (zero leaked artifacts): $guardedDir"
+            }
+        }
+    }
+
+    if ($CheckGitCleanOutsideStudio -and (Test-Path -LiteralPath $wsOutputDir -PathType Container) -and (Test-Path -LiteralPath $wsToolLibDir -PathType Container)) {
+        $studioFolderName = Split-Path -Path $StudioRoot -Leaf
+        $outsideCount = 0
+        $topEntries = @(Get-ChildItem -LiteralPath $workspaceRoot)
+        foreach ($entry in $topEntries) {
+            if ($entry.Name -eq $studioFolderName) {
+                continue
+            }
+            if ($entry.PSIsContainer) {
+                $subFiles = @(Get-ChildItem -LiteralPath $entry.FullName -Recurse -File)
+                $outsideCount += $subFiles.Count
+            } else {
+                $outsideCount += 1
+            }
+        }
+        if ($outsideCount -eq 2483) {
+            Add-Pass "Outside-studio baseline file count intact: $outsideCount files"
+        } else {
+            Add-Fail "Outside-studio file count changed: expected 2483, observed $outsideCount"
+        }
+    }
+}
+
 function Test-GitBoundaryClean {
     if (-not $CheckGitCleanOutsideStudio) {
         return
     }
+    Test-OutsideStudioWorkspaceClean
     $gitCmd = Get-Command "git" -ErrorAction SilentlyContinue
     if ($null -eq $gitCmd) {
         Write-Host "[WARN] -CheckGitCleanOutsideStudio requested, but 'git' is not installed on host; skipping git status." -ForegroundColor Yellow
@@ -239,7 +291,7 @@ function Test-GitBoundaryClean {
     $workspaceRoot = Split-Path -Path $StudioRoot -Parent
     $gitDir = Join-Path $workspaceRoot ".git"
     if (-not (Test-Path -LiteralPath $gitDir)) {
-        Write-Host "[WARN] No .git repository found at $workspaceRoot; skipping git status." -ForegroundColor Yellow
+        Add-Pass "No outer .git repository in workspace root (isolated inside machine_sim_studio/.git)"
         return
     }
     $statusLines = & git -C $workspaceRoot status --porcelain
@@ -687,6 +739,56 @@ function Test-GateM9 {
     }
 }
 
+function Test-GateM10 {
+    Write-Host "`n=== Gate Check: M10 (Git Baseline v1.1.0-hardened & Closed-Loop Grinder CAM Certification Gate) ===" -ForegroundColor Cyan
+    $required = @(
+        ".gitignore",
+        "docs\plans\M10-GIT-BASELINE-AND-CAM-CERTIFICATION-PLAN.md",
+        "backend\src\machine_sim\certification\__init__.py",
+        "backend\src\machine_sim\certification\workspace_catalog.py",
+        "backend\src\machine_sim\certification\grinder_cert_gate.py",
+        "backend\src\machine_sim\certification\cli.py",
+        "backend\tests\test_m10_cam_certification_gate.py",
+        "scripts\certify_cam.ps1",
+        "frontend\src\utils\certificationHelpers.ts",
+        "frontend\tests\m10CertificationUx.test.ts"
+    )
+    $allPresent = $true
+    foreach ($f in $required) {
+        if ($null -eq (Assert-NonEmptyFile -RelativePath $f)) { $allPresent = $false }
+    }
+
+    $studioGitDir = Join-Path $StudioRoot ".git"
+    if (Test-Path -LiteralPath $studioGitDir -PathType Container) {
+        Add-Pass "Internal Git repository present: .git"
+        $gitCmd = Get-Command "git" -ErrorAction SilentlyContinue
+        if ($null -ne $gitCmd) {
+            $tagCommit = (& git -C $StudioRoot rev-parse -q --verify "refs/tags/v1.1.0-hardened^{commit}" 2>$null)
+            if ($LASTEXITCODE -eq 0 -and (-not [string]::IsNullOrWhiteSpace([string]$tagCommit))) {
+                $shortHash = ([string]$tagCommit).Trim().Substring(0, 7)
+                Add-Pass "Git baseline tag 'v1.1.0-hardened' verified ($shortHash)"
+            } else {
+                Add-Fail "Git baseline tag 'v1.1.0-hardened' missing inside machine_sim_studio/.git"
+            }
+        } else {
+            Add-Fail "Cannot verify v1.1.0-hardened tag: 'git' executable not found"
+        }
+    } else {
+        Add-Fail "Missing internal Git repository directory: $studioGitDir"
+    }
+
+    if ($Milestone -eq "M10" -and $CheckGitCleanOutsideStudio) {
+        Test-GitBoundaryClean
+    } else {
+        Test-OutsideStudioWorkspaceClean
+    }
+
+    if ($allPresent) {
+        Invoke-BackendPytest -TestSelector "tests" -Label "M10 Closed-Loop Grinder CAM Certification Gate"
+        Invoke-FrontendBuild
+    }
+}
+
 switch ($Milestone) {
     "M0" { Test-GateM0 }
     "M1" { Test-GateM1 }
@@ -698,6 +800,7 @@ switch ($Milestone) {
     "M7" { Test-GateM7 }
     "M8" { Test-GateM8 }
     "M9" { Test-GateM9 }
+    "M10" { Test-GateM10 }
     "All" {
         Test-GateM0
         Test-GateM1
@@ -709,6 +812,7 @@ switch ($Milestone) {
         Test-GateM7
         Test-GateM8
         Test-GateM9
+        Test-GateM10
     }
 }
 

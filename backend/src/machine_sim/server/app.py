@@ -57,6 +57,19 @@ from machine_sim.builder import (
     import_cad_bytes,
     import_msim_archive,
 )
+from machine_sim.certification import (
+    CertificationTargets,
+    DEFAULT_WORKSPACE_TOOL_LIB_DIR,
+    DEFAULT_WORKSPACE_WHEEL_LIB_DIR,
+    DatumMode,
+    GrinderToolRecipe,
+    GrinderWheelRecipe,
+    load_workspace_tool_recipes,
+    load_workspace_wheel_recipes,
+    run_grinder_cam_certification,
+    sync_workspace_wheels_to_store,
+    wheel_recipe_to_tool_definition,
+)
 from machine_sim.core.collision_engine import (
     CollisionEngine,
     CollisionReport,
@@ -318,6 +331,66 @@ class PlcLiveSyncStartRequest(BaseModel):
     port: int = Field(ge=1, le=65535)
     hz: float = Field(default=30.0, ge=1.0, le=250.0)
     allow_live_hardware: bool = False
+
+
+class GrinderCertificationRunRequest(BaseModel):
+    """Request body for `POST /api/machines/{machine_id}/certification/run` (M10.4)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    workspace_sample_filename: Optional[str] = None
+    gcode_text: Optional[str] = None
+    program_name: Optional[str] = None
+    tool_recipe_id: Optional[str] = "10mm_4flute_standard"
+    tool_recipe: Optional[Dict[str, Any]] = None
+    flute_c_angles_deg: Optional[List[float]] = None
+    c0_datum_deg: Optional[float] = None
+    wheel_recipe_id: Optional[str] = None
+    targets: Optional[Dict[str, Any]] = None
+    datum_mode: DatumMode = "auto_probe_and_touch_off"
+    wcs_offsets: Optional[Dict[str, Dict[str, float]]] = None
+    max_steps_per_block: int = Field(default=4, ge=1, le=200)
+    sync_to_session: bool = True
+    allow_live_hardware: bool = False
+
+
+@dataclass
+class _CachedCertificationArtifacts:
+    program_stem: str
+    json_bytes: bytes
+    markdown_bytes: bytes
+    stl_bytes: bytes
+
+
+class CertificationArtifactCache:
+    """Thread-safe per-machine cache of latest `.cert.json`, `.cert.md`, and `_ground.stl`."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._items: Dict[str, _CachedCertificationArtifacts] = {}
+
+    def put(
+        self,
+        machine_id: str,
+        *,
+        program_name: str,
+        json_bytes: bytes,
+        markdown_bytes: bytes,
+        stl_bytes: bytes,
+    ) -> None:
+        raw_stem = Path(program_name).stem or "program"
+        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_stem).strip("_") or "program"
+        with self._lock:
+            self._items[machine_id] = _CachedCertificationArtifacts(
+                program_stem=safe_stem,
+                json_bytes=json_bytes,
+                markdown_bytes=markdown_bytes,
+                stl_bytes=stl_bytes,
+            )
+
+    def get(self, machine_id: str) -> Optional[_CachedCertificationArtifacts]:
+        with self._lock:
+            return self._items.get(machine_id)
 
 
 def _validate_sample_filename(filename: str, output_dir: Path) -> Path:
@@ -1628,6 +1701,193 @@ class SimSession:
                 self.cycle_started = False
                 return frame0, bin_payload
             return self._snapshot_unlocked("Program Loaded"), bin_payload
+
+    def sync_certified_run(
+        self,
+        *,
+        frames: List[FrameRecord],
+        cert_plugin: GrindingSubtractivePlugin,
+        tool_recipe: GrinderToolRecipe,
+        wheel_def: Optional[ToolDefinition],
+        workpiece_solid: LinkSolid,
+        program_name: str,
+        verdict: str,
+        initial_axes: Optional[Dict[str, float]] = None,
+        fallback_latch: Optional[ProbeTriggerEvent] = None,
+    ) -> Tuple[Dict[str, Any], bytes]:
+        """Synchronize completed M10 CAM certification trajectory & post-grind 3D stock into session."""
+        with self._session_lock:
+            assert self.bundle is not None and self.solver is not None
+            assert self.collision is not None and self.sensors is not None
+
+            if wheel_def is not None:
+                wheel_solid = build_tool_link_solid(wheel_def)
+                wheel_geom = tool_to_geometry_spec(wheel_def)
+                self._sync_tool_solid_unlocked(
+                    "grinding_wheel",
+                    wheel_solid,
+                    tool_id=wheel_def.tool_id,
+                    wheel_geom_override=wheel_geom,
+                )
+            else:
+                base_manifest = self.bundle.base_manifest or self.bundle.manifest
+                base_solids = self.bundle.base_solids or self.bundle.solids
+                if "grinding_wheel" in base_solids:
+                    native_geom = next(
+                        (lk.geometry for lk in base_manifest.links if lk.id == "grinding_wheel"),
+                        None,
+                    )
+                    self._sync_tool_solid_unlocked(
+                        "grinding_wheel",
+                        base_solids["grinding_wheel"],
+                        wheel_geom_override=native_geom,
+                        clear_active_tool=True,
+                    )
+
+            active_manifest = self._active_manifest_unlocked()
+            active_wheel_solid = self._solids["grinding_wheel"]
+            active_wheel_geom = next(
+                (lk.geometry for lk in active_manifest.links if lk.id == "grinding_wheel"),
+                None,
+            )
+
+            session_plugin = GrindingSubtractivePlugin(
+                wheel_manifold=active_wheel_solid.manifold,
+                wheel_spec=active_wheel_geom,
+            )
+            session_plugin.initialize_workpiece(
+                {
+                    "diameter_mm": tool_recipe.effective_diameter_mm,
+                    "length_mm": tool_recipe.effective_length_mm,
+                    "stickout_mm": tool_recipe.effective_stickout_mm,
+                }
+            )
+            initial_cp = session_plugin.capture_checkpoint()
+            session_plugin.restore_checkpoint(cert_plugin.capture_checkpoint())
+            self.plugin = session_plugin
+
+            start_axes = (
+                dict(initial_axes)
+                if initial_axes
+                else home_axes_for_manifest(active_manifest)
+            )
+            cloned_frames: List[FrameRecord] = [
+                FrameRecord(
+                    frame_index=f.frame_index,
+                    segment_index=f.segment_index,
+                    label=f.label,
+                    axes=dict(f.axes),
+                    spindle_on=f.spindle_on,
+                    is_rapid=f.is_rapid,
+                    arm_probe=f.arm_probe,
+                    kin_state=f.kin_state,
+                    collision_report=f.collision_report,
+                    probe_event=f.probe_event,
+                    process_io=dict(f.process_io) if f.process_io else None,
+                    process_output=f.process_output,
+                    source_line=f.source_line,
+                    source_text=f.source_text,
+                    active_pocket=f.active_pocket,
+                    active_tool_id=f.active_tool_id,
+                    feed_mode=f.feed_mode,
+                )
+                for f in frames
+            ]
+
+            self.player = TrajectoryPlayer.from_manifest_and_frames(
+                active_manifest,
+                self.bundle.machine_dir,
+                cloned_frames,
+                cycle_name=program_name,
+                solids=self._solids,
+                workpiece_solid=workpiece_solid,
+                solver=self.solver,
+                collision=self.collision,
+                sensors=self.sensors,
+                process_plugin=session_plugin,
+                start_axes=start_axes,
+            )
+            self.player.tool_swap_callback = self._maybe_swap_tool_for_frame_unlocked
+            init_wtt = self.solver.solve(start_axes, enforce_limits=False).work_to_tool
+            self.player._plugin_checkpoints[-1] = {
+                "plugin": initial_cp,
+                "last_work_to_tool": init_wtt.copy(),
+                "last_plugin_frame_index": None,
+            }
+
+            self._mesh_epoch += 1
+            self._synced_stock_obj_id = None
+            self._sync_cut_stock_to_engines_unlocked()
+
+            last_probe = fallback_latch
+            for f in cloned_frames:
+                if f.probe_event is not None:
+                    last_probe = f.probe_event
+
+            if cloned_frames:
+                last_idx = len(cloned_frames) - 1
+                last_rec = self.player.frames[last_idx]
+                kin_st = (
+                    last_rec.kin_state
+                    if last_rec.kin_state is not None
+                    else self.solver.solve(last_rec.axes, enforce_limits=False)
+                )
+                col_rep = (
+                    last_rec.collision_report
+                    if last_rec.collision_report is not None
+                    else self.collision.check(
+                        kin_st,
+                        ProcessIOState(
+                            spindle_on=last_rec.spindle_on,
+                            is_rapid=last_rec.is_rapid,
+                        ),
+                    )
+                )
+                last_rec.kin_state = kin_st
+                last_rec.collision_report = col_rep
+                self.player.cursor = last_idx
+                self.player.last_latch = last_probe
+                self.player._last_plugin_frame_index = last_idx
+                self.player._last_work_to_tool = kin_st.work_to_tool.copy()
+                self.player._plugin_checkpoints[last_idx] = {
+                    "plugin": session_plugin.capture_checkpoint(),
+                    "last_work_to_tool": kin_st.work_to_tool.copy(),
+                    "last_plugin_frame_index": last_idx,
+                }
+                self.axes = dict(last_rec.axes)
+                self.spindle_on = bool(last_rec.spindle_on)
+                self.is_rapid = bool(last_rec.is_rapid)
+                self.cycle_started = True
+                self._last_work_to_tool = kin_st.work_to_tool
+                self._plc_prev_axes = dict(self.axes)
+
+                sim_frame = _build_sim_state_frame(
+                    manifest=active_manifest,
+                    label=f"Certified {verdict}: {program_name}",
+                    axes=self.axes,
+                    spindle_on=self.spindle_on,
+                    kin_state=kin_st,
+                    collision_report=col_rep,
+                    probe_latch=last_probe,
+                    total_frames=len(cloned_frames),
+                    frame_index=last_idx,
+                    has_workpiece=True,
+                    stock_removed_volume_mm3=session_plugin.removed_volume_mm3,
+                    stock_mesh_version=session_plugin.mesh_version,
+                    gcode_line=last_rec.source_line,
+                    gcode_block=last_rec.source_text,
+                    active_pocket=last_rec.active_pocket or self.active_pocket,
+                    active_tool_id=last_rec.active_tool_id or self.active_tool_id,
+                    feed_mode=last_rec.feed_mode,
+                )
+            else:
+                self.axes = dict(start_axes)
+                self.spindle_on = False
+                self.is_rapid = False
+                self.cycle_started = False
+                sim_frame = self._snapshot_unlocked(f"Certified {verdict}: {program_name}")
+
+            return sim_frame, session_plugin.get_mesh_binary()
 
     def _snapshot_pressbrake_unlocked(
         self,
@@ -3280,10 +3540,14 @@ def create_app(
     machines_dir: Path = DEFAULT_MACHINES_DIR,
     output_dir: Path = DEFAULT_OUTPUT_DIR,
     frontend_dist_dir: Optional[Path] = None,
+    workspace_tool_lib_dir: Path = DEFAULT_WORKSPACE_TOOL_LIB_DIR,
+    workspace_wheel_lib_dir: Path = DEFAULT_WORKSPACE_WHEEL_LIB_DIR,
 ) -> FastAPI:
     """Create and configure the MachineSim Studio v1.1 FastAPI application."""
     store = MachineAssetStore(Path(machines_dir))
     resolved_output_dir = Path(output_dir)
+    resolved_tool_lib_dir = Path(workspace_tool_lib_dir)
+    resolved_wheel_lib_dir = Path(workspace_wheel_lib_dir)
     resolved_dist_dir = (
         Path(frontend_dist_dir)
         if frontend_dist_dir is not None
@@ -3293,6 +3557,9 @@ def create_app(
     bridge_manager = SMC606BridgeManager(store, sim_subscribers=sim_subscribers)
     pb_manager = PressbrakeRuntimeManager(store)
     tool_library = ToolLibraryStore()
+    initial_synced_wheels = sync_workspace_wheels_to_store(resolved_wheel_lib_dir, tool_library)
+    synced_wheel_tool_ids_set: Set[str] = {t.tool_id for t in initial_synced_wheels}
+    cert_artifact_cache = CertificationArtifactCache()
     tooling_manager = MachineToolingManager(store, tool_library)
     program_manager = GcodeProgramManager()
     session_registry = SimSessionRegistry()
@@ -3590,12 +3857,12 @@ def create_app(
     def get_export_package(machine_id: str) -> Response:
         bundle = store.get_bundle(machine_id)
         saved_tooling = tooling_manager.get_optional_saved_config(bundle.machine_id)
-        default_tids = {t.tool_id for t in DEFAULT_TOOLS}
+        builtin_tids = {t.tool_id for t in DEFAULT_TOOLS} | synced_wheel_tool_ids_set
         referenced_tids = set(saved_tooling.pockets.values()) if saved_tooling is not None else set()
         custom_tools = [
             t
             for t in tool_library.list_tools()
-            if (t.tool_id not in default_tids) or (t.tool_id in referenced_tids)
+            if (t.tool_id not in builtin_tids) or (t.tool_id in referenced_tids)
         ]
         prog_entry = program_manager.get_program(bundle.machine_id)
         active_prog = prog_entry[0] if prog_entry is not None else None
@@ -3605,7 +3872,7 @@ def create_app(
                 bundle.machine_dir,
                 plc_mapping=plc_config_manager.get_optional_saved_config(bundle.machine_id),
                 tooling_config=saved_tooling,
-                custom_tools=custom_tools if (saved_tooling is not None or any(t.tool_id not in default_tids for t in custom_tools)) else None,
+                custom_tools=custom_tools if (saved_tooling is not None or any(t.tool_id not in builtin_tids for t in custom_tools)) else None,
                 active_program=active_prog,
             )
         except (ValueError, FileNotFoundError) as exc:
@@ -4145,6 +4412,355 @@ def create_app(
     @app.get("/api/machines/{machine_id}/plc-config/live-sync/status")
     def get_machine_plc_live_sync_status(machine_id: str) -> Dict[str, Any]:
         return plc_live_sync_manager.status(machine_id)
+
+    # -----------------------------------------------------------------------
+    # M10.4: Closed-Loop Grinder CAM Certification Gate & Workspace Catalog
+    # -----------------------------------------------------------------------
+
+    @app.get("/api/grinder/workspace-library")
+    def get_grinder_workspace_library() -> Dict[str, Any]:
+        tools = load_workspace_tool_recipes(resolved_tool_lib_dir)
+        wheels = load_workspace_wheel_recipes(resolved_wheel_lib_dir)
+        synced = sync_workspace_wheels_to_store(resolved_wheel_lib_dir, tool_library)
+        synced_wheel_tool_ids_set.update(t.tool_id for t in synced)
+        return {
+            "tools": [
+                {
+                    **t.model_dump(),
+                    "effective_diameter_mm": round(t.effective_diameter_mm, 6),
+                    "effective_length_mm": round(t.effective_length_mm, 6),
+                    "effective_stickout_mm": round(t.effective_stickout_mm, 6),
+                    "commanded_flute_c_angles_deg": t.commanded_flute_c_angles_deg,
+                }
+                for t in tools
+            ],
+            "wheels": [
+                {
+                    **w.model_dump(),
+                    "effective_diameter_mm": round(w.effective_diameter_mm, 6),
+                    "synced_tool_id": w.synced_tool_id,
+                }
+                for w in wheels
+            ],
+            "synced_wheel_tool_ids": [t.tool_id for t in synced],
+        }
+
+    def _resolve_cert_tool_recipe(body: GrinderCertificationRunRequest) -> GrinderToolRecipe:
+        try:
+            if body.tool_recipe is not None:
+                raw_tr = dict(body.tool_recipe)
+                fallback_id = (body.tool_recipe_id or "").strip() or str(
+                    raw_tr.get("recipe_id") or "custom_tool_recipe"
+                )
+                if "diameter_mm" in raw_tr:
+                    raw_tr.setdefault("recipe_id", fallback_id)
+                    raw_tr.setdefault("name", str(raw_tr.get("name") or fallback_id))
+                    recipe = GrinderToolRecipe.model_validate(raw_tr)
+                else:
+                    recipe = GrinderToolRecipe.from_workspace_dict(fallback_id, raw_tr)
+            else:
+                req_tid = (body.tool_recipe_id or "10mm_4flute_standard").strip()
+                ws_tools = {
+                    t.recipe_id: t for t in load_workspace_tool_recipes(resolved_tool_lib_dir)
+                }
+                if req_tid not in ws_tools:
+                    raise HTTPException(
+                        status_code=404,
+                        detail=f"Workspace tool recipe '{req_tid}' not found",
+                    )
+                recipe = ws_tools[req_tid]
+
+            overrides: Dict[str, Any] = {}
+            if body.flute_c_angles_deg is not None and len(body.flute_c_angles_deg) > 0:
+                overrides["num_flutes"] = len(body.flute_c_angles_deg)
+                overrides["flute_c_angles_deg"] = [float(a) for a in body.flute_c_angles_deg]
+            if body.c0_datum_deg is not None:
+                overrides["c0_datum_deg"] = float(body.c0_datum_deg)
+            if overrides:
+                recipe = GrinderToolRecipe.model_validate({**recipe.model_dump(), **overrides})
+            return recipe
+        except HTTPException:
+            raise
+        except (ValidationError, ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid tool recipe: {exc}") from exc
+
+    def _resolve_cert_wheel_recipe(
+        wheel_recipe_id: Optional[str],
+    ) -> Optional[GrinderWheelRecipe]:
+        if wheel_recipe_id is None or not wheel_recipe_id.strip():
+            return None
+        wid = wheel_recipe_id.strip()
+        wheels = load_workspace_wheel_recipes(resolved_wheel_lib_dir)
+        for w in wheels:
+            if w.recipe_id == wid or w.synced_tool_id == wid:
+                return w
+        raise HTTPException(
+            status_code=404,
+            detail=f"Workspace wheel recipe '{wid}' not found",
+        )
+
+    @app.post("/api/machines/{machine_id}/certification/run")
+    async def post_run_grinder_certification(
+        machine_id: str,
+        body: GrinderCertificationRunRequest,
+    ) -> Dict[str, Any]:
+        if body.allow_live_hardware:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Live hardware execution is strictly locked off "
+                    "(allow_live_hardware=False required)."
+                ),
+            )
+        bundle = store.get_bundle(machine_id)
+        base_manifest = bundle.base_manifest or bundle.manifest
+        if base_manifest.machine_category != "grinder" or not any(
+            lk.id == "grinding_wheel" for lk in base_manifest.links
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Machine '{bundle.machine_id}' is not a grinder package",
+            )
+
+        gcode_source: Union[str, bytes]
+        if body.gcode_text is not None and body.gcode_text.strip():
+            gcode_source = body.gcode_text
+            resolved_prog_name = (
+                (body.program_name or "").strip()
+                or (body.workspace_sample_filename or "").strip()
+                or "certified_program.nc"
+            )
+        elif body.workspace_sample_filename is not None and body.workspace_sample_filename.strip():
+            sample_path = _validate_sample_filename(
+                body.workspace_sample_filename.strip(),
+                resolved_output_dir,
+            )
+            gcode_source = sample_path.read_bytes()
+            resolved_prog_name = (body.program_name or "").strip() or sample_path.name
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="Provide either 'gcode_text' or 'workspace_sample_filename'.",
+            )
+
+        resolved_tool = _resolve_cert_tool_recipe(body)
+        resolved_wheel = _resolve_cert_wheel_recipe(body.wheel_recipe_id)
+        if resolved_wheel is not None:
+            synced = sync_workspace_wheels_to_store(resolved_wheel_lib_dir, tool_library)
+            synced_wheel_tool_ids_set.update(t.tool_id for t in synced)
+
+        try:
+            base_targets = CertificationTargets.from_tool_recipe(resolved_tool).model_dump()
+            if body.targets is not None:
+                for k, v in body.targets.items():
+                    if k == "target_secondary_clearance_deg" or v is not None:
+                        base_targets[k] = v
+            resolved_targets = CertificationTargets.model_validate(base_targets)
+        except (ValidationError, ValueError, TypeError) as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid certification targets: {exc}",
+            ) from exc
+
+        def _exec_cert() -> Tuple[
+            Any,
+            bytes,
+            str,
+            List[FrameRecord],
+            GrindingSubtractivePlugin,
+            Any,
+            LinkSolid,
+            Optional[ToolDefinition],
+        ]:
+            report_obj, stl_raw, md_raw, cert_frames, cert_plug = run_grinder_cam_certification(
+                gcode_source,
+                base_manifest,
+                machine_dir=bundle.machine_dir,
+                program_name=resolved_prog_name,
+                tool_recipe=resolved_tool,
+                wheel_recipe=resolved_wheel,
+                targets=resolved_targets,
+                datum_mode=body.datum_mode,
+                wcs_offsets=body.wcs_offsets,
+                max_steps_per_block=body.max_steps_per_block,
+                output_dir=None,
+                wheel_library_dir=resolved_wheel_lib_dir,
+            )
+            wp_solid = build_workpiece_blank_solid(
+                diameter_mm=resolved_tool.effective_diameter_mm,
+                length_mm=resolved_tool.effective_length_mm,
+                stickout_mm=resolved_tool.effective_stickout_mm,
+            )
+            wheel_def_opt = (
+                wheel_recipe_to_tool_definition(resolved_wheel)
+                if resolved_wheel is not None
+                else None
+            )
+            active_wheel_solid = (
+                build_tool_link_solid(wheel_def_opt)
+                if wheel_def_opt is not None
+                else (bundle.base_solids or bundle.solids).get("grinding_wheel")
+            )
+            gcode_str = (
+                decode_gcode_bytes(gcode_source)
+                if isinstance(gcode_source, (bytes, bytearray))
+                else str(gcode_source)
+            )
+            use_touch_off = body.datum_mode in ("auto_probe_and_touch_off", "touch_off_only")
+            compile_res_obj, _ = compile_gcode_to_frames(
+                gcode_str,
+                base_manifest,
+                program_name=resolved_prog_name,
+                wcs_offsets=body.wcs_offsets,
+                touch_off_workpiece_tip=use_touch_off,
+                max_steps_per_block=body.max_steps_per_block,
+                tool_solid=active_wheel_solid,
+                workpiece_solid=wp_solid,
+            )
+            return (
+                report_obj,
+                stl_raw,
+                md_raw,
+                cert_frames,
+                cert_plug,
+                compile_res_obj,
+                wp_solid,
+                wheel_def_opt,
+            )
+
+        try:
+            (
+                report,
+                stl_bytes,
+                md_text,
+                cert_frames,
+                cert_plugin,
+                compile_res,
+                wp_solid,
+                wheel_def_opt,
+            ) = await asyncio.to_thread(_exec_cert)
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        cert_artifact_cache.put(
+            bundle.machine_id,
+            program_name=resolved_prog_name,
+            json_bytes=report.model_dump_json(indent=2).encode("utf-8"),
+            markdown_bytes=md_text.encode("utf-8"),
+            stl_bytes=stl_bytes,
+        )
+
+        if body.sync_to_session:
+            bundle.workpiece_solid = wp_solid
+            bundle.glb_cache.pop(WORKPIECE_ID, None)
+            if wheel_def_opt is not None:
+                tooling_manager.mount_tool_on_bundle(
+                    bundle.machine_id,
+                    tool_id=wheel_def_opt.tool_id,
+                    target_link_id="grinding_wheel",
+                )
+            program_manager.set_program(
+                bundle.machine_id,
+                compile_res.msteps_doc,
+                cert_frames,
+                resolved_prog_name,
+            )
+
+            fallback_probe: Optional[ProbeTriggerEvent] = None
+            if report.datum_summary.probe_events:
+                pe0 = report.datum_summary.probe_events[-1]
+                fallback_probe = ProbeTriggerEvent(
+                    sensor_id=str(pe0.get("sensor_id", "LTC0_TOOL_SETTER")),
+                    plc_input=str(pe0.get("plc_input", "IN20")),
+                    fraction_t=float(pe0.get("fraction_t", 0.5)),
+                    latched_axes={
+                        str(k): float(v)
+                        for k, v in dict(pe0.get("latched_axes", {})).items()
+                    },
+                    overtravel_mm=float(pe0.get("overtravel_mm", 0.0)),
+                    overtravel_exceeded=bool(pe0.get("overtravel_exceeded", False)),
+                    fault_code=pe0.get("fault_code"),
+                    bisection_iterations=int(pe0.get("bisection_iterations", 14)),
+                )
+
+            sessions = session_registry.sessions_for_machine(bundle.machine_id)
+            bcast_frame: Optional[Dict[str, Any]] = None
+            bcast_mesh: Optional[bytes] = None
+            for idx_s, sess in enumerate(sessions):
+                s_frame, s_mesh = await asyncio.to_thread(
+                    sess.sync_certified_run,
+                    frames=cert_frames,
+                    cert_plugin=cert_plugin,
+                    tool_recipe=resolved_tool,
+                    wheel_def=wheel_def_opt,
+                    workpiece_solid=wp_solid,
+                    program_name=resolved_prog_name,
+                    verdict=report.verdict,
+                    initial_axes=compile_res.msteps_doc.initial_axes or None,
+                    fallback_latch=fallback_probe,
+                )
+                if idx_s == 0:
+                    bcast_frame = s_frame
+                    bcast_mesh = s_mesh
+
+            if bcast_frame is not None:
+                await sim_subscribers.broadcast(
+                    bundle.machine_id,
+                    bcast_frame,
+                    bcast_mesh,
+                    throttle_mesh=False,
+                )
+
+        payload = report.model_dump()
+        payload["compile_result"] = compile_res.model_dump()
+        return payload
+
+    @app.get("/api/machines/{machine_id}/certification/latest/{artifact_kind}")
+    def get_latest_certification_artifact(
+        machine_id: str,
+        artifact_kind: str,
+    ) -> Response:
+        bundle = store.get_bundle(machine_id)
+        kind = artifact_kind.strip().lower()
+        if kind not in ("json", "markdown", "md", "stl"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported artifact_kind '{artifact_kind}'. Expected json, markdown, or stl.",
+            )
+        cached = cert_artifact_cache.get(bundle.machine_id)
+        if cached is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"No certification run cached for machine '{bundle.machine_id}'",
+            )
+        if kind == "json":
+            return Response(
+                content=cached.json_bytes,
+                media_type="application/json",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{cached.program_stem}.cert.json"'
+                },
+            )
+        if kind in ("markdown", "md"):
+            return Response(
+                content=cached.markdown_bytes,
+                media_type="text/markdown; charset=utf-8",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{cached.program_stem}.cert.md"'
+                },
+            )
+        if not cached.stl_bytes:
+            raise HTTPException(
+                status_code=404,
+                detail="Post-grind STL unavailable (empty remaining workpiece stock).",
+            )
+        return Response(
+            content=cached.stl_bytes,
+            media_type="model/stl",
+            headers={
+                "Content-Disposition": f'attachment; filename="{cached.program_stem}_ground.stl"'
+            },
+        )
 
     @app.websocket("/ws/telemetry")
     async def ws_telemetry(

@@ -160,3 +160,10 @@ M0 (Governance, Contracts v1.1, verify_gate.ps1, Env Audit)
 
 ### M9 — Live PLC/CNC Variable Mapper (`ConfigEditor`) & 1-Click Single-Port Launcher
 - **Scope:** Declarative UI mapping between `SMC606-IEC` Modbus/TCP registers and machine joint/sensor IDs + single-port FastAPI static bundle launcher (`start_studio.ps1`).
+
+### M10 — Internal Git Baseline (`v1.1.0-hardened`) & Closed-Loop Grinder CAM Certification Gate
+- **Scope:** Initialize clean internal Git repository inside `machine_sim_studio/` tagged `v1.1.0-hardened` (`4534a66`), synchronize `resources/tool_library/*.json` (`2/3/4+` equal & unequal `C` flute pitch + `C0` datum) and `resources/wheel_library/*.json` (`1A1`, `12V9`, `11V9` with wear compensation) strictly read-only, and deliver the automated closed-loop pre-release certification gate (`Probe LTC0 / IN20 < 0.1 um & Touch-Off G54 -> Swept 3D Boolean Grinding -> Multi-Flute 2D Slice Metrology -> Collision, Heel-Drag & Overtravel Gate`) before authorizing any `.nc` program for `SMC604/606` (`allow_live_hardware = False`).
+- **Key Artifacts:**
+  - `backend/src/machine_sim/certification/{workspace_catalog.py, grinder_cert_gate.py, cli.py}` + `scripts/certify_cam.ps1` + FastAPI endpoints (`GET /api/grinder/workspace-library`, `POST /api/machines/{id}/certification/run`, `GET /api/machines/{id}/certification/latest/{json|markdown|stl}`).
+  - `frontend/src/utils/certificationHelpers.ts`, `frontend/tests/m10CertificationUx.test.ts`, and quick-run certification UX in `GcodeDebuggerPanel.tsx`, `MetrologyPanel.tsx`, and `App.tsx` (`Flute 1..Z` slice switcher + `.cert.json`/`.cert.md`/`_ground.stl` exports).
+- **Hard Exit Gate (M10):** `scripts/verify_gate.ps1 -Milestone All -CheckGitCleanOutsideStudio` exits `0` with `core/` & frozen `v1.1` contracts 100% unmodified and `2,483` workspace files outside `machine_sim_studio/` 100% untouched.

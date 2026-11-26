@@ -475,3 +475,218 @@ def test_m10_certified_pass_for_2_3_4_equal_and_4_unequal_flutes_plus_cli(
     assert exit_fail == 2
     assert (cli_fail_out / "planner_legacy_mode.cert.json").is_file()
 
+
+def test_m10_fastapi_workspace_library_and_certification_rest_plus_ws_sync() -> None:
+    """Verify M10.4 FastAPI endpoints, allow_live_hardware=False 403 guard, artifact downloads,
+    and live `/ws/sim` SimStateFrame + binary `0x01` post-grind mesh synchronization.
+    """
+    import struct
+    import trimesh
+    from fastapi.testclient import TestClient
+
+    from machine_sim.certification.grinder_cert_gate import generate_reference_endface_gcode
+    from machine_sim.core.manifest_schema import MachineManifest
+    from machine_sim.server.app import create_app
+
+    before_tool_hashes = _sha256_dir_files(TOOL_LIB_DIR)
+    before_wheel_hashes = _sha256_dir_files(WHEEL_LIB_DIR)
+    before_out_hashes = _sha256_dir_files(OUTPUT_DIR)
+
+    app = create_app()
+    client = TestClient(app)
+
+    # 1. Auto-synced workspace wheels in tool_library without mutating DEFAULT_TOOLS or T1..T4
+    r_tools = client.get("/api/tools")
+    assert r_tools.status_code == 200
+    all_tool_ids = {t["tool_id"] for t in r_tools.json()}
+    assert {t.tool_id for t in DEFAULT_TOOLS}.issubset(all_tool_ids)
+
+    r_default_tl = client.get("/api/machines/mr_ae20_4axis_grinder/tooling")
+    assert r_default_tl.status_code == 200
+    assert r_default_tl.json()["pockets"] == {
+        "T1": "wheel_12v9_d125_rim10",
+        "T2": "wheel_1a1_d150_w16",
+        "T3": "wheel_11v9_d100_rim8",
+        "T4": "endmill_flat_d10_l75",
+    }
+
+    # 2. GET /api/grinder/workspace-library
+    r_ws_lib = client.get("/api/grinder/workspace-library")
+    assert r_ws_lib.status_code == 200
+    ws_lib = r_ws_lib.json()
+    ws_tool_ids = {t["recipe_id"] for t in ws_lib["tools"]}
+    ws_wheel_ids = {w["recipe_id"] for w in ws_lib["wheels"]}
+    assert {"10mm_4flute_standard", "12mm_4flute_long", "6mm_2flute"}.issubset(ws_tool_ids)
+    assert {
+        "11V9_Cup_Diamond_100x8_D220",
+        "12V9_Dish_Diamond_125x10_D150",
+        "1A1_CBN_150x20_B150",
+        "1A1_Diamond_125x15_D150",
+    }.issubset(ws_wheel_ids)
+    assert len(ws_lib["synced_wheel_tool_ids"]) >= 4
+    assert set(ws_lib["synced_wheel_tool_ids"]).issubset(all_tool_ids)
+
+    # 3. Hardware interlock: allow_live_hardware=True MUST be rejected with HTTP 403
+    r_forbidden = client.post(
+        "/api/machines/mr_ae20_4axis_grinder/certification/run",
+        json={
+            "workspace_sample_filename": "planner_legacy_mode.nc",
+            "allow_live_hardware": True,
+        },
+    )
+    assert r_forbidden.status_code == 403
+
+    # Latest artifact before any run -> 404
+    assert (
+        client.get("/api/machines/mr_ae20_4axis_grinder/certification/latest/json").status_code
+        == 404
+    )
+
+    # 4. Live /ws/sim session sync on 5-axis unequal-pitch certification with 12V9 workspace wheel
+    five_ax_dir = STUDIO_ROOT / "machines" / "custom_5axis_xyzbc_grinder"
+    manifest_5ax = MachineManifest.load_file(five_ax_dir / "machine.json")
+    wheels_map = {w.recipe_id: w for w in load_workspace_wheel_recipes(WHEEL_LIB_DIR)}
+    w_12v9 = wheels_map["12V9_Dish_Diamond_125x10_D150"]
+    w_12v9_solid = build_tool_link_solid(wheel_recipe_to_tool_definition(w_12v9))
+
+    t4_unequal = GrinderToolRecipe(
+        recipe_id="10mm_4f_unequal_rest",
+        name="10mm 4-Flute Unequal REST",
+        diameter_mm=10.0,
+        num_flutes=4,
+        flute_length_mm=25.0,
+        overall_length_mm=75.0,
+        shank_diameter_mm=10.0,
+        primary_clearance_deg=8.0,
+        secondary_clearance_deg=20.0,
+        primary_land_width_mm=1.0,
+        c0_datum_deg=12.5,
+        flute_c_angles_deg=[0.0, 85.0, 180.0, 265.0],
+    )
+    nc_unequal = generate_reference_endface_gcode(
+        manifest_5ax,
+        t4_unequal,
+        wheel_solid=w_12v9_solid,
+        include_probe=True,
+    )
+
+    with client.websocket_connect("/ws/sim") as ws:
+        _init_frame = ws.receive_json()
+        ws.send_json({"cmd": "select_machine", "machine_id": "custom_5axis_xyzbc_grinder"})
+        sel_frame = ws.receive_json()
+        assert sel_frame["machine_id"] == "custom_5axis_xyzbc_grinder"
+
+        r_cert = client.post(
+            "/api/machines/custom_5axis_xyzbc_grinder/certification/run",
+            json={
+                "gcode_text": nc_unequal,
+                "program_name": "ws_cert_unequal_4f.nc",
+                "tool_recipe": t4_unequal.model_dump(),
+                "wheel_recipe_id": "12V9_Dish_Diamond_125x10_D150",
+                "targets": {
+                    "target_primary_clearance_deg": 8.0,
+                    "primary_tol_deg": 0.4,
+                    "target_secondary_clearance_deg": 20.0,
+                    "secondary_tol_deg": 0.6,
+                    "target_land_width_mm": 1.0,
+                    "land_tol_mm": 0.10,
+                },
+                "datum_mode": "raw_wcs",
+                "max_steps_per_block": 4,
+                "sync_to_session": True,
+                "allow_live_hardware": False,
+            },
+        )
+        assert r_cert.status_code == 200, r_cert.text
+        cert_data = r_cert.json()
+        assert cert_data["verdict"] == "PASS", cert_data["failure_reasons"]
+        assert cert_data["smc604_606_release_authorized"] is True
+        assert cert_data["allow_live_hardware"] is False
+        assert cert_data["wheel_recipe_id"] == "12V9_Dish_Diamond_125x10_D150"
+        assert len(cert_data["flute_results"]) == 4
+
+        # Drain WS messages triggered by sync_to_session=True: expect SimStateFrame + 0x01 binary mesh
+        got_sim_frame = None
+        got_bin_mesh = None
+        for _ in range(4):
+            msg = ws.receive()
+            if msg.get("text") is not None:
+                import json as _json
+
+                parsed = _json.loads(msg["text"])
+                if parsed.get("type") == "sim_state":
+                    got_sim_frame = parsed
+            elif msg.get("bytes") is not None:
+                got_bin_mesh = msg["bytes"]
+            if got_sim_frame is not None and got_bin_mesh is not None:
+                break
+
+        assert got_sim_frame is not None
+        assert got_sim_frame["machine_id"] == "custom_5axis_xyzbc_grinder"
+        assert got_sim_frame["total_frames"] == cert_data["trajectory_safety"]["total_frames"]
+        assert got_sim_frame["stock_removed_volume_mm3"] == pytest.approx(
+            cert_data["subtractive_summary"]["removed_volume_mm3"], abs=1e-2
+        )
+
+        assert got_bin_mesh is not None
+        assert got_bin_mesh[0] == 0x01
+        v_cnt, i_cnt = struct.unpack_from("<II", got_bin_mesh, 1)
+        assert v_cnt > 20 and i_cnt > 60
+
+        # Live WS metrology slice on Flute #2 of the synced post-grind stock
+        fl2_phi = cert_data["flute_results"][1]["slice_azimuth_deg"]
+        ws.send_json(
+            {
+                "cmd": "inspect_metrology",
+                "query": {"radius_mm": 3.75, "flute_angle_deg": fl2_phi},
+            }
+        )
+        met_msg = ws.receive_json()
+        assert met_msg["type"] == "metrology_report"
+        assert met_msg["report"]["primary_clearance_deg"] == pytest.approx(8.0, abs=0.35)
+        assert met_msg["report"]["secondary_clearance_deg"] == pytest.approx(20.0, abs=0.45)
+        assert met_msg["report"]["land_width_mm"] == pytest.approx(1.0, abs=0.08)
+
+    # 5. Latest artifact downloads: json, markdown, stl + invalid kind 400
+    r_dl_json = client.get("/api/machines/custom_5axis_xyzbc_grinder/certification/latest/json")
+    assert r_dl_json.status_code == 200
+    assert r_dl_json.json()["verdict"] == "PASS"
+
+    r_dl_md = client.get("/api/machines/custom_5axis_xyzbc_grinder/certification/latest/markdown")
+    assert r_dl_md.status_code == 200
+    assert "PASS" in r_dl_md.text and "ws_cert_unequal_4f.nc" in r_dl_md.text
+
+    r_dl_stl = client.get("/api/machines/custom_5axis_xyzbc_grinder/certification/latest/stl")
+    assert r_dl_stl.status_code == 200
+    assert len(r_dl_stl.content) > 84
+    tm_dl = trimesh.load_mesh(trimesh.util.wrap_as_stream(r_dl_stl.content), file_type="stl")
+    assert tm_dl.is_watertight
+
+    assert (
+        client.get("/api/machines/custom_5axis_xyzbc_grinder/certification/latest/exe").status_code
+        == 400
+    )
+
+    # 6. Workspace sample certification via workspace_sample_filename
+    r_ws_sample = client.post(
+        "/api/machines/mr_ae20_4axis_grinder/certification/run",
+        json={
+            "workspace_sample_filename": "endface_grinding_10mm_4flute.nc",
+            "tool_recipe_id": "10mm_4flute_standard",
+            "datum_mode": "auto_probe_and_touch_off",
+            "max_steps_per_block": 2,
+            "sync_to_session": False,
+        },
+    )
+    assert r_ws_sample.status_code == 200
+    sample_rep = r_ws_sample.json()
+    assert sample_rep["verdict"] == "FAIL"
+    assert sample_rep["smc604_606_release_authorized"] is False
+    assert sample_rep["datum_summary"]["probe_latched"] is True
+
+    # Workspace boundary strictly untouched
+    assert _sha256_dir_files(TOOL_LIB_DIR) == before_tool_hashes
+    assert _sha256_dir_files(WHEEL_LIB_DIR) == before_wheel_hashes
+    assert _sha256_dir_files(OUTPUT_DIR) == before_out_hashes
+
+

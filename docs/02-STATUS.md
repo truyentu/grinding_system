@@ -1,9 +1,9 @@
 # 02 — Project Status & Environment Baseline
 
 - **Last Updated:** 2026-11-26
-- **Active Milestone:** `M10` — Git Baseline (`v1.1.0-hardened`) & Closed-Loop Grinder CAM Certification Gate (`CHECKPOINT M10.1–M10.3 GREEN`)
-- **Current State:** `M10_CHECKPOINT_ENGINE_AND_CLI_GREEN_READY_FOR_REST_AND_UI`
-- **Active Milestone Plan:** `docs/plans/M10-GIT-BASELINE-AND-CAM-CERTIFICATION-PLAN.md` (Approved by user; `M10.1..M10.3` complete & verified, `M10.4..M10.6` queued next)
+- **Active Milestone:** `M10` — Git Baseline (`v1.1.0-hardened`) & Closed-Loop Grinder CAM Certification Gate (`PASSED`)
+- **Current State:** `M10_ALL_GATES_PASSED_SMC604_606_CERTIFICATION_GATE_READY`
+- **Active Milestone Plan:** *(None — `M0` through `M10` completed & verified)*
 - **Completed Milestone Plans:**
   - `docs/plans/M1-CORE-ENGINE-PLAN.md`
   - `docs/plans/M2-STUDIO-AND-GRINDERS-PLAN.md`
@@ -14,7 +14,8 @@
   - `docs/plans/M7-CAD-MACHINE-BUILDER-PLAN.md`
   - `docs/plans/M8-GCODE-STEPS-AND-TOOLING-PLAN.md`
   - `docs/plans/M9-PLC-CONFIG-EDITOR-AND-PRODUCTION-PLAN.md`
-- **Next Action:** Present independent M9 & `All-Gate (M0–M9)` verification report to user and run live Single-Port Studio (`http://127.0.0.1:8000/`).
+  - `docs/plans/M10-GIT-BASELINE-AND-CAM-CERTIFICATION-PLAN.md`
+- **Next Action:** Synthesize `M10`-certified collision-free CAM post-processor & bench-ready `SMC604/606` (`XYZ+C`) motion/probe generator on top of the verified closed-loop gate.
 
 ---
 
@@ -33,6 +34,7 @@
 | **M8** | Multi-Dialect G-Code / ISO -> `MachineSteps` & `ToolSet`/`Tooling` Library | `PASSED` *(User Approved)* | `verify_gate.ps1 -Milestone M8` (`10/10`, `119/119 pytest`, `npm run build` 0 errors, `48/48` FE tests, 3 real `output/*.nc` compiled + `1A1<->12V9` hot-swap verified) |
 | **M9** | Live PLC/CNC Variable Mapper (`ConfigEditor`) & 1-Click Production Launcher | `PASSED` *(User Approved)* | `verify_gate.ps1 -Milestone M9` (`6/6`, `128/128 pytest`, `npm run build` 0 errors, `53/53` FE tests, `start_studio.ps1 -DryRun` exit 0, `-Milestone All` M0–M9 PASSED) |
 | **Post-M9** | Adversarial Audit Remediation (`P0 + P1 + P2`) & `ADR-008` Core Helper Hardening | `PASSED` *(Verified)* | `verify_gate.ps1 -Milestone All` (`332/332`, `147/147 pytest`, `54/54` FE tests, `npm run build` 0 errors, `start_studio.ps1 -DryRun` exit 0) |
+| **M10** | Internal Git Baseline (`v1.1.0-hardened` = `4534a66`) & Closed-Loop Grinder CAM Certification Gate | `PASSED` *(Verified)* | `verify_gate.ps1 -Milestone All -CheckGitCleanOutsideStudio` (`355/355`, `151/151 pytest`, `59/59` FE tests, `npm run build` 0 errors, 3 real `output/*.nc` audited, `2,483` outside-studio files intact) |
 
 ---
 
@@ -56,5 +58,5 @@ Updated after user-approved per-user installation (`2026-11-25`):
 
 - **Workspace Root:** `c:\Users\Kamira Industries\Documents\project\Grinding_control`
 - **Pre-existing Files Outside `machine_sim_studio/`:** `2,483` files (unmodified, zero deletions).
-- **Git Repository Status:** `git.exe` installed; no `.git` directory exists in `Grinding_control` unless initialized by explicit user request.
+- **Git Repository Status:** `git.exe` installed; isolated Git repository initialized inside `machine_sim_studio/.git` (`main`, baseline tag `v1.1.0-hardened` at `4534a66`); no `.git` directory exists in outer `Grinding_control`.
 - **Frozen Contracts:** `docs/contracts/` (`v1.1.0-frozen`, 7 files) — read-only for M1–M6 workers.

@@ -1,16 +1,28 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
+  CertificationDatumMode,
   FeedMode,
   GcodeCompileRequestDTO,
   GcodeCompileResponseDTO,
   GcodeDialect,
   GcodeLineMapDTO,
+  GrinderCertificationReportDTO,
+  GrinderCertificationRunRequestDTO,
+  GrinderToolRecipeDTO,
+  GrinderWheelRecipeDTO,
   MachineCategory,
   SimStateFrame,
   WorkspaceGcodeSampleContentDTO,
   WorkspaceGcodeSampleDTO,
+  WorkspaceGrinderLibraryDTO,
 } from "../types/sim.ts";
-import { GCODE_DIALECTS } from "../types/sim.ts";
+import { CERTIFICATION_DATUM_MODES, GCODE_DIALECTS } from "../types/sim.ts";
+import {
+  buildTargetsFromRecipe,
+  detectPitchMode,
+  formatFluteAnglesCsv,
+  parseFluteAnglesCsv,
+} from "../utils/certificationHelpers.ts";
 import {
   buildPreviewLinesFromGcodeText,
   decodeGcodeBytes,
@@ -32,7 +44,18 @@ export interface GcodeDebuggerPanelProps {
   onClearBreakpoints: () => void;
   onStepFrame: (frameIndex: number) => void;
   onProgramLoaded?: () => void;
+  certifying?: boolean;
+  onRunCertification?: (
+    req: GrinderCertificationRunRequestDTO,
+  ) => Promise<GrinderCertificationReportDTO | null>;
+  onRegisterQuickCertify?: (trigger: (() => Promise<void>) | null) => void;
 }
+
+const DATUM_MODE_LABELS: Record<CertificationDatumMode, string> = {
+  auto_probe_and_touch_off: "Auto Probe LTC0 (<0.1µm) + Touch-Off G54",
+  touch_off_only: "Touch-Off G54 Only (No Probe)",
+  raw_wcs: "Raw WCS (As-Programmed G54)",
+};
 
 const DIALECT_LABELS: Record<GcodeDialect, string> = {
   auto: "auto (detect)",
@@ -143,6 +166,9 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
   onClearBreakpoints,
   onStepFrame,
   onProgramLoaded,
+  certifying = false,
+  onRunCertification,
+  onRegisterQuickCertify,
 }) => {
   const defaultExpanded =
     machineCategory !== "pressbrake" && !isM6MachineCategory(machineCategory);
@@ -158,6 +184,26 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
   const [g54Y, setG54Y] = useState<string>("0");
   const [g54Z, setG54Z] = useState<string>("0");
 
+  // M10.5 Grinder CAM Certification Quick-Run Config
+  const [wsTools, setWsTools] = useState<GrinderToolRecipeDTO[]>([]);
+  const [wsWheels, setWsWheels] = useState<GrinderWheelRecipeDTO[]>([]);
+  const [selectedToolRecipeId, setSelectedToolRecipeId] = useState<string>(
+    "10mm_4flute_standard",
+  );
+  const [selectedWheelRecipeId, setSelectedWheelRecipeId] =
+    useState<string>("");
+  const [fluteAnglesCsv, setFluteAnglesCsv] = useState<string>(
+    "0, 90, 180, 270",
+  );
+  const [c0DatumInput, setC0DatumInput] = useState<string>("0");
+  const [targetPrimaryInput, setTargetPrimaryInput] = useState<string>("8.0");
+  const [targetSecondaryInput, setTargetSecondaryInput] =
+    useState<string>("20.0");
+  const [targetLandInput, setTargetLandInput] = useState<string>("1.0");
+  const [certDatumMode, setCertDatumMode] = useState<CertificationDatumMode>(
+    "auto_probe_and_touch_off",
+  );
+
   const [compileResult, setCompileResult] =
     useState<GcodeCompileResponseDTO | null>(null);
   const [viewMode, setViewMode] = useState<"debugger" | "editor">("debugger");
@@ -167,6 +213,44 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const activeLineRef = useRef<HTMLDivElement | null>(null);
+
+  const applyToolRecipeDefaults = useCallback((recipe: GrinderToolRecipeDTO) => {
+    setFluteAnglesCsv(formatFluteAnglesCsv(recipe.flute_c_angles_deg));
+    setC0DatumInput(String(recipe.c0_datum_deg ?? 0));
+    setTargetPrimaryInput(String(recipe.primary_clearance_deg));
+    setTargetSecondaryInput(
+      recipe.secondary_clearance_deg !== null &&
+        recipe.secondary_clearance_deg !== undefined
+        ? String(recipe.secondary_clearance_deg)
+        : "",
+    );
+    setTargetLandInput(String(recipe.primary_land_width_mm));
+  }, []);
+
+  useEffect(() => {
+    if (machineCategory !== "grinder") return;
+    const controller = new AbortController();
+    void fetch("/api/grinder/workspace-library", { signal: controller.signal })
+      .then(async (res) => {
+        if (!res.ok) return;
+        const data = (await res.json()) as WorkspaceGrinderLibraryDTO;
+        const tools = Array.isArray(data.tools) ? data.tools : [];
+        const wheels = Array.isArray(data.wheels) ? data.wheels : [];
+        setWsTools(tools);
+        setWsWheels(wheels);
+        if (tools.length > 0) {
+          const preferred =
+            tools.find((t) => t.recipe_id === "10mm_4flute_standard") ??
+            tools[0];
+          setSelectedToolRecipeId(preferred.recipe_id);
+          applyToolRecipeDefaults(preferred);
+        }
+      })
+      .catch(() => {
+        // Ignore transient fetch cancellations
+      });
+    return () => controller.abort();
+  }, [machineCategory, applyToolRecipeDefaults]);
 
   // Reset compiled map when switching machines so stale frames never linger.
   useEffect(() => {
@@ -490,6 +574,162 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
     }
     void compileGcode({ touchOffTip: true });
   }, [compileGcode, compileResult?.suggested_touch_off_g54]);
+
+  const parsedFluteAngles = useMemo(
+    () => parseFluteAnglesCsv(fluteAnglesCsv),
+    [fluteAnglesCsv],
+  );
+
+  const activePitchMode = useMemo(() => {
+    if (!parsedFluteAngles.valid || parsedFluteAngles.angles.length === 0) {
+      const matched = wsTools.find((t) => t.recipe_id === selectedToolRecipeId);
+      return matched?.pitch_mode ?? "equal";
+    }
+    return detectPitchMode(parsedFluteAngles.angles);
+  }, [parsedFluteAngles, selectedToolRecipeId, wsTools]);
+
+  const handleSelectToolRecipe = useCallback(
+    (nextRecipeId: string) => {
+      setSelectedToolRecipeId(nextRecipeId);
+      const matched = wsTools.find((t) => t.recipe_id === nextRecipeId);
+      if (matched) {
+        applyToolRecipeDefaults(matched);
+      }
+    },
+    [applyToolRecipeDefaults, wsTools],
+  );
+
+  const handleCertifyCam = useCallback(async () => {
+    if (!onRunCertification) return;
+    if (!parsedFluteAngles.valid) {
+      setErrorText(parsedFluteAngles.error ?? "Invalid flute C angles.");
+      return;
+    }
+    const hasInlineGcode = gcodeText.trim().length > 0;
+    if (!hasInlineGcode && !selectedSample) {
+      setErrorText(
+        "Select a workspace .nc sample or enter G-code before certifying CAM.",
+      );
+      return;
+    }
+
+    const matchedRecipe = wsTools.find(
+      (t) => t.recipe_id === selectedToolRecipeId,
+    );
+    const primVal = parseFloat(targetPrimaryInput);
+    const secTrimmed = targetSecondaryInput.trim();
+    const secVal = secTrimmed.length > 0 ? parseFloat(secTrimmed) : null;
+    const landVal = parseFloat(targetLandInput);
+
+    const baseTargets = matchedRecipe
+      ? buildTargetsFromRecipe(matchedRecipe)
+      : {
+          target_primary_clearance_deg: 8.0,
+          primary_tol_deg: 0.5,
+          target_secondary_clearance_deg: 20.0,
+          secondary_tol_deg: 0.8,
+          target_land_width_mm: 1.0,
+          land_tol_mm: 0.15,
+          min_land_width_mm: 0.3,
+          max_apex_drop_mm: 0.25,
+        };
+
+    const targetsPayload = {
+      ...baseTargets,
+      target_primary_clearance_deg:
+        Number.isFinite(primVal) && primVal > 0
+          ? primVal
+          : baseTargets.target_primary_clearance_deg,
+      target_secondary_clearance_deg:
+        secVal === null
+          ? null
+          : Number.isFinite(secVal) && secVal > 0
+            ? secVal
+            : baseTargets.target_secondary_clearance_deg,
+      target_land_width_mm:
+        Number.isFinite(landVal) && landVal > 0
+          ? landVal
+          : baseTargets.target_land_width_mm,
+    };
+
+    const reqPayload: GrinderCertificationRunRequestDTO = {
+      gcode_text: hasInlineGcode ? gcodeText : null,
+      workspace_sample_filename: hasInlineGcode ? null : selectedSample,
+      program_name: hasInlineGcode
+        ? programName.trim() || "program.nc"
+        : selectedSample,
+      tool_recipe_id: selectedToolRecipeId || "10mm_4flute_standard",
+      flute_c_angles_deg:
+        parsedFluteAngles.angles.length > 0 ? parsedFluteAngles.angles : null,
+      c0_datum_deg: parseFiniteOrZero(c0DatumInput),
+      wheel_recipe_id: selectedWheelRecipeId || null,
+      targets: targetsPayload,
+      datum_mode: certDatumMode,
+      wcs_offsets:
+        certDatumMode === "raw_wcs"
+          ? {
+              G54: {
+                X: parseFiniteOrZero(g54X),
+                Y: parseFiniteOrZero(g54Y),
+                Z: parseFiniteOrZero(g54Z),
+              },
+            }
+          : null,
+      max_steps_per_block: 4,
+      sync_to_session: true,
+      allow_live_hardware: false,
+    };
+
+    setErrorText(null);
+    setStatusMessage(null);
+    const report = await onRunCertification(reqPayload);
+    if (!report) return;
+
+    if (report.compile_result) {
+      setCompileResult(report.compile_result);
+      setViewMode("debugger");
+      if (!hasInlineGcode && report.compile_result.lines.length > 0) {
+        setProgramName(report.program_name);
+        setGcodeText(report.compile_result.lines.map((l) => l.text).join("\n"));
+      }
+    }
+    const appliedG54 = report.datum_summary?.applied_g54;
+    if (appliedG54) {
+      setG54X(formatOffsetNumber(appliedG54.X));
+      setG54Y(formatOffsetNumber(appliedG54.Y));
+      setG54Z(formatOffsetNumber(appliedG54.Z));
+    }
+    setStatusMessage(
+      `[${report.verdict}] ${report.program_name} · ${report.flute_results.filter((f) => f.flute_pass).length}/${report.flute_results.length} flutes OK (${report.elapsed_wall_s.toFixed(2)}s)`,
+    );
+  }, [
+    c0DatumInput,
+    certDatumMode,
+    g54X,
+    g54Y,
+    g54Z,
+    gcodeText,
+    onRunCertification,
+    parsedFluteAngles,
+    programName,
+    selectedSample,
+    selectedToolRecipeId,
+    selectedWheelRecipeId,
+    targetLandInput,
+    targetPrimaryInput,
+    targetSecondaryInput,
+    wsTools,
+  ]);
+
+  useEffect(() => {
+    if (!onRegisterQuickCertify) return;
+    if (machineCategory !== "grinder") {
+      onRegisterQuickCertify(null);
+      return;
+    }
+    onRegisterQuickCertify(handleCertifyCam);
+    return () => onRegisterQuickCertify(null);
+  }, [handleCertifyCam, machineCategory, onRegisterQuickCertify]);
 
   const displayedLines = useMemo<GcodeLineMapDTO[]>(
     () =>
@@ -863,27 +1103,360 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
 
             <button
               type="button"
-              disabled={busy || !gcodeText.trim()}
+              disabled={busy || certifying || !gcodeText.trim()}
               onClick={() => void compileGcode()}
               style={{
                 width: "100%",
                 padding: "7px 10px",
                 borderRadius: 6,
                 border: "none",
-                background: busy || !gcodeText.trim() ? "#334155" : "#0284c7",
-                color: busy || !gcodeText.trim() ? "#94a3b8" : "#ffffff",
+                background:
+                  busy || certifying || !gcodeText.trim()
+                    ? "#334155"
+                    : "#0284c7",
+                color:
+                  busy || certifying || !gcodeText.trim()
+                    ? "#94a3b8"
+                    : "#ffffff",
                 fontSize: 11.5,
                 fontWeight: 700,
-                cursor: busy
-                  ? "wait"
-                  : !gcodeText.trim()
-                    ? "not-allowed"
-                    : "pointer",
+                cursor:
+                  busy || certifying
+                    ? "wait"
+                    : !gcodeText.trim()
+                      ? "not-allowed"
+                      : "pointer",
               }}
             >
               {busy ? "Compiling & Loading..." : "Compile & Load to Machine"}
             </button>
           </div>
+
+          {/* M10.5 Closed-Loop Grinder CAM Certification Quick-Run Config */}
+          {machineCategory === "grinder" && onRunCertification && (
+            <div
+              style={{
+                padding: "8px 9px",
+                borderRadius: 7,
+                background: "#0f172a",
+                border: "1px solid #0e7490",
+                display: "flex",
+                flexDirection: "column",
+                gap: 6,
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: 6,
+                }}
+              >
+                <span
+                  style={{
+                    fontSize: 10,
+                    fontWeight: 700,
+                    textTransform: "uppercase",
+                    letterSpacing: "0.05em",
+                    color: "#67e8f9",
+                  }}
+                >
+                  SMC604/606 CAM Certification Gate
+                </span>
+                <span
+                  style={{
+                    fontSize: 9.5,
+                    fontWeight: 700,
+                    padding: "1px 5px",
+                    borderRadius: 4,
+                    background:
+                      activePitchMode === "unequal"
+                        ? "rgba(245, 158, 11, 0.22)"
+                        : "rgba(16, 185, 129, 0.16)",
+                    border: `1px solid ${activePitchMode === "unequal" ? "#f59e0b" : "#10b981"}`,
+                    color:
+                      activePitchMode === "unequal" ? "#fde68a" : "#6ee7b7",
+                    fontFamily:
+                      "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  }}
+                >
+                  {activePitchMode === "unequal"
+                    ? "UNEQUAL PITCH"
+                    : "EQUAL PITCH"}
+                </span>
+              </div>
+
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "1fr 1fr",
+                  gap: 6,
+                }}
+              >
+                <label
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 2,
+                    fontSize: 10,
+                    color: "#94a3b8",
+                  }}
+                >
+                  <span>Workspace Tool Recipe</span>
+                  <select
+                    aria-label="Workspace Tool Recipe"
+                    value={selectedToolRecipeId}
+                    disabled={busy || certifying}
+                    onChange={(e) => handleSelectToolRecipe(e.target.value)}
+                    style={COMPACT_INPUT_STYLE}
+                  >
+                    {wsTools.length === 0 ? (
+                      <option value="10mm_4flute_standard">
+                        10mm_4flute_standard
+                      </option>
+                    ) : (
+                      wsTools.map((t) => (
+                        <option key={t.recipe_id} value={t.recipe_id}>
+                          {t.name} (Ø{t.effective_diameter_mm ?? t.diameter_mm}
+                          mm · {t.num_flutes}F)
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </label>
+
+                <label
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 2,
+                    fontSize: 10,
+                    color: "#94a3b8",
+                  }}
+                >
+                  <span>Grinding Wheel</span>
+                  <select
+                    aria-label="Workspace Grinding Wheel"
+                    value={selectedWheelRecipeId}
+                    disabled={busy || certifying}
+                    onChange={(e) => setSelectedWheelRecipeId(e.target.value)}
+                    style={COMPACT_INPUT_STYLE}
+                  >
+                    <option value="">Manifest Default Wheel</option>
+                    {wsWheels.map((w) => (
+                      <option key={w.recipe_id} value={w.recipe_id}>
+                        {w.wheel_type} · Ø
+                        {(w.effective_diameter_mm ?? w.diameter_mm).toFixed(1)}×
+                        {w.width_mm} ({w.recipe_id})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "2fr 1fr",
+                  gap: 6,
+                }}
+              >
+                <label
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 2,
+                    fontSize: 10,
+                    color: "#94a3b8",
+                  }}
+                >
+                  <span>Flute C Angles (° CSV — Equal/Unequal)</span>
+                  <input
+                    type="text"
+                    aria-label="Flute C Angles CSV"
+                    value={fluteAnglesCsv}
+                    disabled={busy || certifying}
+                    placeholder="0, 85, 180, 265"
+                    onChange={(e) => setFluteAnglesCsv(e.target.value)}
+                    style={{
+                      ...COMPACT_INPUT_STYLE,
+                      borderColor: parsedFluteAngles.valid
+                        ? "#334155"
+                        : "#ef4444",
+                    }}
+                  />
+                </label>
+
+                <label
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 2,
+                    fontSize: 10,
+                    color: "#94a3b8",
+                  }}
+                >
+                  <span>C0 Datum (°)</span>
+                  <input
+                    type="number"
+                    step="0.5"
+                    aria-label="C0 Datum Offset"
+                    value={c0DatumInput}
+                    disabled={busy || certifying}
+                    onChange={(e) => setC0DatumInput(e.target.value)}
+                    style={COMPACT_INPUT_STYLE}
+                  />
+                </label>
+              </div>
+
+              {!parsedFluteAngles.valid && parsedFluteAngles.error && (
+                <div style={{ fontSize: 9.5, color: "#fca5a5" }}>
+                  {parsedFluteAngles.error}
+                </div>
+              )}
+
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(3, 1fr)",
+                  gap: 6,
+                }}
+              >
+                <label
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 2,
+                    fontSize: 10,
+                    color: "#94a3b8",
+                  }}
+                >
+                  <span>Primary (°)</span>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="0.5"
+                    max="59"
+                    value={targetPrimaryInput}
+                    disabled={busy || certifying}
+                    onChange={(e) => setTargetPrimaryInput(e.target.value)}
+                    style={COMPACT_INPUT_STYLE}
+                  />
+                </label>
+
+                <label
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 2,
+                    fontSize: 10,
+                    color: "#94a3b8",
+                  }}
+                >
+                  <span>Secondary (°)</span>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="1"
+                    max="74"
+                    placeholder="None (1-facet)"
+                    value={targetSecondaryInput}
+                    disabled={busy || certifying}
+                    onChange={(e) => setTargetSecondaryInput(e.target.value)}
+                    style={COMPACT_INPUT_STYLE}
+                  />
+                </label>
+
+                <label
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 2,
+                    fontSize: 10,
+                    color: "#94a3b8",
+                  }}
+                >
+                  <span>Land (mm)</span>
+                  <input
+                    type="number"
+                    step="0.05"
+                    min="0.1"
+                    max="10"
+                    value={targetLandInput}
+                    disabled={busy || certifying}
+                    onChange={(e) => setTargetLandInput(e.target.value)}
+                    style={COMPACT_INPUT_STYLE}
+                  />
+                </label>
+              </div>
+
+              <label
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 2,
+                  fontSize: 10,
+                  color: "#94a3b8",
+                }}
+              >
+                <span>Datum Calibration Mode</span>
+                <select
+                  aria-label="Datum Calibration Mode"
+                  value={certDatumMode}
+                  disabled={busy || certifying}
+                  onChange={(e) =>
+                    setCertDatumMode(e.target.value as CertificationDatumMode)
+                  }
+                  style={COMPACT_INPUT_STYLE}
+                >
+                  {CERTIFICATION_DATUM_MODES.map((dm) => (
+                    <option key={dm} value={dm}>
+                      {DATUM_MODE_LABELS[dm]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <button
+                type="button"
+                disabled={
+                  busy ||
+                  certifying ||
+                  !parsedFluteAngles.valid ||
+                  (!gcodeText.trim() && !selectedSample)
+                }
+                onClick={() => void handleCertifyCam()}
+                style={{
+                  width: "100%",
+                  padding: "7px 10px",
+                  borderRadius: 6,
+                  border: "1px solid #10b981",
+                  background:
+                    busy ||
+                    certifying ||
+                    !parsedFluteAngles.valid ||
+                    (!gcodeText.trim() && !selectedSample)
+                      ? "#334155"
+                      : "#059669",
+                  color: "#ffffff",
+                  fontSize: 11.5,
+                  fontWeight: 700,
+                  cursor:
+                    busy || certifying
+                      ? "wait"
+                      : !parsedFluteAngles.valid ||
+                          (!gcodeText.trim() && !selectedSample)
+                        ? "not-allowed"
+                        : "pointer",
+                }}
+              >
+                {certifying
+                  ? "Certifying CAM (Probe → 3D Boolean → Metrology)..."
+                  : "Certify CAM (.nc → 3D + Metrology)"}
+              </button>
+            </div>
+          )}
 
           {errorText && (
             <div

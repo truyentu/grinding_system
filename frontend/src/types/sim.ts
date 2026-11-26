@@ -1155,3 +1155,188 @@ export interface PlcLiveSyncStatusDTO {
   last_error?: string | null;
   [key: string]: unknown;
 }
+
+// ---------------------------------------------------------------------------
+// M10 Closed-Loop Grinder CAM Certification Gate & Workspace Catalog DTOs
+// ---------------------------------------------------------------------------
+
+export const CERTIFICATION_DATUM_MODES = [
+  "auto_probe_and_touch_off",
+  "touch_off_only",
+  "raw_wcs",
+] as const;
+export type CertificationDatumMode = (typeof CERTIFICATION_DATUM_MODES)[number];
+
+export const PITCH_MODES = ["equal", "unequal"] as const;
+export type PitchMode = (typeof PITCH_MODES)[number];
+
+export const CERTIFICATION_VERDICTS = ["PASS", "FAIL"] as const;
+export type CertificationVerdict = (typeof CERTIFICATION_VERDICTS)[number];
+
+export const CERTIFICATION_ARTIFACT_KINDS = [
+  "json",
+  "markdown",
+  "stl",
+] as const;
+export type CertificationArtifactKind =
+  (typeof CERTIFICATION_ARTIFACT_KINDS)[number];
+
+export interface GrinderToolRecipeDTO {
+  recipe_id: string;
+  name: string;
+  diameter_mm: number;
+  num_flutes: number;
+  flute_length_mm: number;
+  overall_length_mm: number;
+  shank_diameter_mm: number;
+  stickout_mm?: number | null;
+  helix_angle_deg: number;
+  primary_clearance_deg: number;
+  secondary_clearance_deg: number | null;
+  primary_land_width_mm: number;
+  measured_diameter_mm?: number | null;
+  measured_length_mm?: number | null;
+  c0_datum_deg: number;
+  flute_c_angles_deg: number[];
+  pitch_mode: PitchMode;
+  effective_diameter_mm?: number;
+  effective_length_mm?: number;
+  effective_stickout_mm?: number;
+  commanded_flute_c_angles_deg?: number[];
+  [key: string]: unknown;
+}
+
+export interface GrinderWheelRecipeDTO {
+  recipe_id: string;
+  name: string;
+  wheel_type: string;
+  diameter_mm: number;
+  width_mm: number;
+  bore_diameter_mm: number;
+  wheel_angle_deg: number;
+  edge_radius_mm: number;
+  rim_width_mm: number;
+  rim_depth_mm: number;
+  cup_height_mm: number;
+  cup_wall_thickness_mm: number;
+  abrasive_type: string;
+  grit_size: number;
+  concentration: number;
+  bond_type: string;
+  max_rpm: number;
+  recommended_rpm: number;
+  peripheral_speed_m_s: number;
+  current_wear_mm: number;
+  spindle_direction: "CW" | "CCW";
+  effective_diameter_mm?: number;
+  synced_tool_id?: string;
+  [key: string]: unknown;
+}
+
+export interface WorkspaceGrinderLibraryDTO {
+  tools: GrinderToolRecipeDTO[];
+  wheels: GrinderWheelRecipeDTO[];
+  synced_wheel_tool_ids: string[];
+}
+
+export interface CertificationTargetsDTO {
+  target_primary_clearance_deg: number;
+  primary_tol_deg: number;
+  target_secondary_clearance_deg: number | null;
+  secondary_tol_deg: number;
+  target_land_width_mm: number;
+  land_tol_mm: number;
+  min_land_width_mm: number;
+  max_apex_drop_mm: number;
+  slice_radius_mm?: number | null;
+}
+
+export interface DatumCertificationSummaryDTO {
+  datum_mode: CertificationDatumMode;
+  applied_g54: Record<string, number>;
+  probe_latched: boolean;
+  probe_overtravel_ok: boolean;
+  probe_events: Array<Record<string, unknown>>;
+}
+
+export interface TrajectorySafetySummaryDTO {
+  total_lines: number;
+  total_steps: number;
+  total_frames: number;
+  soft_limit_warning_count: number;
+  soft_limit_warnings: SoftLimitWarningDTO[];
+  hard_limit_violation_count: number;
+  critical_crash_count: number;
+  guard_trip_count: number;
+  advisory_count: number;
+  min_clearance_mm: number | null;
+  index_retract_safe: boolean;
+  violations: Array<Record<string, unknown>>;
+}
+
+export interface SubtractiveSummaryDTO {
+  initial_volume_mm3: number;
+  removed_volume_mm3: number;
+  remaining_volume_mm3: number;
+  is_watertight_stl: boolean;
+}
+
+export interface FluteCertificationResultDTO {
+  flute_index: number;
+  commanded_c_deg: number;
+  slice_azimuth_deg: number;
+  measured_primary_deg: number | null;
+  primary_error_deg: number | null;
+  primary_pass: boolean;
+  measured_secondary_deg: number | null;
+  secondary_error_deg: number | null;
+  secondary_pass: boolean;
+  measured_land_width_mm: number;
+  land_error_mm: number | null;
+  land_pass: boolean;
+  undercut_detected: boolean;
+  undercut_reasons: string[];
+  facets: MetrologyFacetDTO[];
+  profile_2d: Vec2[];
+  slice_plane: MetrologySlicePlaneDTO;
+  flute_pass: boolean;
+}
+
+export interface GrinderCertificationReportDTO {
+  verdict: CertificationVerdict;
+  smc604_606_release_authorized: boolean;
+  allow_live_hardware: false;
+  machine_id: string;
+  program_name: string;
+  nc_sha256: string;
+  stl_sha256: string;
+  tool_recipe: GrinderToolRecipeDTO;
+  wheel_recipe_id: string | null;
+  active_wheel_tool_id: string | null;
+  targets: CertificationTargetsDTO;
+  datum_summary: DatumCertificationSummaryDTO;
+  trajectory_safety: TrajectorySafetySummaryDTO;
+  subtractive_summary: SubtractiveSummaryDTO;
+  flute_results: FluteCertificationResultDTO[];
+  gate_checks: Record<string, boolean>;
+  failure_reasons: string[];
+  elapsed_wall_s: number;
+  compile_result?: GcodeCompileResponseDTO;
+}
+
+export interface GrinderCertificationRunRequestDTO {
+  workspace_sample_filename?: string | null;
+  gcode_text?: string | null;
+  program_name?: string | null;
+  tool_recipe_id?: string | null;
+  tool_recipe?: Record<string, unknown> | null;
+  flute_c_angles_deg?: number[] | null;
+  c0_datum_deg?: number | null;
+  wheel_recipe_id?: string | null;
+  targets?: Partial<CertificationTargetsDTO> | null;
+  datum_mode?: CertificationDatumMode;
+  wcs_offsets?: Record<string, Record<string, number>> | null;
+  max_steps_per_block?: number;
+  sync_to_session?: boolean;
+  allow_live_hardware?: false;
+}

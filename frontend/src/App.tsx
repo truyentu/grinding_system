@@ -15,6 +15,8 @@ import type {
   CollisionLevel,
   DecodedWorkpieceMesh,
   GizmoMode,
+  GrinderCertificationReportDTO,
+  GrinderCertificationRunRequestDTO,
   MachineManifestDTO,
   MachineSummary,
   ManifestMutationResponseDTO,
@@ -31,6 +33,7 @@ import type {
   WsSimCommand,
 } from "./types/sim.ts";
 import { SHELL_VISIBILITY_MODES } from "./types/sim.ts";
+import { fluteResultToMetrologyReport } from "./utils/certificationHelpers.ts";
 import {
   buildCollisionAlertMessage,
   buildErrorMessage,
@@ -113,6 +116,12 @@ export const App: React.FC = () => {
   } | null>(null);
 
   const [breakpoints, setBreakpoints] = useState<Set<number>>(() => new Set());
+  const [certificationReport, setCertificationReport] =
+    useState<GrinderCertificationReportDTO | null>(null);
+  const [selectedCertFluteIndex, setSelectedCertFluteIndex] =
+    useState<number>(1);
+  const [certifyingCam, setCertifyingCam] = useState<boolean>(false);
+  const quickCertifyTriggerRef = useRef<(() => Promise<void>) | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const builderSeqRef = useRef<number>(0);
@@ -191,6 +200,9 @@ export const App: React.FC = () => {
         setDynamicWorkpieceMesh(null);
         setMetrologyReport(null);
         setMetrologyInspecting(false);
+        setCertificationReport(null);
+        setSelectedCertFluteIndex(1);
+        setCertifyingCam(false);
         setBuilderPickMode("none");
         setMeasureP1(null);
         setMeasureP2(null);
@@ -755,8 +767,129 @@ export const App: React.FC = () => {
   const handleResetStock = useCallback(() => {
     setMetrologyReport(null);
     setMetrologyInspecting(false);
+    setCertificationReport(null);
     sendWsCommand({ cmd: "reset_stock" });
   }, [sendWsCommand]);
+
+  const handleRegisterQuickCertify = useCallback(
+    (trigger: (() => Promise<void>) | null) => {
+      quickCertifyTriggerRef.current = trigger;
+    },
+    [],
+  );
+
+  const handleRunCertification = useCallback(
+    async (
+      req: GrinderCertificationRunRequestDTO,
+    ): Promise<GrinderCertificationReportDTO | null> => {
+      const targetMachineId =
+        manifestRef.current?.machine_id ?? selectedMachineIdRef.current;
+      if (!targetMachineId) return null;
+
+      if (playingRef.current) {
+        playingRef.current = false;
+        setPlaying(false);
+        sendWsCommand({ cmd: "pause" });
+      }
+
+      setCertifyingCam(true);
+      setErrorBanner(null);
+      try {
+        const res = await fetch(
+          `/api/machines/${encodeURIComponent(targetMachineId)}/certification/run`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              ...req,
+              sync_to_session: true,
+              allow_live_hardware: false,
+            }),
+          },
+        );
+        if (!res.ok) {
+          let detail = `HTTP ${res.status}`;
+          try {
+            const parsedErr = (await res.json()) as { detail?: unknown };
+            if (typeof parsedErr.detail === "string") {
+              detail = parsedErr.detail;
+            }
+          } catch {
+            // keep status fallback
+          }
+          emitHostError("CERTIFICATION_FAILED", detail);
+          return null;
+        }
+
+        const report = (await res.json()) as GrinderCertificationReportDTO;
+        setCertificationReport(report);
+        const firstFlute = report.flute_results[0] ?? null;
+        setSelectedCertFluteIndex(firstFlute?.flute_index ?? 1);
+        if (firstFlute) {
+          setMetrologyReport(
+            fluteResultToMetrologyReport(
+              firstFlute,
+              report.subtractive_summary,
+            ),
+          );
+        }
+        setMetrologyInspecting(false);
+
+        if (report.active_wheel_tool_id) {
+          void fetch(
+            `/api/machines/${encodeURIComponent(targetMachineId)}`,
+          ).then(async (mRes) => {
+            if (!mRes.ok) return;
+            const dto = (await mRes.json()) as MachineManifestDTO;
+            if (selectedMachineIdRef.current === dto.machine_id) {
+              setManifest(dto);
+            }
+          });
+        }
+        return report;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        emitHostError("CERTIFICATION_ERROR", msg);
+        return null;
+      } finally {
+        setCertifyingCam(false);
+      }
+    },
+    [emitHostError, sendWsCommand],
+  );
+
+  const handleCertifyActiveCam = useCallback(() => {
+    if (quickCertifyTriggerRef.current) {
+      void quickCertifyTriggerRef.current();
+      return;
+    }
+    void handleRunCertification({
+      workspace_sample_filename: "endface_grinding_10mm_4flute.nc",
+      tool_recipe_id: "10mm_4flute_standard",
+      datum_mode: "auto_probe_and_touch_off",
+      sync_to_session: true,
+      allow_live_hardware: false,
+    });
+  }, [handleRunCertification]);
+
+  const handleSelectCertificationFlute = useCallback(
+    (fluteIndex: number) => {
+      setSelectedCertFluteIndex(fluteIndex);
+      if (!certificationReport) return;
+      const matched = certificationReport.flute_results.find(
+        (f) => f.flute_index === fluteIndex,
+      );
+      if (matched) {
+        setMetrologyReport(
+          fluteResultToMetrologyReport(
+            matched,
+            certificationReport.subtractive_summary,
+          ),
+        );
+      }
+    },
+    [certificationReport],
+  );
 
   const handleTogglePlay = useCallback(() => {
     if (!activeSimState || activeSimState.total_frames === 0) return;
@@ -1708,6 +1841,9 @@ export const App: React.FC = () => {
                 onClearBreakpoints={handleClearBreakpoints}
                 onStepFrame={handleStepFrame}
                 onProgramLoaded={handleGcodeProgramLoaded}
+                certifying={certifyingCam}
+                onRunCertification={handleRunCertification}
+                onRegisterQuickCertify={handleRegisterQuickCertify}
               />
             )}
 
@@ -1822,6 +1958,8 @@ export const App: React.FC = () => {
             metrologyReport !== null ||
             dynamicWorkpieceMesh !== null) && (
             <MetrologyPanel
+              machineId={manifest.machine_id}
+              machineCategory={manifest.machine_category}
               wsConnected={wsStatus === "connected"}
               removedVolumeMm3={activeSimState?.stock_removed_volume_mm3}
               stockMeshVersion={activeSimState?.stock_mesh_version}
@@ -1830,6 +1968,11 @@ export const App: React.FC = () => {
               inspecting={metrologyInspecting}
               onInspectMetrology={handleInspectMetrology}
               onResetStock={handleResetStock}
+              certificationReport={certificationReport}
+              selectedFluteIndex={selectedCertFluteIndex}
+              certifying={certifyingCam}
+              onCertifyActiveCam={handleCertifyActiveCam}
+              onSelectCertificationFlute={handleSelectCertificationFlute}
             />
           )}
 

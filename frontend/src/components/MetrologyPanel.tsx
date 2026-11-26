@@ -1,12 +1,20 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import type {
   DecodedWorkpieceMesh,
+  GrinderCertificationReportDTO,
+  MachineCategory,
   MetrologyQueryDTO,
   MetrologyReportDTO,
 } from "../types/sim.ts";
+import {
+  buildCertificationArtifactUrl,
+  formatSignedDelta,
+} from "../utils/certificationHelpers.ts";
 import { CrossSectionView } from "./CrossSectionView.tsx";
 
 export interface MetrologyPanelProps {
+  machineId?: string;
+  machineCategory?: MachineCategory;
   wsConnected: boolean;
   removedVolumeMm3?: number;
   stockMeshVersion?: number;
@@ -15,6 +23,11 @@ export interface MetrologyPanelProps {
   inspecting: boolean;
   onInspectMetrology: (query: MetrologyQueryDTO) => void;
   onResetStock: () => void;
+  certificationReport?: GrinderCertificationReportDTO | null;
+  selectedFluteIndex?: number;
+  certifying?: boolean;
+  onCertifyActiveCam?: () => void;
+  onSelectCertificationFlute?: (fluteIndex: number) => void;
 }
 
 function formatMetric(
@@ -29,6 +42,8 @@ function formatMetric(
 }
 
 export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
+  machineId,
+  machineCategory,
   wsConnected,
   removedVolumeMm3,
   stockMeshVersion,
@@ -37,9 +52,24 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
   inspecting,
   onInspectMetrology,
   onResetStock,
+  certificationReport = null,
+  selectedFluteIndex = 1,
+  certifying = false,
+  onCertifyActiveCam,
+  onSelectCertificationFlute,
 }) => {
   const [radiusInput, setRadiusInput] = useState("4.5");
   const [fluteAngleInput, setFluteAngleInput] = useState("0.0");
+
+  const activeCertFlute = useMemo(
+    () =>
+      certificationReport?.flute_results.find(
+        (f) => f.flute_index === selectedFluteIndex,
+      ) ??
+      certificationReport?.flute_results[0] ??
+      null,
+    [certificationReport, selectedFluteIndex],
+  );
 
   const effectiveRemovedVol =
     typeof removedVolumeMm3 === "number" && Number.isFinite(removedVolumeMm3)
@@ -140,6 +170,284 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
           gap: 9,
         }}
       >
+        {/* M10.5 Quick Certify Active CAM Trigger & SMC604/606 Verdict Card */}
+        {machineCategory === "grinder" && onCertifyActiveCam && (
+          <button
+            type="button"
+            disabled={certifying}
+            onClick={onCertifyActiveCam}
+            style={{
+              width: "100%",
+              padding: "7px 10px",
+              borderRadius: 6,
+              border: "1px solid #10b981",
+              background: certifying ? "#334155" : "#059669",
+              color: "#ffffff",
+              fontSize: 11.5,
+              fontWeight: 700,
+              cursor: certifying ? "wait" : "pointer",
+            }}
+          >
+            {certifying ? "Certifying Active CAM..." : "Certify Active CAM"}
+          </button>
+        )}
+
+        {certificationReport && (
+          <div
+            style={{
+              padding: "8px 9px",
+              borderRadius: 6,
+              background:
+                certificationReport.verdict === "PASS"
+                  ? "rgba(6, 78, 59, 0.55)"
+                  : "rgba(127, 29, 29, 0.55)",
+              border: `1px solid ${
+                certificationReport.verdict === "PASS" ? "#10b981" : "#ef4444"
+              }`,
+              display: "flex",
+              flexDirection: "column",
+              gap: 7,
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 6,
+              }}
+            >
+              <span
+                style={{
+                  fontSize: 11,
+                  fontWeight: 800,
+                  color:
+                    certificationReport.verdict === "PASS"
+                      ? "#6ee7b7"
+                      : "#fecaca",
+                  fontFamily:
+                    "ui-monospace, SFMono-Regular, Menlo, monospace",
+                }}
+              >
+                {certificationReport.verdict === "PASS"
+                  ? "PASS (SMC604/606 AUTHORIZED)"
+                  : "FAIL (SMC604/606 BLOCKED)"}
+              </span>
+              <span
+                style={{
+                  fontSize: 9.5,
+                  color: "#cbd5e1",
+                  fontFamily:
+                    "ui-monospace, SFMono-Regular, Menlo, monospace",
+                }}
+              >
+                {certificationReport.elapsed_wall_s.toFixed(2)}s
+              </span>
+            </div>
+
+            <div
+              style={{
+                fontSize: 10,
+                color: "#e2e8f0",
+                fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                display: "flex",
+                justifyContent: "space-between",
+                gap: 6,
+                flexWrap: "wrap",
+              }}
+            >
+              <span>{certificationReport.program_name}</span>
+              <span>
+                {certificationReport.tool_recipe.num_flutes}F ·{" "}
+                {certificationReport.tool_recipe.pitch_mode.toUpperCase()}
+              </span>
+            </div>
+
+            {/* Interactive Flute 1..Z Selector Pills */}
+            {certificationReport.flute_results.length > 0 && (
+              <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                {certificationReport.flute_results.map((fl) => {
+                  const isSelected =
+                    (activeCertFlute?.flute_index ?? 1) === fl.flute_index;
+                  return (
+                    <button
+                      key={fl.flute_index}
+                      type="button"
+                      onClick={() => {
+                        setFluteAngleInput(String(fl.slice_azimuth_deg));
+                        if (
+                          typeof certificationReport.targets.slice_radius_mm ===
+                            "number" &&
+                          certificationReport.targets.slice_radius_mm > 0
+                        ) {
+                          setRadiusInput(
+                            String(certificationReport.targets.slice_radius_mm),
+                          );
+                        }
+                        onSelectCertificationFlute?.(fl.flute_index);
+                      }}
+                      title={`C=${fl.commanded_c_deg.toFixed(1)}° · Slice φ=${fl.slice_azimuth_deg.toFixed(1)}°`}
+                      style={{
+                        flex: 1,
+                        minWidth: 66,
+                        padding: "4px 6px",
+                        borderRadius: 5,
+                        border: `1px solid ${
+                          isSelected
+                            ? "#38bdf8"
+                            : fl.flute_pass
+                              ? "#10b981"
+                              : "#ef4444"
+                        }`,
+                        background: isSelected
+                          ? "#0284c7"
+                          : "rgba(15, 23, 42, 0.8)",
+                        color: isSelected
+                          ? "#ffffff"
+                          : fl.flute_pass
+                            ? "#a7f3d0"
+                            : "#fecaca",
+                        fontSize: 10,
+                        fontWeight: 700,
+                        fontFamily:
+                          "ui-monospace, SFMono-Regular, Menlo, monospace",
+                        cursor: "pointer",
+                      }}
+                    >
+                      Flute {fl.flute_index} {fl.flute_pass ? "✓" : "✕"}
+                      <div style={{ fontSize: 9, opacity: 0.85 }}>
+                        C{fl.commanded_c_deg.toFixed(1)}°
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Failure Reasons Diagnostics */}
+            {certificationReport.failure_reasons.length > 0 && (
+              <div
+                style={{
+                  padding: "6px 8px",
+                  borderRadius: 5,
+                  background: "rgba(15, 23, 42, 0.72)",
+                  border: "1px solid rgba(239, 68, 68, 0.55)",
+                  fontSize: 10,
+                  color: "#fecaca",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 3,
+                  maxHeight: 120,
+                  overflowY: "auto",
+                }}
+              >
+                <strong style={{ color: "#fca5a5" }}>
+                  Rejection Diagnostics (
+                  {certificationReport.failure_reasons.length}):
+                </strong>
+                <ul
+                  style={{
+                    margin: 0,
+                    paddingLeft: 15,
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 2,
+                  }}
+                >
+                  {certificationReport.failure_reasons.map((reason, idx) => (
+                    <li key={`${idx}-${reason.slice(0, 24)}`}>{reason}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {/* 1-Click Artifact Downloads (.cert.json / .cert.md / _ground.stl) */}
+            {machineId && (
+              <div style={{ display: "flex", gap: 5 }}>
+                <a
+                  href={buildCertificationArtifactUrl(machineId, "json")}
+                  download
+                  style={{
+                    flex: 1,
+                    textAlign: "center",
+                    textDecoration: "none",
+                    padding: "4px 6px",
+                    borderRadius: 4,
+                    background: "#0f172a",
+                    border: "1px solid #334155",
+                    color: "#7dd3fc",
+                    fontSize: 10,
+                    fontWeight: 600,
+                    fontFamily:
+                      "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  }}
+                >
+                  .cert.json
+                </a>
+                <a
+                  href={buildCertificationArtifactUrl(machineId, "markdown")}
+                  download
+                  style={{
+                    flex: 1,
+                    textAlign: "center",
+                    textDecoration: "none",
+                    padding: "4px 6px",
+                    borderRadius: 4,
+                    background: "#0f172a",
+                    border: "1px solid #334155",
+                    color: "#a7f3d0",
+                    fontSize: 10,
+                    fontWeight: 600,
+                    fontFamily:
+                      "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  }}
+                >
+                  .cert.md
+                </a>
+                {certificationReport.stl_sha256 ? (
+                  <a
+                    href={buildCertificationArtifactUrl(machineId, "stl")}
+                    download
+                    style={{
+                      flex: 1,
+                      textAlign: "center",
+                      textDecoration: "none",
+                      padding: "4px 6px",
+                      borderRadius: 4,
+                      background: "#0f172a",
+                      border: "1px solid #334155",
+                      color: "#fde68a",
+                      fontSize: 10,
+                      fontWeight: 600,
+                      fontFamily:
+                        "ui-monospace, SFMono-Regular, Menlo, monospace",
+                    }}
+                  >
+                    _ground.stl
+                  </a>
+                ) : (
+                  <span
+                    style={{
+                      flex: 1,
+                      textAlign: "center",
+                      padding: "4px 6px",
+                      borderRadius: 4,
+                      background: "#0f172a",
+                      border: "1px solid #1e293b",
+                      color: "#475569",
+                      fontSize: 10,
+                      fontFamily:
+                        "ui-monospace, SFMono-Regular, Menlo, monospace",
+                    }}
+                  >
+                    No .stl
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Live Removed Stock Volume Bar */}
         <div
           style={{
@@ -309,6 +617,17 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
             >
               {formatMetric(metrologyReport?.primary_clearance_deg, "°")}
             </div>
+            {activeCertFlute && (
+              <div
+                style={{
+                  fontSize: 9.5,
+                  color: activeCertFlute.primary_pass ? "#6ee7b7" : "#fca5a5",
+                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                }}
+              >
+                Δ {formatSignedDelta(activeCertFlute.primary_error_deg, "°")}
+              </div>
+            )}
           </div>
 
           <div
@@ -333,6 +652,23 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
             >
               {formatMetric(metrologyReport?.secondary_clearance_deg, "°")}
             </div>
+            {activeCertFlute &&
+              certificationReport?.targets.target_secondary_clearance_deg !==
+                null && (
+                <div
+                  style={{
+                    fontSize: 9.5,
+                    color: activeCertFlute.secondary_pass
+                      ? "#6ee7b7"
+                      : "#fca5a5",
+                    fontFamily:
+                      "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  }}
+                >
+                  Δ{" "}
+                  {formatSignedDelta(activeCertFlute.secondary_error_deg, "°")}
+                </div>
+              )}
           </div>
 
           <div
@@ -355,6 +691,17 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
             >
               {formatMetric(metrologyReport?.land_width_mm, " mm")}
             </div>
+            {activeCertFlute && (
+              <div
+                style={{
+                  fontSize: 9.5,
+                  color: activeCertFlute.land_pass ? "#6ee7b7" : "#fca5a5",
+                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                }}
+              >
+                Δ {formatSignedDelta(activeCertFlute.land_error_mm, " mm", 3)}
+              </div>
+            )}
           </div>
 
           <div

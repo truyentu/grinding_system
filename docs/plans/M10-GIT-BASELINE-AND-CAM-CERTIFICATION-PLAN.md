@@ -1,7 +1,7 @@
 # M10 — Internal Git Baseline (`v1.1.0-hardened`) & Closed-Loop Grinder CAM Certification Gate
 
 - **Milestone:** `M10`
-- **Status:** `CHECKPOINT_SAVED_M10_1_TO_M10_3_GREEN` *(2026-11-26)*
+- **Status:** `COMPLETED_AND_VERIFIED_GREEN` *(2026-11-26)*
 - **Frozen Contracts:** `docs/contracts/*.v1.1.*` (`100%` read-only), `backend/src/machine_sim/core/*.py` (`100%` untouched), `allow_live_hardware = False`.
 - **Workspace Boundary:** `100%` read-only outside `machine_sim_studio/` (`resources/tool_library/*`, `resources/wheel_library/*`, `output/*.nc` never created, modified, or deleted).
 
@@ -41,19 +41,18 @@
     2. `_subtract_batches_with_spatial_z_sectioning`: uses `1 um` (`1e-3 mm`) uncut overlap (`-(z_lo + 1e-3)` / `z_hi - 1e-3`) so rejoined Z-slabs weld without internal double-membrane edges, plus `mesh_f32.merge()` in `export_stl_bytes()` for guaranteed `float32` binary STL watertightness.
     3. `HeadlessBatchRunner.run`: coalesces pure-translation collinear sub-frames within the same straight `G1` `segment_index`.
 
-### Remaining Scope to Execute Next (`M10.4` -> `M10.6`)
-1. **`[NEXT]` M10.4 — FastAPI Certification REST Endpoints & `/ws/sim` Sync (`backend/src/machine_sim/server/app.py`):**
-   - Auto-sync read-only workspace wheels into `tool_library` in `create_app` without mutating `DEFAULT_TOOLS` or default `T1..T4` pockets.
+### Completed & Verified (`M10.4` -> `M10.6`)
+1. **`[DONE]` M10.4 — FastAPI Certification REST Endpoints & `/ws/sim` Sync (`backend/src/machine_sim/server/app.py`):**
+   - Auto-syncs read-only workspace wheels into `tool_library` in `create_app` without mutating `DEFAULT_TOOLS` or default `T1..T4` pockets.
    - `GET /api/grinder/workspace-library` -> returns `{tools, wheels, synced_wheel_tool_ids}`.
    - `POST /api/machines/{machine_id}/certification/run` -> accepts `workspace_sample_filename` or `gcode_text`, `tool_recipe_id` or inline `tool_recipe` (including unequal `flute_c_angles_deg` + `c0_datum_deg`), `wheel_recipe_id`, `targets`, `datum_mode`, `sync_to_session=True` (updates active session compiled frames + cut stock + broadcasts `SimStateFrame` & `0x01` binary mesh over `/ws/sim`), caches latest `.cert.json` / `.cert.md` / `_ground.stl` per machine, and enforces `allow_live_hardware=False` (`403` if `True` requested).
    - `GET /api/machines/{machine_id}/certification/latest/{artifact_kind}` (`json` | `markdown` | `stl`).
-   - Add REST + `/ws/sim` TDD tests in `backend/tests/test_m10_cam_certification_gate.py`.
-2. **`[NEXT]` M10.5 — Studio Quick-Run UX (`frontend/src/`):**
-   - `frontend/src/utils/certificationHelpers.ts` + `frontend/tests/m10CertificationUx.test.ts` (`parseFluteAnglesCsv`, `detectPitchMode`, `buildTargetsFromRecipe`, `formatSignedDelta`).
+   - Verified by `4/4` passing tests in `backend/tests/test_m10_cam_certification_gate.py`.
+2. **`[DONE]` M10.5 — Studio Quick-Run UX (`frontend/src/`):**
+   - `frontend/src/utils/certificationHelpers.ts` + `frontend/tests/m10CertificationUx.test.ts` (`parseFluteAnglesCsv`, `detectPitchMode`, `buildTargetsFromRecipe`, `formatSignedDelta`, `fluteResultToMetrologyReport`).
    - Additive DTOs in `frontend/src/types/sim.ts`.
    - `GcodeDebuggerPanel.tsx` (when `machineCategory === "grinder"`): Workspace Tool Recipe selector, Unequal `C` Angles CSV + `C0` datum inputs, Wheel selector, Target Primary / Secondary / Land inputs, Datum Mode selector, and **`Certify CAM (.nc → 3D + Metrology)`** button.
-   - `MetrologyPanel.tsx` & `App.tsx`: Quick **`Certify Active CAM`** button, `PASS / FAIL (SMC604/606)` verdict banner, interactive `Flute 1..Z` selector pills updating `CrossSectionView` & KPIs per flute, rejection reasons list, and 1-click download buttons (`JSON`, `Markdown`, `.STL`). Keep `?embed=true` 100% untouched.
-3. **`[NEXT]` M10.6 — `verify_gate.ps1` (`M10`), `02-STATUS.md`, `01-ROADMAP-AND-MILESTONES.md` & Final Git Commit:**
-   - Add `"M10"` to `scripts/verify_gate.ps1` (strictly Windows PowerShell 5.1 syntax — NO `?:`, `??`, or `-AsHashtable`), check `v1.1.0-hardened` git tag + M10 artifacts + workspace boundary clean check.
-   - Run `scripts/certify_cam.ps1 -AllWorkspaceNc` into gitignored `certifications/m10_workspace_audit` and pass `100%` of `scripts/verify_gate.ps1 -Milestone All -CheckGitCleanOutsideStudio`.
-   - Update `docs/02-STATUS.md` & `docs/01-ROADMAP-AND-MILESTONES.md`, commit cleanly inside `machine_sim_studio/` Git repo, and deliver the final report + mandatory Self-Chaining Handoff.
+   - `MetrologyPanel.tsx` & `App.tsx`: Quick **`Certify Active CAM`** button, `PASS / FAIL (SMC604/606)` verdict banner, interactive `Flute 1..Z` selector pills updating `CrossSectionView` & KPIs per flute, rejection reasons list, and 1-click download buttons (`JSON`, `Markdown`, `.STL`). `?embed=true` preserved `100%` untouched (`59/59` FE tests + `npm run build` 0 errors).
+3. **`[DONE]` M10.6 — `verify_gate.ps1` (`M10`), Empirical Audit, `02-STATUS.md`, `01-ROADMAP-AND-MILESTONES.md` & Final Git Commit:**
+   - Added `"M10"` to `scripts/verify_gate.ps1` (strict Windows PowerShell 5.1 syntax), verifying `v1.1.0-hardened` git tag + M10 artifacts + `2,483` outside-studio workspace boundary clean check.
+   - Executed `scripts/certify_cam.ps1 -AllWorkspaceNc` into gitignored `certifications/m10_workspace_audit` and verified `verify_gate.ps1 -Milestone All -CheckGitCleanOutsideStudio` (`0` failures).
