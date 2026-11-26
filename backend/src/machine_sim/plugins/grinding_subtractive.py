@@ -910,12 +910,12 @@ def _subtract_batches_with_spatial_z_sectioning(
     active = stock
     if use_z_slab:
         if z_lo > float(stock_bb[2]) + 1.0:
-            bot = active.trim_by_plane([0.0, 0.0, -1.0], -z_lo)
+            bot = active.trim_by_plane([0.0, 0.0, -1.0], -(z_lo + 1e-3))
             active = active.trim_by_plane([0.0, 0.0, 1.0], z_lo)
             if not bot.is_empty():
                 parts.append(bot)
         if z_hi < float(stock_bb[5]) - 1.0:
-            top = active.trim_by_plane([0.0, 0.0, 1.0], z_hi)
+            top = active.trim_by_plane([0.0, 0.0, 1.0], z_hi - 1e-3)
             active = active.trim_by_plane([0.0, 0.0, -1.0], -z_hi)
             if not top.is_empty():
                 parts.append(top)
@@ -1233,9 +1233,25 @@ class GrindingSubtractivePlugin:
 
     def export_stl_bytes(self) -> bytes:
         """Export the current cut workpiece stock as a watertight binary STL byte stream."""
+        import trimesh
+
         if self._stock is None or self._stock.is_empty():
             raise RuntimeError("Cannot export STL from uninitialized or empty workpiece stock")
-        tm = manifold_to_trimesh(self._stock)
+        export_mf = self._stock.as_original().simplify(1e-3)
+        if export_mf.is_empty():
+            export_mf = self._stock
+        mesh_f32 = export_mf.to_mesh()
+        mesh_f32.merge()
+        mf_f32 = m3d.Manifold(mesh_f32)
+        if mf_f32.status() == m3d.Error.NoError and not mf_f32.is_empty():
+            mesh_out = mf_f32.to_mesh()
+            tm = trimesh.Trimesh(
+                vertices=np.asarray(mesh_out.vert_properties[:, :3], dtype=np.float32),
+                faces=np.asarray(mesh_out.tri_verts, dtype=np.int64),
+                process=False,
+            )
+        else:
+            tm = manifold_to_trimesh(export_mf)
         exported = tm.export(file_type="stl")
         return exported if isinstance(exported, bytes) else bytes(exported)
 
@@ -1475,6 +1491,11 @@ class GrindingSubtractivePlugin:
         new_stock = _subtract_batches_with_spatial_z_sectioning(
             self._stock, stock_bb, cutter_batches, z_cut_bounds
         )
+        if not new_stock.is_empty():
+            # Dissolve coplanar radial-wedge face IDs & 10 nm slivers to prevent 2^k CSG blowup
+            simplified = new_stock.as_original().simplify(1e-5)
+            if not simplified.is_empty():
+                new_stock = simplified
         vol_after = 0.0 if new_stock.is_empty() else float(new_stock.volume())
         delta_vol = max(0.0, vol_before - vol_after)
 

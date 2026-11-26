@@ -1685,17 +1685,49 @@ class HeadlessBatchRunner:
                     t_curr = _invert_orthonormal(t_work) @ t_tool
                 else:
                     t_curr = eye4
-                rec.process_output = self.process_plugin.step_process(
-                    last_work_to_tool,
-                    t_curr,
-                    {
-                        "spindle_on": rec.spindle_on,
-                        "is_rapid": rec.is_rapid,
-                        "frame_index": idx,
-                        "label": rec.label,
-                    },
-                )
-                last_work_to_tool = t_curr
+
+                # Coalesce pure-translation sub-frames within the same straight G1 segment
+                # (for convex wedges, Union_s Hull(T_s, T_{s+1}) == Hull(T_0, T_m) identically).
+                coalesce_with_next = False
+                if (
+                    has_wt
+                    and rec.spindle_on
+                    and (not rec.is_rapid)
+                    and (idx + 1) < n_frames
+                ):
+                    nxt = self.frames[idx + 1]
+                    if (
+                        nxt.segment_index == rec.segment_index
+                        and nxt.spindle_on
+                        and (not nxt.is_rapid)
+                    ):
+                        t_next = (
+                            _invert_orthonormal(mount_poses_batch["workpiece"][idx + 1])
+                            @ mount_poses_batch["active_tool"][idx + 1]
+                        )
+                        if (
+                            float(np.max(np.abs(t_curr[:3, :3] - last_work_to_tool[:3, :3]))) <= 1e-7
+                            and float(np.max(np.abs(t_next[:3, :3] - t_curr[:3, :3]))) <= 1e-7
+                        ):
+                            v1 = t_curr[:3, 3] - last_work_to_tool[:3, 3]
+                            v2 = t_next[:3, 3] - t_curr[:3, 3]
+                            n1 = float(np.linalg.norm(v1))
+                            n2 = float(np.linalg.norm(v2))
+                            if n1 <= 1e-9 or n2 <= 1e-9 or float(np.dot(v1, v2)) >= 0.999999 * n1 * n2:
+                                coalesce_with_next = True
+
+                if not coalesce_with_next:
+                    rec.process_output = self.process_plugin.step_process(
+                        last_work_to_tool,
+                        t_curr,
+                        {
+                            "spindle_on": rec.spindle_on,
+                            "is_rapid": rec.is_rapid,
+                            "frame_index": idx,
+                            "label": rec.label,
+                        },
+                    )
+                    last_work_to_tool = t_curr
 
         removed_vol = 0.0
         remaining_vol: Optional[float] = None

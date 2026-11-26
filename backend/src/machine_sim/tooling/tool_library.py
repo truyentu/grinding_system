@@ -197,36 +197,83 @@ def tool_to_geometry_spec(tool: ToolDefinition) -> RevolvedProfileGeometrySpec:
         abrasive_segments = [(1, 2)]
 
     elif tool.kind == "cup_wheel_12v9":
-        r_hub_od = max(r_bore + 2.0, min(r * 0.58, r - 4.0))
-        z_web = max(1.5, min(length * 0.3, length - 3.0))
-        r_rim_inner = max(r_hub_od + 1.0, r - max(2.0, min(flute_rim, r * 0.35)))
-        r_bevel = max(r_rim_inner + 0.5, r - min(flute_rim * 0.35, 5.0))
-        profile_rz = [
-            (r_bore, 0.0),
-            (r_hub_od, 0.0),
-            (r, length * 0.35),
-            (r, length * 0.78),
-            (r_bevel, length),
-            (r_rim_inner, length),
-            (r_rim_inner, z_web),
-            (r_bore, z_web),
-        ]
-        abrasive_segments = [(2, 3), (3, 4), (4, 5)]
+        extra = tool.model_extra or {}
+        if extra.get("wheel_angle_deg") is not None and float(extra["wheel_angle_deg"]) > 1.0:
+            dish_deg = min(75.0, max(5.0, float(extra["wheel_angle_deg"])))
+            dish_rad = math.radians(dish_deg)
+            r_back_od = max(r_bore + 3.0, min(r - 2.0, r - length * math.tan(dish_rad)))
+            rim_w = max(1.5, min(float(extra.get("rim_width_mm", flute_rim)), (r - r_bore) * 0.6))
+            r_rim_inner = max(r_bore + 2.0, r - rim_w)
+            z_web = max(1.5, min(length * 0.32, length - 2.0))
+            r_outer_web = r_back_od + (r - r_back_od) * (z_web / max(length, 1e-6))
+            r_inner_base = max(r_bore + 1.5, min(r_rim_inner, r_outer_web - max(2.0, 0.6 * rim_w)))
+            profile_rz = [
+                (r_bore, 0.0),
+                (r_back_od, 0.0),
+                (r, length),
+                (r_rim_inner, length),
+                (r_inner_base, z_web),
+                (r_bore, z_web),
+            ]
+            abrasive_segments = [(1, 2), (2, 3)]
+        else:
+            r_hub_od = max(r_bore + 2.0, min(r * 0.58, r - 4.0))
+            z_web = max(1.5, min(length * 0.3, length - 3.0))
+            r_rim_inner = max(r_hub_od + 1.0, r - max(2.0, min(flute_rim, r * 0.35)))
+            r_bevel = max(r_rim_inner + 0.5, r - min(flute_rim * 0.35, 5.0))
+            profile_rz = [
+                (r_bore, 0.0),
+                (r_hub_od, 0.0),
+                (r, length * 0.35),
+                (r, length * 0.78),
+                (r_bevel, length),
+                (r_rim_inner, length),
+                (r_rim_inner, z_web),
+                (r_bore, z_web),
+            ]
+            abrasive_segments = [(2, 3), (3, 4), (4, 5)]
 
     elif tool.kind == "flaring_cup_11v9":
-        r_back_od = max(r_bore + 2.0, min(r * 0.68, r - 3.0))
-        z_web = max(2.0, min(length * 0.25, length - 4.0))
-        r_rim_inner = max(r_bore + 2.0, r - max(2.0, min(flute_rim, r * 0.35)))
-        r_inner_base = r_bore + 0.3 * (r_rim_inner - r_bore)
-        profile_rz = [
-            (r_bore, 0.0),
-            (r_back_od, 0.0),
-            (r, length),
-            (r_rim_inner, length),
-            (r_inner_base, z_web),
-            (r_bore, z_web),
-        ]
-        abrasive_segments = [(1, 2), (2, 3)]
+        extra = tool.model_extra or {}
+        if extra.get("cup_height_mm") is not None or extra.get("wheel_angle_deg") is not None:
+            raw_ang = float(extra.get("wheel_angle_deg", 70.0))
+            flare_deg = max(0.0, min(42.0, (90.0 - raw_ang) if raw_ang > 45.0 else raw_ang))
+            flare_rad = math.radians(flare_deg)
+            wall_t = max(
+                2.0,
+                min(
+                    float(extra.get("cup_wall_thickness_mm") or extra.get("rim_width_mm") or flute_rim),
+                    (r - r_bore) * 0.55,
+                ),
+            )
+            r_back_od = max(r_bore + 3.0, min(r - 1.5, r - length * math.tan(flare_rad)))
+            r_rim_inner = max(r_bore + 2.0, r - wall_t)
+            z_web = max(2.0, min(length * 0.22, length - 3.0))
+            r_outer_web = r_back_od + (r - r_back_od) * (z_web / max(length, 1e-6))
+            r_inner_base = max(r_bore + 1.5, min(r_rim_inner, r_outer_web - max(2.0, 0.75 * wall_t)))
+            profile_rz = [
+                (r_bore, 0.0),
+                (r_back_od, 0.0),
+                (r, length),
+                (r_rim_inner, length),
+                (r_inner_base, z_web),
+                (r_bore, z_web),
+            ]
+            abrasive_segments = [(1, 2), (2, 3)]
+        else:
+            r_back_od = max(r_bore + 2.0, min(r * 0.68, r - 3.0))
+            z_web = max(2.0, min(length * 0.25, length - 4.0))
+            r_rim_inner = max(r_bore + 2.0, r - max(2.0, min(flute_rim, r * 0.35)))
+            r_inner_base = r_bore + 0.3 * (r_rim_inner - r_bore)
+            profile_rz = [
+                (r_bore, 0.0),
+                (r_back_od, 0.0),
+                (r, length),
+                (r_rim_inner, length),
+                (r_inner_base, z_web),
+                (r_bore, z_web),
+            ]
+            abrasive_segments = [(1, 2), (2, 3)]
 
     elif tool.kind == "flat_endmill":
         z_flute = min(length * 0.92, max(1.0, flute_rim))

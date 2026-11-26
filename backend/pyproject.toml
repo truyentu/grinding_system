@@ -36,6 +36,9 @@ dev = [
     "httpx2>=0.1.0",
 ]
 
+[project.scripts]
+msim-certify-cam = "machine_sim.certification.cli:main"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/machine_sim"]
 

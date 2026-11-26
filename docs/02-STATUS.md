@@ -1,9 +1,9 @@
 # 02 — Project Status & Environment Baseline
 
-- **Last Updated:** 2026-11-25
-- **Active Milestone:** `Post-M9 Hardening` — Full Platform Audit Remediation (`P0 + P1 + P2`) & `ADR-008`
-- **Current State:** `ALL_PHASE1_AND_PHASE2_M0_TO_M9_PLUS_HARDENING_PASSED`
-- **Active Milestone Plan:** `docs/audits/2026-11-25-boost-full-platform-audit.md` (Section 5 `P0 + P1 + P2` authorized by user)
+- **Last Updated:** 2026-11-26
+- **Active Milestone:** `M10` — Git Baseline (`v1.1.0-hardened`) & Closed-Loop Grinder CAM Certification Gate (`CHECKPOINT M10.1–M10.3 GREEN`)
+- **Current State:** `M10_CHECKPOINT_ENGINE_AND_CLI_GREEN_READY_FOR_REST_AND_UI`
+- **Active Milestone Plan:** `docs/plans/M10-GIT-BASELINE-AND-CAM-CERTIFICATION-PLAN.md` (Approved by user; `M10.1..M10.3` complete & verified, `M10.4..M10.6` queued next)
 - **Completed Milestone Plans:**
   - `docs/plans/M1-CORE-ENGINE-PLAN.md`
   - `docs/plans/M2-STUDIO-AND-GRINDERS-PLAN.md`
