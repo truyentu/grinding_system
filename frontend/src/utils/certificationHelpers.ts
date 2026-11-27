@@ -1,4 +1,7 @@
 import type {
+  BallNoseCamParamsDTO,
+  BallNoseCycleMode,
+  BallNoseFluteCertificationResultDTO,
   CamSynthesisArtifactKind,
   CertificationArtifactKind,
   CertificationTargetsDTO,
@@ -257,6 +260,60 @@ export function radialFluteResultToMetrologyReport(
   };
 }
 
+export function ballFluteResultToMetrologyReport(
+  flute: BallNoseFluteCertificationResultDTO,
+  subtractive: SubtractiveSummaryDTO,
+): MetrologyReportDTO {
+  const sp = flute.slice_plane;
+  const validSlicePlane: MetrologySlicePlaneDTO =
+    sp &&
+    Array.isArray(sp.origin) &&
+    Array.isArray(sp.normal) &&
+    Array.isArray(sp.u_axis) &&
+    Array.isArray(sp.v_axis)
+      ? sp
+      : DEFAULT_SLICE_PLANE;
+
+  const combinedReasons = Array.from(
+    new Set([
+      ...(flute.undercut_reasons ?? []),
+      ...(flute.center_gouge_reasons ?? []),
+      ...(flute.blend_gouge_reasons ?? []),
+    ]),
+  );
+
+  return {
+    slice_mode: "ball_meridional",
+    nose_kind: flute.nose_kind,
+    meridian_angle_deg: flute.meridian_angle_deg,
+    nominal_nose_radius_mm: flute.nominal_nose_radius_mm,
+    measured_nose_radius_mm: flute.measured_nose_radius_mm,
+    nose_profile_max_dev_mm: flute.nose_profile_max_dev_mm,
+    ball_primary_clearance_deg: flute.measured_ball_primary_deg,
+    ball_secondary_clearance_deg: flute.measured_ball_secondary_deg,
+    ball_land_width_mm: flute.measured_ball_land_width_mm,
+    center_gouge_detected: flute.center_gouge_detected ?? false,
+    center_gouge_reasons: flute.center_gouge_reasons ?? [],
+    blend_gouge_detected: flute.blend_gouge_detected ?? false,
+    blend_gouge_reasons: flute.blend_gouge_reasons ?? [],
+    cutting_edge_3d: flute.cutting_edge_3d ?? [],
+    meridional_profile_2d: flute.meridional_profile_2d ?? [],
+    primary_clearance_deg: flute.measured_ball_primary_deg,
+    secondary_clearance_deg: flute.measured_ball_secondary_deg,
+    land_width_mm: flute.measured_ball_land_width_mm,
+    undercut_detected:
+      flute.undercut_detected ||
+      flute.center_gouge_detected ||
+      flute.blend_gouge_detected,
+    undercut_reasons: combinedReasons,
+    removed_volume_mm3: subtractive.removed_volume_mm3,
+    remaining_volume_mm3: subtractive.remaining_volume_mm3,
+    slice_plane: validSlicePlane,
+    profile_2d: flute.profile_2d ?? [],
+    facets: flute.facets ?? [],
+  };
+}
+
 export function buildCertificationArtifactUrl(
   machineId: string,
   kind:
@@ -425,6 +482,61 @@ export function normalizeHelicalSynthesisInputs(
     cycle_mode,
     include_end_gash: raw.includeEndGash ?? true,
     include_gullet_pass: true,
+    ...(helix_angle_deg !== null ? { helix_angle_deg } : {}),
+  };
+}
+
+export function isBallNoseSynthesisMode(
+  mode: string,
+): mode is BallNoseCycleMode {
+  return (
+    mode === "ball_nose" ||
+    mode === "corner_radius" ||
+    mode === "corner_chamfer"
+  );
+}
+
+export interface RawBallNoseSynthesisInputs extends RawEndfaceSynthesisInputs {
+  cycleModeRaw?: string;
+  cornerRadiusRaw?: string;
+  includeBallGash?: boolean;
+  helixAngleRaw?: string;
+}
+
+export function normalizeBallNoseSynthesisInputs(
+  raw: RawBallNoseSynthesisInputs,
+): BallNoseCamParamsDTO {
+  const base = normalizeEndfaceSynthesisInputs(raw);
+  const cycle_mode: BallNoseCycleMode = isBallNoseSynthesisMode(
+    raw.cycleModeRaw ?? "",
+  )
+    ? (raw.cycleModeRaw as BallNoseCycleMode)
+    : "ball_nose";
+
+  let corner_radius_mm: number | null = null;
+  if (cycle_mode === "corner_radius") {
+    const parsedCr =
+      raw.cornerRadiusRaw !== undefined
+        ? Number.parseFloat(raw.cornerRadiusRaw)
+        : 1.5;
+    corner_radius_mm = Number.isFinite(parsedCr)
+      ? Math.round(Math.max(0.5, Math.min(4.0, parsedCr)) * 1000) / 1000
+      : 1.5;
+  }
+
+  let helix_angle_deg: number | null = null;
+  if (raw.helixAngleRaw !== undefined && raw.helixAngleRaw.trim() !== "") {
+    const parsedHelix = Number.parseFloat(raw.helixAngleRaw);
+    if (Number.isFinite(parsedHelix)) {
+      helix_angle_deg = Math.max(-80.0, Math.min(80.0, parsedHelix));
+    }
+  }
+
+  return {
+    ...base,
+    cycle_mode,
+    corner_radius_mm,
+    include_ball_gash: raw.includeBallGash ?? true,
     ...(helix_angle_deg !== null ? { helix_angle_deg } : {}),
   };
 }

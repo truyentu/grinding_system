@@ -78,12 +78,14 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
     useState<MetrologySliceMode>("endface");
   const [radiusInput, setRadiusInput] = useState("4.5");
   const [zSliceInput, setZSliceInput] = useState("18.0");
+  const [meridianInput, setMeridianInput] = useState("45.0");
   const [fluteAngleInput, setFluteAngleInput] = useState("0.0");
 
   const effectiveSliceMode: MetrologySliceMode =
     selectedSliceMode ?? localSliceMode;
 
   const radialSlices = certificationReport?.radial_slice_results ?? [];
+  const ballResults = certificationReport?.ball_nose_results ?? [];
   const activeRadialSlice =
     radialSlices[
       Math.max(0, Math.min(radialSlices.length - 1, selectedRadialZIndex))
@@ -115,6 +117,14 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
     [activeRadialSlice, selectedFluteIndex],
   );
 
+  const activeBallFlute = useMemo(
+    () =>
+      ballResults.find((f) => f.flute_index === selectedFluteIndex) ??
+      ballResults[0] ??
+      null,
+    [ballResults, selectedFluteIndex],
+  );
+
   const effectiveRemovedVol =
     typeof removedVolumeMm3 === "number" && Number.isFinite(removedVolumeMm3)
       ? removedVolumeMm3
@@ -137,6 +147,21 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
     if (!wsConnected) return;
     const parsedAngle = parseFloat(fluteAngleInput);
     const fluteAngleDeg = Number.isFinite(parsedAngle) ? parsedAngle : 0.0;
+
+    if (effectiveSliceMode === "ball_meridional") {
+      const parsedGam = parseFloat(meridianInput);
+      const gamDeg =
+        Number.isFinite(parsedGam) && parsedGam >= 10 && parsedGam <= 88
+          ? parsedGam
+          : 45.0;
+      onInspectMetrology({
+        slice_mode: "ball_meridional",
+        meridian_angle_deg: gamDeg,
+        flute_angle_deg: fluteAngleDeg,
+        min_land_width_mm: 0.2,
+      });
+      return;
+    }
 
     if (effectiveSliceMode === "radial_od") {
       const parsedZ = parseFloat(zSliceInput);
@@ -321,8 +346,8 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
               </span>
             </div>
 
-            {/* M13.3 Slice Mode Switcher: End-Face Slice vs Multi-Height Radial OD Slices */}
-            {radialSlices.length > 0 && (
+            {/* M13.3 + M14.3 Slice Mode Switcher: End-Face vs Radial OD vs Ball/Corner Profile */}
+            {(radialSlices.length > 0 || ballResults.length > 0) && (
               <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
                 {certificationReport.flute_results.length > 0 && (
                   <button
@@ -353,6 +378,46 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
                     }}
                   >
                     End-Face Slice
+                  </button>
+                )}
+                {ballResults.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLocalSliceMode("ball_meridional");
+                      onSelectSliceMode?.("ball_meridional", 0);
+                    }}
+                    style={{
+                      flex: 1,
+                      minWidth: 112,
+                      padding: "4px 6px",
+                      borderRadius: 5,
+                      border: `1px solid ${
+                        effectiveSliceMode === "ball_meridional"
+                          ? "#38bdf8"
+                          : ballResults.every((b) => b.flute_pass)
+                            ? "#10b981"
+                            : "#ef4444"
+                      }`,
+                      background:
+                        effectiveSliceMode === "ball_meridional"
+                          ? "#0369a1"
+                          : "rgba(15, 23, 42, 0.85)",
+                      color:
+                        effectiveSliceMode === "ball_meridional"
+                          ? "#ffffff"
+                          : ballResults.every((b) => b.flute_pass)
+                            ? "#a7f3d0"
+                            : "#fecaca",
+                      fontSize: 9.5,
+                      fontWeight: 700,
+                      fontFamily:
+                        "ui-monospace, SFMono-Regular, Menlo, monospace",
+                      cursor: "pointer",
+                    }}
+                  >
+                    Ball/Corner Profile{" "}
+                    {ballResults.every((b) => b.flute_pass) ? "✓" : "✕"}
                   </button>
                 )}
                 {radialSlices.map((rs, idx) => {
@@ -404,7 +469,60 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
             )}
 
             {/* Interactive Flute 1..Z Selector Pills */}
-            {effectiveSliceMode === "radial_od" && activeRadialSlice ? (
+            {effectiveSliceMode === "ball_meridional" &&
+            ballResults.length > 0 ? (
+              <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                {ballResults.map((bfl) => {
+                  const isSelected =
+                    (activeBallFlute?.flute_index ?? 1) === bfl.flute_index;
+                  return (
+                    <button
+                      key={`bfl-${bfl.flute_index}`}
+                      type="button"
+                      onClick={() => {
+                        setFluteAngleInput(
+                          String(Math.round(bfl.slice_azimuth_deg * 100) / 100),
+                        );
+                        setMeridianInput(String(bfl.meridian_angle_deg));
+                        onSelectCertificationFlute?.(bfl.flute_index);
+                      }}
+                      title={`γ=${bfl.meridian_angle_deg.toFixed(1)}° · R=${bfl.measured_nose_radius_mm.toFixed(3)}mm`}
+                      style={{
+                        flex: 1,
+                        minWidth: 66,
+                        padding: "4px 6px",
+                        borderRadius: 5,
+                        border: `1px solid ${
+                          isSelected
+                            ? "#38bdf8"
+                            : bfl.flute_pass
+                              ? "#10b981"
+                              : "#ef4444"
+                        }`,
+                        background: isSelected
+                          ? "#0284c7"
+                          : "rgba(15, 23, 42, 0.8)",
+                        color: isSelected
+                          ? "#ffffff"
+                          : bfl.flute_pass
+                            ? "#a7f3d0"
+                            : "#fecaca",
+                        fontSize: 10,
+                        fontWeight: 700,
+                        fontFamily:
+                          "ui-monospace, SFMono-Regular, Menlo, monospace",
+                        cursor: "pointer",
+                      }}
+                    >
+                      Flute {bfl.flute_index} {bfl.flute_pass ? "✓" : "✕"}
+                      <div style={{ fontSize: 9, opacity: 0.85 }}>
+                        R{bfl.measured_nose_radius_mm.toFixed(2)}mm
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : effectiveSliceMode === "radial_od" && activeRadialSlice ? (
               <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
                 {activeRadialSlice.flute_results.map((rfl) => {
                   const isSelected =
@@ -940,6 +1058,32 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
                     >
                       .bas (PVT ReviewOnly=1)
                     </a>
+                    {certificationReport.pvt_bench_sil && (
+                      <a
+                        href={buildSmc600PackageArtifactUrl(
+                          machineId,
+                          "bench_sil_md",
+                        )}
+                        download
+                        style={{
+                          flex: 1,
+                          minWidth: 78,
+                          textAlign: "center",
+                          textDecoration: "none",
+                          padding: "4px 5px",
+                          borderRadius: 4,
+                          background: "#0f172a",
+                          border: "1px solid #10b981",
+                          color: "#6ee7b7",
+                          fontSize: 10,
+                          fontWeight: 700,
+                          fontFamily:
+                            "ui-monospace, SFMono-Regular, Menlo, monospace",
+                        }}
+                      >
+                        .bench_sil.md
+                      </a>
+                    )}
                   </div>
                 </div>
               )}
@@ -1024,7 +1168,37 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
                 cursor: "pointer",
               }}
             >
-              Radial OD Slice
+              Radial OD
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setLocalSliceMode("ball_meridional");
+                onSelectSliceMode?.("ball_meridional", 0);
+              }}
+              style={{
+                flex: 1,
+                padding: "4px 6px",
+                borderRadius: 5,
+                border: `1px solid ${
+                  effectiveSliceMode === "ball_meridional"
+                    ? "#38bdf8"
+                    : "#334155"
+                }`,
+                background:
+                  effectiveSliceMode === "ball_meridional"
+                    ? "#0369a1"
+                    : "#0f172a",
+                color:
+                  effectiveSliceMode === "ball_meridional"
+                    ? "#ffffff"
+                    : "#94a3b8",
+                fontSize: 10,
+                fontWeight: 700,
+                cursor: "pointer",
+              }}
+            >
+              Ball/Corner
             </button>
           </div>
 
@@ -1035,7 +1209,38 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
               gap: 8,
             }}
           >
-            {effectiveSliceMode === "radial_od" ? (
+            {effectiveSliceMode === "ball_meridional" ? (
+              <label
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 3,
+                  fontSize: 10.5,
+                  color: "#94a3b8",
+                }}
+              >
+                <span>Meridian γ (°)</span>
+                <input
+                  type="number"
+                  step={5}
+                  min={12}
+                  max={88}
+                  value={meridianInput}
+                  onChange={(e) => setMeridianInput(e.target.value)}
+                  style={{
+                    width: "100%",
+                    padding: "5px 7px",
+                    borderRadius: 5,
+                    border: "1px solid #334155",
+                    background: "#0f172a",
+                    color: "#f1f5f9",
+                    fontSize: 12,
+                    fontFamily:
+                      "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  }}
+                />
+              </label>
+            ) : effectiveSliceMode === "radial_od" ? (
               <label
                 style={{
                   display: "flex",
@@ -1168,6 +1373,92 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
             </button>
           </div>
         </form>
+
+        {/* Ball-Nose / Toroidal Meridional & Gouge Readout (M14.2) */}
+        {metrologyReport?.slice_mode === "ball_meridional" && (
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "1fr 1fr",
+              gap: 6,
+            }}
+          >
+            <div
+              style={{
+                padding: "6px 8px",
+                borderRadius: 6,
+                background: "#0f172a",
+                borderLeft: "3px solid #f59e0b",
+              }}
+            >
+              <div style={{ fontSize: 10, color: "#94a3b8" }}>
+                Nose Radius (R)
+              </div>
+              <div
+                style={{
+                  fontSize: 13,
+                  fontWeight: 700,
+                  color: "#fcd34d",
+                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  marginTop: 2,
+                }}
+              >
+                {formatMetric(metrologyReport.measured_nose_radius_mm, " mm", 3)}
+              </div>
+              {activeBallFlute && activeBallFlute.nose_radius_error_mm != null && (
+                <div
+                  style={{
+                    fontSize: 9.5,
+                    color: activeBallFlute.nose_radius_pass
+                      ? "#6ee7b7"
+                      : "#fca5a5",
+                    fontFamily:
+                      "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  }}
+                >
+                  Δ {formatSignedDelta(activeBallFlute.nose_radius_error_mm, " mm", 3)}
+                </div>
+              )}
+            </div>
+            <div
+              style={{
+                padding: "6px 8px",
+                borderRadius: 6,
+                background: "#0f172a",
+                borderLeft: "3px solid #a855f7",
+              }}
+            >
+              <div style={{ fontSize: 10, color: "#94a3b8" }}>
+                Profile Max Dev
+              </div>
+              <div
+                style={{
+                  fontSize: 13,
+                  fontWeight: 700,
+                  color: "#d8b4fe",
+                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  marginTop: 2,
+                }}
+              >
+                {formatMetric(metrologyReport.nose_profile_max_dev_mm, " mm", 3)}
+              </div>
+              <div
+                style={{
+                  fontSize: 9.5,
+                  color:
+                    metrologyReport.center_gouge_detected ||
+                    metrologyReport.blend_gouge_detected
+                      ? "#fca5a5"
+                      : "#6ee7b7",
+                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                }}
+              >
+                Center:{metrologyReport.center_gouge_detected ? "FAIL" : "OK"} ·
+                Blend:{metrologyReport.blend_gouge_detected ? "FAIL" : "OK"}
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Radial OD & Core Diameter Readout (M13.2 Transverse Slice) */}
         {metrologyReport?.slice_mode === "radial_od" && (

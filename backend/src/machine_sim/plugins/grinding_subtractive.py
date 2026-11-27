@@ -1276,7 +1276,7 @@ class GrindingSubtractivePlugin:
             base_mf = parts[0] if len(parts) == 1 else m3d.Manifold.compose(parts)
 
         best_bytes = b""
-        for tol in (1e-3, 5e-3, 1e-2, 2e-2, 3.5e-2, 5e-2, 8e-2):
+        for tol in (1e-3, 5e-3, 1e-2, 2e-2, 3.5e-2, 5e-2, 8e-2, 1.2e-1, 1.6e-1, 2.2e-1):
             export_mf = base_mf.as_original().simplify(tol)
             if export_mf.is_empty():
                 export_mf = base_mf
@@ -2247,12 +2247,791 @@ class GrindingSubtractivePlugin:
             "facets": raw_facets,
         }
 
+    def inspect_ball_nose_metrology(self, query: Mapping[str, Any]) -> Dict[str, Any]:
+        """Compute 3D cutting-edge, meridional profile & normal-plane metrology on ball/toroidal noses (M14.2).
+
+        Extracts:
+        - `cutting_edge_3d` (`[[x, y, z], ...]`) and `meridional_profile_2d` (`[[r, z], ...]`)
+        - `measured_nose_radius_mm` and `nose_profile_max_dev_mm`
+        - `ball_primary_clearance_deg`, `ball_secondary_clearance_deg`, `ball_land_width_mm`
+          in the exact normal plane `(u_axis=e_theta, v_axis=N_surf(gamma), normal=-t_merid(gamma))`
+        - `center_gouge_detected` (chisel/apex gouge near tool centerline) and
+          `blend_gouge_detected` (radial step/notch or tangent kink across `z = z_center`).
+        """
+        if self._stock is None:
+            raise RuntimeError("Workpiece stock has not been initialized")
+
+        stickout_ref = float(
+            query["reference_tip_z_mm"]
+            if query.get("reference_tip_z_mm") is not None
+            else (
+                self._stock_stickout_mm
+                if self._stock_stickout_mm is not None
+                else self._initial_z_max
+            )
+        )
+        nominal_d = float(
+            query["nominal_diameter_mm"]
+            if query.get("nominal_diameter_mm") is not None
+            else (self._stock_diameter_mm if self._stock_diameter_mm is not None else 10.0)
+        )
+        r_tool = max(0.5, 0.5 * nominal_d)
+
+        raw_nose_r = (
+            query["nose_radius_mm"]
+            if query.get("nose_radius_mm") is not None
+            else query.get("nominal_nose_radius_mm")
+        )
+        r_nose_nom = (
+            min(r_tool, max(0.20, float(raw_nose_r)))
+            if raw_nose_r is not None
+            else r_tool
+        )
+        r_flat = max(0.0, r_tool - r_nose_nom)
+        nose_kind = "corner_radius" if r_flat > 1e-4 else "ball_nose"
+        z_center = stickout_ref - r_nose_nom
+
+        min_land_width_mm = float(query.get("min_land_width_mm", 0.20))
+        max_center_gouge_mm = float(query.get("max_center_gouge_mm", 0.22))
+        max_blend_step_mm = float(query.get("max_blend_step_mm", 0.075))
+        pitch_span_deg = max(25.0, min(360.0, float(query.get("pitch_span_deg", 85.0))))
+        gamma_slice_deg = min(86.0, max(16.0, float(query.get("meridian_angle_deg", 45.0))))
+
+        flute_ref_deg = float(query.get("flute_angle_deg", 0.0))
+        z_ref_mm = (
+            float(query["z_ref_mm"])
+            if query.get("z_ref_mm") is not None
+            else z_center
+        )
+        helix_deg_opt = (
+            float(query["helix_angle_deg"])
+            if query.get("helix_angle_deg") is not None
+            else None
+        )
+        c_joint_sign = float(query.get("c_joint_sign", 1.0))
+
+        def _expected_phi_deg(z_val: float, fallback_deg: float) -> float:
+            if helix_deg_opt is not None and nominal_d > 1e-6:
+                dz_r = z_ref_mm - z_val
+                return flute_ref_deg + c_joint_sign * (
+                    360.0 * dz_r * math.tan(math.radians(helix_deg_opt)) / (math.pi * nominal_d)
+                )
+            return fallback_deg
+
+        search_half_deg = min(30.0, 0.38 * pitch_span_deg)
+
+        def _slice_normal_station(
+            gamma_deg: float,
+            phi_deg: float,
+        ) -> Tuple[
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            List[Tuple[float, float]],
+            Optional[int],
+        ]:
+            gam = math.radians(gamma_deg)
+            phi = math.radians(phi_deg)
+            cp, sp = math.cos(phi), math.sin(phi)
+            sg, cg = math.sin(gam), math.cos(gam)
+            orig = np.array([r_flat * cp, r_flat * sp, z_center], dtype=np.float64)
+            u_ax = np.array([-sp, cp, 0.0], dtype=np.float64)
+            v_ax = np.array([sg * cp, sg * sp, cg], dtype=np.float64)
+            norm = np.array([cg * cp, cg * sp, -sg], dtype=np.float64)
+
+            segs_st = _slice_manifold_to_ccw_segments_2d(self._stock, orig, norm, u_ax, v_ax)
+            if segs_st.shape[0] > 0:
+                v_off = float(np.dot(orig, v_ax))
+                segs_st = segs_st.copy()
+                segs_st[:, :, 1] -= v_off
+            loops_st = _chain_directed_segments(segs_st)
+            if not loops_st:
+                return orig, norm, u_ax, v_ax, [], None
+
+            best_cw: List[Tuple[float, float]] = []
+            best_score = -1e18
+            best_idx: Optional[int] = None
+
+            if helix_deg_opt is not None:
+                for lp in loops_st:
+                    cw_cand = (
+                        list(reversed(lp)) if _polygon_signed_area_2d(lp) > 0.0 else list(lp)
+                    )
+                    n_c = len(cw_cand)
+                    best_cross_v = -1e18
+                    best_cross_edge: Optional[Tuple[int, float]] = None
+                    for i_e in range(n_c):
+                        ua, va = cw_cand[i_e]
+                        ub, vb = cw_cand[(i_e + 1) % n_c]
+                        if ua <= 1e-5 and ub >= -1e-5 and (ub - ua) > -1e-6:
+                            if abs(ub - ua) <= 1e-9:
+                                v0 = max(va, vb)
+                            else:
+                                t0 = max(0.0, min(1.0, (0.0 - ua) / (ub - ua)))
+                                v0 = va + t0 * (vb - va)
+                            if v0 > 0.12 * r_nose_nom and v0 > best_cross_v:
+                                best_cross_v = v0
+                                best_cross_edge = (i_e, v0)
+                    if best_cross_edge is not None and best_cross_v > best_score:
+                        i_e, v0 = best_cross_edge
+                        ua, va = cw_cand[i_e]
+                        ub, vb = cw_cand[(i_e + 1) % n_c]
+                        best_score = best_cross_v
+                        if abs(ua) <= 1e-5:
+                            best_cw = cw_cand
+                            best_idx = i_e
+                        elif abs(ub) <= 1e-5:
+                            best_cw = cw_cand
+                            best_idx = (i_e + 1) % n_c
+                        else:
+                            best_cw = (
+                                cw_cand[: i_e + 1]
+                                + [(0.0, v0)]
+                                + cw_cand[i_e + 1 :]
+                            )
+                            best_idx = i_e + 1
+
+            if best_idx is None:
+                apex_half_deg = 14.0 if helix_deg_opt is not None else search_half_deg
+                u_min_apex = -max(0.28, 0.14 * r_nose_nom) if helix_deg_opt is not None else -1e9
+                for lp in loops_st:
+                    cw_cand = (
+                        list(reversed(lp)) if _polygon_signed_area_2d(lp) > 0.0 else list(lp)
+                    )
+                    local_cands: List[int] = []
+                    for idx_p, (u_p, v_p) in enumerate(cw_cand):
+                        if v_p <= 0.12 * r_nose_nom or u_p < u_min_apex:
+                            continue
+                        psi_p = math.degrees(math.atan2(u_p, v_p))
+                        if abs(psi_p) <= apex_half_deg:
+                            local_cands.append(idx_p)
+                    if not local_cands:
+                        continue
+                    idx_loc = max(
+                        local_cands,
+                        key=lambda idx_p: cw_cand[idx_p][1] - 0.24 * abs(cw_cand[idx_p][0]),
+                    )
+                    sc = cw_cand[idx_loc][1] - 0.24 * abs(cw_cand[idx_loc][0])
+                    if sc > best_score:
+                        best_score = sc
+                        best_cw = cw_cand
+                        best_idx = idx_loc
+
+            if best_idx is None:
+                main_lp = max(loops_st, key=lambda lp: abs(_polygon_signed_area_2d(lp)))
+                best_cw = (
+                    list(reversed(main_lp))
+                    if _polygon_signed_area_2d(main_lp) > 0.0
+                    else list(main_lp)
+                )
+                if best_cw:
+                    best_idx = max(
+                        range(len(best_cw)),
+                        key=lambda idx_p: best_cw[idx_p][1] - 0.18 * abs(best_cw[idx_p][0]),
+                    )
+            return orig, norm, u_ax, v_ax, best_cw, best_idx
+
+        def _slice_cyl_station(z_val: float, phi_deg: float) -> Optional[np.ndarray]:
+            phi = math.radians(phi_deg)
+            cp, sp = math.cos(phi), math.sin(phi)
+            orig = np.array([0.0, 0.0, z_val], dtype=np.float64)
+            u_ax = np.array([-sp, cp, 0.0], dtype=np.float64)
+            v_ax = np.array([cp, sp, 0.0], dtype=np.float64)
+            norm = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+            segs_c = _slice_manifold_to_ccw_segments_2d(self._stock, orig, norm, u_ax, v_ax)
+            loops_c = _chain_directed_segments(segs_c)
+            if not loops_c:
+                return None
+            main_lp = max(loops_c, key=lambda lp: abs(_polygon_signed_area_2d(lp)))
+            cw_c = (
+                list(reversed(main_lp))
+                if _polygon_signed_area_2d(main_lp) > 0.0
+                else list(main_lp)
+            )
+            if helix_deg_opt is not None:
+                n_cc = len(cw_c)
+                best_vc = -1e18
+                for i_c in range(n_cc):
+                    ua, va = cw_c[i_c]
+                    ub, vb = cw_c[(i_c + 1) % n_cc]
+                    if ua <= 1e-5 and ub >= -1e-5 and (ub - ua) > -1e-6:
+                        if abs(ub - ua) <= 1e-9:
+                            v0 = max(va, vb)
+                        else:
+                            t0 = max(0.0, min(1.0, (0.0 - ua) / (ub - ua)))
+                            v0 = va + t0 * (vb - va)
+                        if v0 > 0.15 * r_tool and v0 > best_vc:
+                            best_vc = v0
+                if best_vc > 0.0:
+                    return orig + best_vc * v_ax
+            cands_c = [
+                i
+                for i, (u_p, v_p) in enumerate(cw_c)
+                if v_p > 0.15 * r_tool
+                and abs(math.degrees(math.atan2(u_p, v_p))) <= search_half_deg
+            ]
+            if not cands_c:
+                return None
+            idx_c = max(cands_c, key=lambda i: cw_c[i][1] - 0.15 * abs(cw_c[i][0]))
+            u_ap, v_ap = cw_c[idx_c]
+            return orig + u_ap * u_ax + v_ap * v_ax
+
+        # 1. Sample 3D cutting-edge stations from cylindrical blend up to near-apex
+        z_min_stock = float(self._stock_bounds[2]) if self._stock_bounds is not None else 0.0
+        cyl_offsets = [1.10, 0.55, 0.15]
+        z_cyl_stations = [
+            z_center - off
+            for off in cyl_offsets
+            if (z_center - off) > max(1.0, z_min_stock + 1.5)
+        ]
+
+        cyl_edge_pts: List[np.ndarray] = []
+        running_phi_deg = flute_ref_deg
+        for z_c_st in reversed(z_cyl_stations):
+            phi_st = _expected_phi_deg(z_c_st, running_phi_deg)
+            pt_c = _slice_cyl_station(z_c_st, phi_st)
+            if pt_c is not None:
+                cyl_edge_pts.append(pt_c)
+                if helix_deg_opt is None:
+                    running_phi_deg = math.degrees(math.atan2(float(pt_c[1]), float(pt_c[0])))
+        cyl_edge_pts.reverse()
+
+        gamma_arc_samples = [88.0, 82.0, 75.0, 67.0, 58.0, 50.0, 42.0, 34.0, 26.0, 18.0]
+        if r_nose_nom < 1.2:
+            gamma_arc_samples = [86.0, 76.0, 65.0, 54.0, 43.0, 32.0, 22.0]
+
+        nose_edge_pts: List[np.ndarray] = []
+        nose_edge_gammas: List[float] = []
+        running_phi_deg = _expected_phi_deg(z_center, flute_ref_deg)
+        for gam_s in gamma_arc_samples:
+            z_nom_s = z_center + r_nose_nom * math.cos(math.radians(gam_s))
+            phi_s = _expected_phi_deg(z_nom_s, running_phi_deg)
+            orig_s, _, u_ax_s, v_ax_s, cw_s, idx_s = _slice_normal_station(gam_s, phi_s)
+            if cw_s and idx_s is not None:
+                u_ap_s, v_ap_s = cw_s[idx_s]
+                if v_ap_s > 0.12 * r_nose_nom:
+                    p3d_s = orig_s + u_ap_s * u_ax_s + v_ap_s * v_ax_s
+                    nose_edge_pts.append(p3d_s)
+                    nose_edge_gammas.append(gam_s)
+                    if helix_deg_opt is None and math.hypot(float(p3d_s[0]), float(p3d_s[1])) > 0.25:
+                        running_phi_deg = math.degrees(
+                            math.atan2(float(p3d_s[1]), float(p3d_s[0]))
+                        )
+
+        all_edge_pts = cyl_edge_pts + nose_edge_pts
+        cutting_edge_3d = [
+            [round(float(p[0]), 5), round(float(p[1]), 5), round(float(p[2]), 5)]
+            for p in all_edge_pts
+        ]
+        meridional_profile_2d = [
+            [round(math.hypot(float(p[0]), float(p[1])), 5), round(float(p[2]), 5)]
+            for p in all_edge_pts
+        ]
+
+        # 2. Fit nose arc radius `(r_i, z_i)` & compute `nose_profile_max_dev_mm`
+        nose_rz = [
+            (math.hypot(float(p[0]), float(p[1])), float(p[2]))
+            for p in nose_edge_pts
+        ]
+        if len(nose_rz) >= 3:
+            rz_arr = np.asarray(nose_rz, dtype=np.float64)
+            r_vals = rz_arr[:, 0]
+            z_vals = rz_arr[:, 1]
+            rho_nom = np.hypot(np.maximum(0.0, r_vals - r_flat), z_vals - z_center)
+            max_profile_dev_mm = float(np.max(np.abs(rho_nom - r_nose_nom)))
+
+            if nose_kind == "ball_nose":
+                z_grid = np.linspace(
+                    z_center - 0.35 * r_nose_nom,
+                    z_center + 0.35 * r_nose_nom,
+                    141,
+                    dtype=np.float64,
+                )
+                dists = np.hypot(r_vals[None, :], z_vals[None, :] - z_grid[:, None])
+                means = np.mean(dists, axis=1)
+                errs = np.sum((dists - means[:, None]) ** 2, axis=1)
+                best_k = int(np.argmin(errs))
+                z_c_best = float(z_grid[best_k])
+                z_fine = np.linspace(z_c_best - 0.02 * r_nose_nom, z_c_best + 0.02 * r_nose_nom, 41)
+                d_fine = np.hypot(r_vals[None, :], z_vals[None, :] - z_fine[:, None])
+                m_fine = np.mean(d_fine, axis=1)
+                e_fine = np.sum((d_fine - m_fine[:, None]) ** 2, axis=1)
+                idx_f = int(np.argmin(e_fine))
+                measured_nose_r = float(m_fine[idx_f])
+                form_err_mm = float(np.max(np.abs(d_fine[idx_f] - measured_nose_r)))
+            else:
+                r_cyl_ref = (
+                    math.hypot(float(cyl_edge_pts[-1][0]), float(cyl_edge_pts[-1][1]))
+                    if cyl_edge_pts
+                    else r_tool
+                )
+                r_cand = np.linspace(
+                    max(0.15, 0.65 * r_nose_nom),
+                    min(r_cyl_ref, 1.35 * r_nose_nom),
+                    81,
+                    dtype=np.float64,
+                )
+                z_cand = np.linspace(
+                    z_center - 0.30 * r_nose_nom,
+                    z_center + 0.30 * r_nose_nom,
+                    81,
+                    dtype=np.float64,
+                )
+                best_obj = 1e18
+                measured_nose_r = r_nose_nom
+                form_err_mm = max_profile_dev_mm
+                for rc_try in r_cand:
+                    r_off = max(0.0, r_cyl_ref - float(rc_try))
+                    dr = np.maximum(0.0, r_vals - r_off)[None, :]
+                    dz = z_vals[None, :] - z_cand[:, None]
+                    d_mat = np.hypot(dr, dz)
+                    res_mat = np.sum((d_mat - float(rc_try)) ** 2, axis=1)
+                    j_min = int(np.argmin(res_mat))
+                    if float(res_mat[j_min]) < best_obj:
+                        best_obj = float(res_mat[j_min])
+                        measured_nose_r = float(rc_try)
+                        form_err_mm = float(np.max(np.abs(d_mat[j_min] - float(rc_try))))
+        else:
+            measured_nose_r = 0.0
+            max_profile_dev_mm = r_nose_nom
+            form_err_mm = r_nose_nom
+
+        # 3. Chisel / Center Gouge Inspection near tool apex
+        center_gouge_reasons: List[str] = []
+        z_tip_nom = stickout_ref
+        phi_tip_deg = _expected_phi_deg(z_tip_nom, running_phi_deg)
+        if nose_kind == "ball_nose":
+            z_peaks_center: List[float] = []
+            z_axis_vals: List[float] = []
+            r_win = max(0.28, 0.14 * r_nose_nom)
+            center_orig = np.array([2.3e-4, -1.7e-4, 0.0], dtype=np.float64)
+            for ang_off in (0.0, 90.0):
+                ph_m = math.radians(phi_tip_deg + ang_off)
+                u_m = np.array([math.cos(ph_m), math.sin(ph_m), 0.0], dtype=np.float64)
+                v_m = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+                n_m = np.array([math.sin(ph_m), -math.cos(ph_m), 0.0], dtype=np.float64)
+                segs_m = _slice_manifold_to_ccw_segments_2d(
+                    self._stock,
+                    center_orig,
+                    n_m,
+                    u_m,
+                    v_m,
+                )
+                for (ua, va), (ub, vb) in segs_m:
+                    if max(va, vb) < z_center:
+                        continue
+                    if abs(ua) <= r_win and va >= z_center:
+                        z_peaks_center.append(va)
+                    if abs(ub) <= r_win and vb >= z_center:
+                        z_peaks_center.append(vb)
+                    if (ua <= 0.0 <= ub or ub <= 0.0 <= ua) and abs(ub - ua) > 1e-9:
+                        t0 = (0.0 - ua) / (ub - ua)
+                        if 0.0 <= t0 <= 1.0:
+                            z_int = va + t0 * (vb - va)
+                            if z_int >= z_center:
+                                z_axis_vals.append(z_int)
+
+            if not z_peaks_center:
+                center_gouge_reasons.append(
+                    "chisel_center_missing: no stock material found near ball center apex"
+                )
+            else:
+                z_peak_c = max(z_peaks_center)
+                if (z_tip_nom - z_peak_c) > max_center_gouge_mm:
+                    center_gouge_reasons.append(
+                        f"chisel_center_apex_gouged: peak_z={z_peak_c:.4f} mm < "
+                        f"nominal_tip={z_tip_nom:.4f} mm - tol={max_center_gouge_mm:.4f} mm"
+                    )
+                elif not z_axis_vals or (z_tip_nom - max(z_axis_vals)) > max(
+                    max_center_gouge_mm, 0.26
+                ):
+                    z_ax_max = max(z_axis_vals) if z_axis_vals else 0.0
+                    center_gouge_reasons.append(
+                        f"centerline_chisel_scooped: z_axis={z_ax_max:.4f} mm < "
+                        f"nominal_tip={z_tip_nom:.4f} mm"
+                    )
+        else:
+            ph_m = math.radians(phi_tip_deg)
+            u_m = np.array([math.cos(ph_m), math.sin(ph_m), 0.0], dtype=np.float64)
+            v_m = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+            n_m = np.array([math.sin(ph_m), -math.cos(ph_m), 0.0], dtype=np.float64)
+            segs_m = _slice_manifold_to_ccw_segments_2d(
+                self._stock,
+                np.zeros(3, dtype=np.float64),
+                n_m,
+                u_m,
+                v_m,
+            )
+            flat_z_vals: List[float] = []
+            r_lo_f = 0.25 * r_flat
+            r_hi_f = 0.92 * r_flat
+            for (ua, va), (ub, vb) in segs_m:
+                if r_lo_f <= ua <= r_hi_f:
+                    flat_z_vals.append(va)
+                if r_lo_f <= ub <= r_hi_f:
+                    flat_z_vals.append(vb)
+            if flat_z_vals and (z_tip_nom - max(flat_z_vals)) > max_center_gouge_mm:
+                center_gouge_reasons.append(
+                    f"endface_flat_gouged: max_flat_z={max(flat_z_vals):.4f} mm < "
+                    f"nominal_tip={z_tip_nom:.4f} mm - tol={max_center_gouge_mm:.4f} mm"
+                )
+
+        # 4. Nose-to-Helix Blend Gouge / Step-Kink Inspection across `z = z_center`
+        blend_gouge_reasons: List[str] = []
+        blend_pts: List[np.ndarray] = []
+        for pt_c in cyl_edge_pts:
+            if abs(float(pt_c[2]) - z_center) <= 1.25:
+                blend_pts.append(pt_c)
+        for pt_n, gam_n in zip(nose_edge_pts, nose_edge_gammas):
+            if gam_n >= 72.0:
+                blend_pts.append(pt_n)
+
+        if len(blend_pts) >= 2:
+            blend_pts.sort(key=lambda p: float(p[2]))
+            blend_errs: List[Tuple[float, float]] = []
+            for p_b in blend_pts:
+                zb = float(p_b[2])
+                rb = math.hypot(float(p_b[0]), float(p_b[1]))
+                if zb <= z_center:
+                    r_id = r_tool
+                else:
+                    dz_b = min(r_nose_nom, zb - z_center)
+                    r_id = r_flat + math.sqrt(max(0.0, r_nose_nom * r_nose_nom - dz_b * dz_b))
+                blend_errs.append((zb, rb - r_id))
+
+            for zb, er in blend_errs:
+                if abs(zb - z_center) <= max(0.45, 0.22 * r_nose_nom) and er < -max_blend_step_mm:
+                    blend_gouge_reasons.append(
+                        f"blend_notch_gouge_at_equator: dr={er:.4f} mm < -{max_blend_step_mm:.4f} mm at z={zb:.3f} mm"
+                    )
+                    break
+
+            for idx_b in range(len(blend_errs) - 1):
+                z0_b, e0_b = blend_errs[idx_b]
+                z1_b, e1_b = blend_errs[idx_b + 1]
+                if abs(e1_b - e0_b) > max_blend_step_mm:
+                    blend_gouge_reasons.append(
+                        f"blend_step_discontinuity: |de_r|={abs(e1_b - e0_b):.4f} mm > "
+                        f"{max_blend_step_mm:.4f} mm between z={z0_b:.3f}..{z1_b:.3f} mm"
+                    )
+                    break
+
+        if cyl_edge_pts and nose_edge_pts and helix_deg_opt is not None:
+            p_below = cyl_edge_pts[-1]
+            p_above = nose_edge_pts[0]
+            dz_ba = float(p_above[2]) - float(p_below[2])
+            if 0.02 <= abs(dz_ba) <= 1.2:
+                ph_below = math.degrees(math.atan2(float(p_below[1]), float(p_below[0])))
+                ph_above = math.degrees(math.atan2(float(p_above[1]), float(p_above[0])))
+                dphi_exp = -c_joint_sign * (
+                    360.0 * dz_ba * math.tan(math.radians(helix_deg_opt)) / (math.pi * nominal_d)
+                )
+                dphi_meas = ((ph_above - ph_below + 180.0) % 360.0) - 180.0
+                arc_step = r_tool * math.radians(abs(dphi_meas - dphi_exp))
+                if arc_step > max(0.11, 1.6 * max_blend_step_mm):
+                    blend_gouge_reasons.append(
+                        f"blend_azimuth_tangent_kink: circumferential_step={arc_step:.4f} mm "
+                        f"across z={float(p_below[2]):.3f}..{float(p_above[2]):.3f} mm"
+                    )
+
+        # 5. Normal-Plane Flank Metrology at `gamma_slice_deg` (default 45.0 deg)
+        z_slice_nom = z_center + r_nose_nom * math.cos(math.radians(gamma_slice_deg))
+        phi_slice_deg = _expected_phi_deg(z_slice_nom, flute_ref_deg)
+        origin, normal, u_axis, v_axis, cw_loop, idx_apex = _slice_normal_station(
+            gamma_slice_deg, phi_slice_deg
+        )
+        slice_plane_dto = {
+            "origin": [round(float(x), 6) for x in origin],
+            "normal": [round(float(x), 6) for x in normal],
+            "u_axis": [round(float(x), 6) for x in u_axis],
+            "v_axis": [round(float(x), 6) for x in v_axis],
+        }
+
+        if not cw_loop or idx_apex is None:
+            combined_empty = (
+                ["empty_ball_normal_cross_section"]
+                + center_gouge_reasons
+                + blend_gouge_reasons
+            )
+            return {
+                "slice_mode": "ball_meridional",
+                "nose_kind": nose_kind,
+                "meridian_angle_deg": round(gamma_slice_deg, 4),
+                "nominal_nose_radius_mm": round(r_nose_nom, 5),
+                "measured_nose_radius_mm": round(measured_nose_r, 5),
+                "nose_profile_max_dev_mm": round(max_profile_dev_mm, 5),
+                "nose_form_error_mm": round(form_err_mm, 5),
+                "ball_primary_clearance_deg": None,
+                "ball_secondary_clearance_deg": None,
+                "ball_land_width_mm": 0.0,
+                "primary_clearance_deg": None,
+                "secondary_clearance_deg": None,
+                "land_width_mm": 0.0,
+                "center_gouge_detected": len(center_gouge_reasons) > 0,
+                "center_gouge_reasons": center_gouge_reasons,
+                "blend_gouge_detected": len(blend_gouge_reasons) > 0,
+                "blend_gouge_reasons": blend_gouge_reasons,
+                "undercut_detected": True,
+                "undercut_reasons": combined_empty,
+                "cutting_edge_3d": cutting_edge_3d,
+                "meridional_profile_2d": meridional_profile_2d,
+                "removed_volume_mm3": round(float(self._removed_volume_mm3), 6),
+                "remaining_volume_mm3": round(float(self._remaining_volume_mm3), 6),
+                "is_unmodified_blank": bool(self._removed_volume_mm3 <= self.volume_eps_mm3),
+                "slice_plane": slice_plane_dto,
+                "profile_2d": [],
+                "facets": [],
+            }
+
+        n_pts = len(cw_loop)
+        u_apex, v_apex = cw_loop[idx_apex]
+        p_apex_3d = origin + u_apex * u_axis + v_apex * v_axis
+        r_apex_xy = math.hypot(float(p_apex_3d[0]), float(p_apex_3d[1]))
+        rho_apex = math.hypot(max(0.0, r_apex_xy - r_flat), float(p_apex_3d[2]) - z_center)
+        r_rot_local = max(0.30, r_apex_xy)
+        sagitta_96 = max(r_nose_nom, r_rot_local) * (1.0 - math.cos(math.pi / 64.0))
+
+        psi_apex = math.degrees(math.atan2(u_apex, max(0.25, v_apex)))
+        max_flank_psi_deg = min(75.0, 0.72 * pitch_span_deg)
+        flank_chain: List[Tuple[float, float]] = [(u_apex, v_apex)]
+        curr_idx = idx_apex
+        min_seen_rho = rho_apex
+
+        for _ in range(n_pts - 1):
+            nxt_idx = (curr_idx + 1) % n_pts
+            u_n, v_n = cw_loop[nxt_idx]
+            psi_z_n = math.degrees(math.atan2(u_n - u_apex, r_rot_local))
+            psi_v_n = math.degrees(math.atan2(u_n, max(0.20, abs(v_n))))
+            if psi_v_n < min(-2.5, psi_apex - 1.5) or psi_z_n > max_flank_psi_deg:
+                break
+
+            p_n_3d = origin + u_n * u_axis + v_n * v_axis
+            r_n_xy = math.hypot(float(p_n_3d[0]), float(p_n_3d[1]))
+            rho_n = math.hypot(max(0.0, r_n_xy - r_flat), float(p_n_3d[2]) - z_center)
+
+            u_p, v_p = flank_chain[-1]
+            p_p_3d = origin + u_p * u_axis + v_p * v_axis
+            r_p_xy = math.hypot(float(p_p_3d[0]), float(p_p_3d[1]))
+            rho_p = math.hypot(max(0.0, r_p_xy - r_flat), float(p_p_3d[2]) - z_center)
+
+            if (
+                (u_p - u_apex) > max(0.30, min_land_width_mm)
+                and min_seen_rho < rho_apex - max(0.025, 3.0 * sagitta_96)
+                and rho_p >= rho_apex - 2.5 * sagitta_96
+                and rho_n >= rho_apex - 2.5 * sagitta_96
+            ):
+                break
+            if (
+                (u_n - u_apex) > max(0.95, 2.1 * min_land_width_mm)
+                and min_seen_rho < rho_apex - max(0.06, 0.025 * r_nose_nom)
+                and rho_n > min_seen_rho + 0.015
+            ):
+                break
+
+            flank_chain.append((u_n, v_n))
+            min_seen_rho = min(min_seen_rho, rho_n)
+            curr_idx = nxt_idx
+
+        if query.get("u_max") is not None:
+            flank_chain = _clip_polyline_u_max(flank_chain, u_apex + float(query["u_max"]))
+
+        undercut_reasons: List[str] = []
+        for i in range(len(flank_chain) - 1):
+            u0, v0 = flank_chain[i]
+            u1, v1 = flank_chain[i + 1]
+            du = u1 - u0
+            dv = v1 - v0
+            if du < -1e-4:
+                undercut_reasons.append(
+                    f"reentrant_overhang_undercut: du={du:.4f} mm < -1e-4 mm at u={u0:.3f} mm"
+                )
+                break
+
+        for i in range(len(flank_chain) - 1):
+            u0, v0 = flank_chain[i]
+            u1, v1 = flank_chain[i + 1]
+            du = u1 - u0
+            dv = v1 - v0
+            if -1e-4 <= du <= 1e-2 and dv > 1e-2:
+                undercut_reasons.append(
+                    f"heel_step_up_undercut: dv=+{dv:.4f} mm at u={u0:.3f} mm"
+                )
+                break
+
+        heel_drag_tol_mm = max(6e-3, 2.0 * sagitta_96)
+        for u_pt, v_pt in flank_chain[1:]:
+            if (u_pt - u_apex) > 0.025:
+                p_pt_3d = origin + u_pt * u_axis + v_pt * v_axis
+                r_pt_xy = math.hypot(float(p_pt_3d[0]), float(p_pt_3d[1]))
+                rho_pt = math.hypot(
+                    max(0.0, r_pt_xy - r_flat),
+                    float(p_pt_3d[2]) - z_center,
+                )
+                if rho_pt > rho_apex + heel_drag_tol_mm:
+                    undercut_reasons.append(
+                        f"ball_heel_drag_exceeds_swept_envelope: rho={rho_pt:.4f} mm > "
+                        f"rho_apex={rho_apex:.4f} mm at u={u_pt:.3f} mm"
+                    )
+                    break
+
+        raw_facets = _extract_facets_from_upper_chain(
+            flank_chain,
+            merge_angle_tol_deg=3.8,
+            merge_dist_tol_mm=0.028,
+        )
+        for rf in raw_facets:
+            du_f = float(rf["p_end"][0]) - float(rf["p_start"][0])
+            dv_f = float(rf["p_end"][1]) - float(rf["p_start"][1])
+            if du_f > 1e-6:
+                rf["angle_deg"] = round(math.degrees(math.atan2(-dv_f, du_f)), 4)
+
+        if (
+            len(raw_facets) >= 2
+            and float(raw_facets[0]["width_mm"]) < min(0.12, 0.55 * max(0.15, min_land_width_mm))
+            and abs(float(raw_facets[0]["angle_deg"])) < 3.5
+            and float(raw_facets[1]["angle_deg"]) >= 4.0
+            and float(raw_facets[1]["width_mm"]) >= min_land_width_mm
+        ):
+            raw_facets = raw_facets[1:]
+            for idx_rf, rf in enumerate(raw_facets):
+                rf["kind"] = (
+                    "primary" if idx_rf == 0 else ("secondary" if idx_rf == 1 else "other")
+                )
+
+        for idx_m in (0, 1):
+            for _ in range(2):
+                if len(raw_facets) < idx_m + 2:
+                    break
+                wa_f = float(raw_facets[idx_m]["width_mm"])
+                wb_f = float(raw_facets[idx_m + 1]["width_mm"])
+                aa_f = float(raw_facets[idx_m]["angle_deg"])
+                ab_f = float(raw_facets[idx_m + 1]["angle_deg"])
+                width_ok = (
+                    (wa_f + wb_f) >= min_land_width_mm and (wa_f + wb_f) <= 2.8
+                    if idx_m == 0
+                    else (min(wa_f, wb_f) <= 0.55 and (wa_f + wb_f) <= 2.8)
+                )
+                if not (
+                    aa_f >= 3.5
+                    and ab_f >= 3.5
+                    and abs(aa_f - ab_f) <= 4.8
+                    and width_ok
+                ):
+                    break
+                pa_u, pa_v = (
+                    float(raw_facets[idx_m]["p_start"][0]),
+                    float(raw_facets[idx_m]["p_start"][1]),
+                )
+                pm_u, pm_v = (
+                    float(raw_facets[idx_m]["p_end"][0]),
+                    float(raw_facets[idx_m]["p_end"][1]),
+                )
+                pb_u, pb_v = (
+                    float(raw_facets[idx_m + 1]["p_end"][0]),
+                    float(raw_facets[idx_m + 1]["p_end"][1]),
+                )
+                sp_u = pb_u - pa_u
+                sp_v = pb_v - pa_v
+                sp_len = math.hypot(sp_u, sp_v)
+                sag_join = (
+                    abs((pm_u - pa_u) * sp_v - (pm_v - pa_v) * sp_u) / sp_len
+                    if sp_len > 1e-9
+                    else 1.0
+                )
+                max_sag = 0.025 if idx_m == 0 else 0.022
+                if sag_join > max_sag or sp_u <= 1e-6:
+                    break
+                merged_fm = {
+                    "kind": "primary" if idx_m == 0 else "secondary",
+                    "angle_deg": round(math.degrees(math.atan2(-sp_v, sp_u)), 4),
+                    "width_mm": round(sp_u, 5),
+                    "p_start": raw_facets[idx_m]["p_start"],
+                    "p_end": raw_facets[idx_m + 1]["p_end"],
+                }
+                raw_facets = [
+                    *raw_facets[:idx_m],
+                    merged_fm,
+                    *raw_facets[idx_m + 2 :],
+                ]
+                for idx_rf, rf in enumerate(raw_facets):
+                    rf["kind"] = (
+                        "primary" if idx_rf == 0 else ("secondary" if idx_rf == 1 else "other")
+                    )
+
+        profile_2d = _simplify_collinear_profile(flank_chain, tol_mm=1e-4)
+        primary_deg: Optional[float] = None
+        secondary_deg: Optional[float] = None
+        land_width_mm: float = 0.0
+
+        if not raw_facets:
+            undercut_reasons.append("no_valid_ball_clearance_facets")
+        else:
+            primary_deg = float(raw_facets[0]["angle_deg"])
+            land_width_mm = float(raw_facets[0]["width_mm"])
+            if len(raw_facets) >= 2:
+                secondary_deg = float(raw_facets[1]["angle_deg"])
+
+            if primary_deg <= 1e-4:
+                undercut_reasons.append(
+                    f"negative_or_zero_ball_primary_clearance: {primary_deg:.2f} deg <= 0.00 deg (heel drag)"
+                )
+            for facet in raw_facets[1:]:
+                f_ang = float(facet["angle_deg"])
+                if f_ang <= 1e-4:
+                    undercut_reasons.append(
+                        f"negative_or_zero_ball_trailing_clearance ({facet['kind']}): {f_ang:.2f} deg <= 0.00 deg"
+                    )
+                    break
+
+            if land_width_mm < min_land_width_mm:
+                undercut_reasons.append(
+                    f"ball_primary_land_too_narrow: {land_width_mm:.3f} mm < min_land_width_mm ({min_land_width_mm:.3f} mm)"
+                )
+
+        combined_reasons = list(undercut_reasons)
+        for extra_r in (*center_gouge_reasons, *blend_gouge_reasons):
+            if extra_r not in combined_reasons:
+                combined_reasons.append(extra_r)
+
+        return {
+            "slice_mode": "ball_meridional",
+            "nose_kind": nose_kind,
+            "meridian_angle_deg": round(gamma_slice_deg, 4),
+            "nominal_nose_radius_mm": round(r_nose_nom, 5),
+            "measured_nose_radius_mm": round(measured_nose_r, 5),
+            "nose_profile_max_dev_mm": round(max_profile_dev_mm, 5),
+            "nose_form_error_mm": round(form_err_mm, 5),
+            "ball_primary_clearance_deg": primary_deg,
+            "ball_secondary_clearance_deg": secondary_deg,
+            "ball_land_width_mm": round(float(land_width_mm), 5),
+            "primary_clearance_deg": primary_deg,
+            "secondary_clearance_deg": secondary_deg,
+            "land_width_mm": round(float(land_width_mm), 5),
+            "center_gouge_detected": len(center_gouge_reasons) > 0,
+            "center_gouge_reasons": center_gouge_reasons,
+            "blend_gouge_detected": len(blend_gouge_reasons) > 0,
+            "blend_gouge_reasons": blend_gouge_reasons,
+            "undercut_detected": len(combined_reasons) > 0,
+            "undercut_reasons": combined_reasons,
+            "cutting_edge_3d": cutting_edge_3d,
+            "meridional_profile_2d": meridional_profile_2d,
+            "removed_volume_mm3": round(float(self._removed_volume_mm3), 6),
+            "remaining_volume_mm3": round(float(self._remaining_volume_mm3), 6),
+            "is_unmodified_blank": bool(self._removed_volume_mm3 <= self.volume_eps_mm3),
+            "slice_plane": slice_plane_dto,
+            "profile_2d": profile_2d,
+            "facets": raw_facets,
+        }
+
     def inspect_result(self, query: Mapping[str, Any]) -> Dict[str, Any]:
-        """Compute exact 2D planar cross-section and end-face or transverse radial metrology."""
+        """Compute exact 2D planar cross-section and end-face, radial OD, or ball-nose metrology."""
         if self._stock is None:
             raise RuntimeError("Workpiece stock has not been initialized")
 
         slice_mode_raw = str(query.get("slice_mode") or "").strip().lower()
+        if slice_mode_raw == "ball_meridional":
+            return self.inspect_ball_nose_metrology(query)
         if slice_mode_raw == "radial_od" or (
             query.get("z_slice_mm") is not None
             and query.get("plane_origin") is None

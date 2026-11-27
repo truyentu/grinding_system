@@ -298,6 +298,169 @@ def _build_pvt_table_for_helical_stroke(
     )
 
 
+def _are_contiguous_swept_5axis_segments(
+    seg_a: Smc606MotionSegment,
+    seg_b: Smc606MotionSegment,
+) -> bool:
+    """Return True if `seg_a` and `seg_b` belong to the same continuous 5-axis swept pass."""
+    return (
+        seg_a.motion_domain == "xyz_b_c_swept"
+        and seg_b.motion_domain == "xyz_b_c_swept"
+        and seg_a.phase == seg_b.phase
+        and seg_a.flute_index == seg_b.flute_index
+        and seg_a.facet_kind == seg_b.facet_kind
+        and seg_a.pass_index == seg_b.pass_index
+        and seg_a.spindle_on == seg_b.spindle_on
+        and seg_a.is_rapid == seg_b.is_rapid
+        and (not seg_a.arm_probe)
+        and (not seg_b.arm_probe)
+    )
+
+
+def _build_pvt_table_for_swept_5axis_stroke(
+    *,
+    table_index: int,
+    stroke_segs: Sequence[Smc606MotionSegment],
+    family: ControllerFamily,
+    effective_diameter_mm: float,
+    axis_limits: Mapping[str, AxisMotionLimits],
+) -> Smc600PvtKnotTable:
+    """Synthesize a Fritsch-Carlson monotone cubic-Hermite (PCHIP) 5-axis `XYZ+C+B` `PVT` knot table.
+
+    Guarantees `overshoot == 0.0` on every knot interval `[t_k, t_{k+1}]` and scales total duration
+    if needed so dense cubic-Hermite velocity, acceleration, and 500 kHz pulse bounds are satisfied.
+    """
+    if family != "SMC606-BAS":
+        raise ValueError(
+            f"5-axis 'xyz_b_c_swept' PVT synthesis requires 'SMC606-BAS', got '{family}'."
+        )
+    axes_order = ["X", "Y", "Z", "C", "B"]
+    m_segs = len(stroke_segs)
+    first_seg = stroke_segs[0]
+    last_seg = stroke_segs[-1]
+
+    if m_segs == 1:
+        # Subdivide single swept segment into a 3-knot rest-to-rest monotone Hermite table
+        q_s = {ax: float(first_seg.start_axes.get(ax, 0.0)) for ax in axes_order}
+        q_e = {ax: float(first_seg.target_axes.get(ax, 0.0)) for ax in axes_order}
+        q_m = {ax: 0.5 * (q_s[ax] + q_e[ax]) for ax in axes_order}
+        waypoints = [q_s, q_m, q_e]
+        weights = [1.0, 1.0]
+        base_dur = max(0.12, float(first_seg.segment_time_s))
+    else:
+        waypoints = [{ax: float(first_seg.start_axes.get(ax, 0.0)) for ax in axes_order}]
+        weights = []
+        for idx_s, sg in enumerate(stroke_segs):
+            waypoints.append({ax: float(sg.target_axes.get(ax, 0.0)) for ax in axes_order})
+            arc_d = max(0.05, float(sg.distance_mm))
+            end_boost = (
+                1.85
+                if idx_s in (0, m_segs - 1)
+                else (1.28 if idx_s in (1, m_segs - 2) else 1.0)
+            )
+            weights.append(arc_d * end_boost)
+        base_dur = max(0.16, sum(max(0.02, float(sg.segment_time_s)) for sg in stroke_segs))
+
+    w_sum = max(1e-12, sum(weights))
+    cum_u = [0.0]
+    acc_w = 0.0
+    for wv in weights:
+        acc_w += wv
+        cum_u.append(acc_w / w_sum)
+    cum_u[-1] = 1.0
+
+    def _compute_pchip_velocities(
+        t_vec: Sequence[float],
+        p_vec: Sequence[float],
+    ) -> List[float]:
+        n_k = len(t_vec)
+        if n_k <= 2:
+            return [0.0 for _ in range(n_k)]
+        secs = [
+            (float(p_vec[i + 1]) - float(p_vec[i])) / max(1e-12, float(t_vec[i + 1] - t_vec[i]))
+            for i in range(n_k - 1)
+        ]
+        vels = [0.0] * n_k
+        for k in range(1, n_k - 1):
+            d0 = secs[k - 1]
+            d1 = secs[k]
+            if d0 * d1 <= 0.0 or abs(d0) <= 1e-12 or abs(d1) <= 1e-12:
+                vels[k] = 0.0
+            else:
+                h0 = float(t_vec[k] - t_vec[k - 1])
+                h1 = float(t_vec[k + 1] - t_vec[k])
+                w1 = 2.0 * h1 + h0
+                w2 = h1 + 2.0 * h0
+                v_h = (w1 + w2) / (w1 / d0 + w2 / d1)
+                cap_mag = 2.4 * min(abs(d0), abs(d1))
+                vels[k] = math.copysign(min(abs(v_h), cap_mag), d0)
+        vels[0] = 0.0
+        vels[-1] = 0.0
+        return vels
+
+    knot_t = [base_dur * u for u in cum_u]
+    pos_raw: Dict[str, List[float]] = {
+        ax: [wp[ax] for wp in waypoints] for ax in axes_order
+    }
+    vel_raw: Dict[str, List[float]] = {
+        ax: _compute_pchip_velocities(knot_t, pos_raw[ax]) for ax in axes_order
+    }
+
+    # Check velocity, acceleration & pulse ratios; stretch time uniformly if needed
+    max_ratio = 0.0
+    n_k = len(knot_t)
+    for i in range(n_k - 1):
+        t0, t1 = knot_t[i], knot_t[i + 1]
+        dt = t1 - t0
+        if dt <= 1e-12:
+            continue
+        for s_i in range(9):
+            tau = dt * (float(s_i) / 8.0)
+            for ax in axes_order:
+                lim = axis_limits.get(ax)
+                if lim is None:
+                    continue
+                _, vv, aa = _eval_cubic_hermite(
+                    t0, t1, pos_raw[ax][i], pos_raw[ax][i + 1], vel_raw[ax][i], vel_raw[ax][i + 1], tau
+                )
+                r_v = abs(vv) / max(1e-9, float(lim.max_vel))
+                r_p = (abs(vv) * float(lim.pulse_equiv)) / max(1.0, float(lim.max_pulse_hz))
+                acc_cap = max(1e-6, max(float(lim.max_acc), float(lim.max_dec)))
+                r_a = math.sqrt(abs(aa) / acc_cap)
+                max_ratio = max(max_ratio, r_v, r_p, r_a)
+
+    if max_ratio > 0.94:
+        t_scale = max_ratio / 0.92
+        knot_t = [tv * t_scale for tv in knot_t]
+        vel_raw = {
+            ax: [vv / t_scale for vv in vel_raw[ax]] for ax in axes_order
+        }
+
+    total_arc_mm = sum(float(sg.distance_mm) for sg in stroke_segs)
+    peak_c_speed = max(
+        [float(sg.peak_speed) for sg in stroke_segs] + [total_arc_mm / max(1e-6, knot_t[-1])]
+    )
+
+    return Smc600PvtKnotTable(
+        table_index=table_index,
+        segment_index=first_seg.segment_index,
+        end_segment_index=last_seg.segment_index,
+        phase=first_seg.phase,
+        flute_index=first_seg.flute_index,
+        facet_kind=first_seg.facet_kind,
+        pass_index=first_seg.pass_index,
+        axes=axes_order,
+        axis_indices=[AXIS_INDEX_MAP[ax] for ax in axes_order],
+        knot_count=len(knot_t),
+        time_s=[round(tv, 8) for tv in knot_t],
+        positions={ax: [round(pv, 8) for pv in pos_raw[ax]] for ax in axes_order},
+        velocities={ax: [round(vv, 8) for vv in vel_raw[ax]] for ax in axes_order},
+        effective_diameter_mm=round(float(effective_diameter_mm), 6),
+        contact_arc_length_mm=round(float(total_arc_mm), 6),
+        peak_contact_speed_mm_s=round(float(peak_c_speed), 6),
+    )
+
+
 def verify_pvt_table_kinematics(
     pvt_tables: Sequence[Smc600PvtKnotTable],
     axis_limits: Mapping[str, AxisMotionLimits],
@@ -370,10 +533,8 @@ def verify_pvt_table_kinematics(
                 for ax in tbl.axes:
                     p_arr = tbl.positions[ax]
                     v_arr = tbl.velocities[ax]
-                    p_s = float(p_arr[0])
-                    p_e = float(p_arr[-1])
-                    p_lo = min(p_s, p_e)
-                    p_hi = max(p_s, p_e)
+                    p_lo = min(float(p_arr[i]), float(p_arr[i + 1]))
+                    p_hi = max(float(p_arr[i]), float(p_arr[i + 1]))
 
                     pos_v, vel_v, acc_v = _eval_cubic_hermite(
                         t0, t1, p_arr[i], p_arr[i + 1], v_arr[i], v_arr[i + 1], tau
@@ -381,7 +542,7 @@ def verify_pvt_table_kinematics(
                     sample_pos[ax] = pos_v
                     sample_vel[ax] = vel_v
 
-                    # Overshoot beyond [min(p_start, p_end), max(p_start, p_end)]
+                    # Per-interval cubic-Hermite overshoot beyond [min(p_i, p_{i+1}), max(p_i, p_{i+1})]
                     over = max(0.0, pos_v - p_hi, p_lo - pos_v)
                     if over <= 1e-7:
                         over = 0.0
@@ -418,8 +579,13 @@ def verify_pvt_table_kinematics(
                                 f"PVT table {tbl.table_index} axis {ax}: pulse_hz={pul_hz:.1f} > max_pulse_hz={lim.max_pulse_hz}."
                             )
 
-                # Verify instantaneous helical synchronization C(t) vs linear stroke progress
-                if "C" in sample_pos and lin_disp_tot > 1e-6 and abs(dc_tot) > 1e-6:
+                # Verify instantaneous helical synchronization C(t) vs linear stroke progress on straight 4-axis strokes
+                if (
+                    "B" not in tbl.axes
+                    and "C" in sample_pos
+                    and lin_disp_tot > 1e-6
+                    and abs(dc_tot) > 1e-6
+                ):
                     dx_cur = sample_pos.get("X", float(tbl.positions.get("X", [0.0])[0])) - float(
                         tbl.positions.get("X", [0.0])[0]
                     )
@@ -443,7 +609,10 @@ def verify_pvt_table_kinematics(
                 vy = sample_vel.get("Y", 0.0)
                 vz = sample_vel.get("Z", 0.0)
                 vc_arc = sample_vel.get("C", 0.0) * c_rad_scale
-                v_contact_hyp_a = math.sqrt(vx * vx + vy * vy + vz * vz + vc_arc * vc_arc)
+                vb_arc = sample_vel.get("B", 0.0) * (0.5 * c_rad_scale)
+                v_contact_hyp_a = math.sqrt(
+                    vx * vx + vy * vy + vz * vz + vc_arc * vc_arc + vb_arc * vb_arc
+                )
                 v_contact_hyp_b = v_contact_hyp_a  # SMCPvtMove uses per-axis Time_s[], not vector Max_Vel
                 v_contact_hyp_c = v_contact_hyp_a
                 dev = max(
@@ -559,6 +728,43 @@ def compile_smc600_pvt_package(
         )
         if seg.phase == "home" or (not has_motion):
             seg_cursor += 1
+            continue
+
+        if seg.motion_domain == "xyz_b_c_swept" and (not seg.arm_probe):
+            end_cursor = seg_cursor
+            while end_cursor + 1 < total_segs and _are_contiguous_swept_5axis_segments(
+                plan.segments[end_cursor], plan.segments[end_cursor + 1]
+            ):
+                end_cursor += 1
+
+            swept_slice = plan.segments[seg_cursor : end_cursor + 1]
+            tbl = _build_pvt_table_for_swept_5axis_stroke(
+                table_index=len(pvt_tables),
+                stroke_segs=swept_slice,
+                family=family,
+                effective_diameter_mm=d_eff,
+                axis_limits=plan.axis_limits,
+            )
+            pvt_tables.append(tbl)
+            dur_s = float(tbl.time_s[-1])
+            step_rows.append(
+                {
+                    "kind": 4,
+                    "phase": seg.phase,
+                    "domain": "xyz_b_c_swept",
+                    "dx": 0.0,
+                    "dy": 0.0,
+                    "dz": 0.0,
+                    "dc": 0.0,
+                    "db": 0.0,
+                    "feed": max(0.001, float(tbl.peak_contact_speed_mm_s)),
+                    "tacc": max(0.005, float(seg.tacc_s)),
+                    "tdec": max(0.005, float(seg.tdec_s)),
+                    "timeout": round(min(3600.0, max(5.0, dur_s * 4.0 + 5.0)), 3),
+                    "pvt_idx": tbl.table_index,
+                }
+            )
+            seg_cursor = end_cursor + 1
             continue
 
         if seg.motion_domain == "xyz_c_helical" and (not seg.arm_probe):
@@ -1179,7 +1385,7 @@ def compile_smc600_pvt_package(
             "",
             "Sub PublishHmiTelemetry()",
             "    AllDone=1",
-            "    For Axis=0 To 3",
+            f"    For Axis=0 To {max_axis_idx}",
             "        modbus_ieee(50+2*Axis)=SMCGetPositionUnit(Axis)",
             "        AxisDone=SMCCheckDone(Axis)",
             "        If AxisDone<>1 Then",

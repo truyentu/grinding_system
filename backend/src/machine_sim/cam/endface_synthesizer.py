@@ -57,7 +57,13 @@ from machine_sim.plugins.grinding_subtractive import (
 )
 from machine_sim.tooling.tool_library import build_tool_link_solid
 
-MotionDomain = Literal["stationary", "xyz_linear_mm", "rotary_deg", "xyz_c_helical"]
+MotionDomain = Literal[
+    "stationary",
+    "xyz_linear_mm",
+    "rotary_deg",
+    "xyz_c_helical",
+    "xyz_b_c_swept",
+]
 ProfileShape = Literal["stationary", "trapezoidal", "triangular"]
 SegmentPhase = Literal[
     "home",
@@ -172,6 +178,7 @@ class Smc606MotionPlan(BaseModel):
     feed_metric_policy: Literal[
         "per_domain_no_mixed_mm_deg",
         "helical_contact_arc_mm_pvt",
+        "swept_5axis_contact_arc_mm_pvt",
         "pvt_common_timebase_contact_arc_mm",
     ] = "per_domain_no_mixed_mm_deg"
     c0_datum_deg: float
@@ -483,6 +490,81 @@ def compute_helical_t_profile_timing(
     dur, v_peak, shape = _eval_scalar_t_profile(contact_len_mm, v_cap, tacc_s, tdec_s)
     return TProfileTiming(
         motion_domain="xyz_c_helical",
+        distance_mm=round(contact_len_mm, 12),
+        rotary_span_deg=round(rot_span_deg, 12),
+        requested_speed=round(float(requested_contact_speed_mm_s), 12),
+        capped_speed=round(v_cap, 12),
+        peak_speed=round(v_peak, 12),
+        profile_shape=shape,
+        tacc_s=float(tacc_s),
+        tdec_s=float(tdec_s),
+        segment_time_s=round(dur, 12),
+    )
+
+
+def compute_swept_5axis_t_profile_timing(
+    delta_axes: Mapping[str, float],
+    *,
+    effective_radius_mm: float,
+    nose_radius_mm: float,
+    requested_contact_speed_mm_s: float,
+    axis_limits: Mapping[str, AxisMotionLimits],
+    tacc_s: float = 0.08,
+    tdec_s: float = 0.08,
+) -> TProfileTiming:
+    """Compute exact rest-to-rest T-profile timing for simultaneous 5-axis `XYZ+B+C` swept moves.
+
+    Measures physical 3D wheel-workpiece contact arc length in pure `mm`:
+        L_contact_mm = sqrt(dX^2 + dY^2 + dZ^2 + (r_eff * dC_rad)^2 + (R_nose * dB_rad)^2)
+    and clamps contact speed against every active axis's velocity, acceleration, deceleration,
+    and pulse-rate limit (`max_pulse_hz / pulse_equiv`) without mixing raw `mm` and `deg`.
+    """
+    if requested_contact_speed_mm_s <= 0.0:
+        raise ValueError("requested_contact_speed_mm_s must be strictly positive")
+    if tacc_s <= 0.0 or tdec_s <= 0.0:
+        raise ValueError("tacc_s and tdec_s must be strictly positive")
+
+    dx = float(delta_axes.get("X", 0.0))
+    dy = float(delta_axes.get("Y", 0.0))
+    dz = float(delta_axes.get("Z", 0.0))
+    lin_dist_mm = math.hypot(dx, dy, dz)
+
+    rot_deltas = {
+        ax: float(delta_axes.get(ax, 0.0))
+        for ax in delta_axes
+        if ax not in _LINEAR_AXES
+    }
+    rot_span_deg = max((abs(v) for v in rot_deltas.values()), default=0.0)
+    dc_deg = abs(float(delta_axes.get("C", 0.0)))
+    db_deg = abs(float(delta_axes.get("B", 0.0)))
+
+    r_eff = max(0.35, float(effective_radius_mm))
+    r_nose = max(0.35, float(nose_radius_mm))
+    arc_c_mm = r_eff * math.radians(dc_deg)
+    arc_b_mm = r_nose * math.radians(db_deg)
+    contact_len_mm = math.sqrt(lin_dist_mm * lin_dist_mm + arc_c_mm * arc_c_mm + arc_b_mm * arc_b_mm)
+
+    if contact_len_mm <= 1e-9 or (db_deg <= 1e-6 and dc_deg <= 1e-6):
+        return compute_t_profile_timing(
+            delta_axes,
+            requested_linear_speed_mm_s=requested_contact_speed_mm_s,
+            requested_rotary_speed_deg_s=max(1.0, math.degrees(requested_contact_speed_mm_s / r_nose)),
+            axis_limits=axis_limits,
+            tacc_s=tacc_s,
+            tdec_s=tdec_s,
+        )
+
+    v_cap = _cap_domain_vector_speed(
+        {ax: float(v) for ax, v in delta_axes.items()},
+        contact_len_mm,
+        requested_contact_speed_mm_s,
+        axis_limits,
+        tacc_s,
+        tdec_s,
+    )
+    dur, v_peak, shape = _eval_scalar_t_profile(contact_len_mm, v_cap, tacc_s, tdec_s)
+    return TProfileTiming(
+        motion_domain="xyz_b_c_swept",
         distance_mm=round(contact_len_mm, 12),
         rotary_span_deg=round(rot_span_deg, 12),
         requested_speed=round(float(requested_contact_speed_mm_s), 12),

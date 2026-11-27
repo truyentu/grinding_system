@@ -104,6 +104,27 @@ class CertificationTargets(BaseModel):
     od_land_tol_mm: float = Field(default=0.18, gt=0.0)
     min_od_land_width_mm: float = Field(default=0.18, gt=0.0)
 
+    # M14.2 Meridional & Normal-Plane Ball-Nose / Corner-Radius Metrology Targets
+    check_ball_nose_metrology: bool = False
+    nose_kind: Literal["ball_nose", "corner_radius"] = "ball_nose"
+    target_nose_radius_mm: Optional[float] = Field(default=None, gt=0.0)
+    nose_radius_tol_mm: float = Field(default=0.08, gt=0.0)
+    max_nose_profile_dev_mm: float = Field(default=0.08, gt=0.0)
+    ball_meridian_angle_deg: float = Field(default=45.0, ge=16.0, le=86.0)
+    ball_flute_c_at_blend_deg: List[float] = Field(default_factory=list)
+    ball_blend_z_mm: Optional[float] = Field(default=None, ge=0.0)
+    ball_helix_angle_deg: Optional[float] = Field(default=None, gt=-85.0, lt=85.0)
+    ball_workhead_top_azimuth_deg: float = Field(default=180.0)
+    target_ball_primary_clearance_deg: Optional[float] = Field(default=None, gt=0.0, lt=60.0)
+    ball_primary_tol_deg: float = Field(default=0.90, gt=0.0)
+    target_ball_secondary_clearance_deg: Optional[float] = Field(default=None, gt=0.0, lt=75.0)
+    ball_secondary_tol_deg: float = Field(default=1.30, gt=0.0)
+    target_ball_land_width_mm: Optional[float] = Field(default=None, gt=0.0)
+    ball_land_tol_mm: float = Field(default=0.18, gt=0.0)
+    min_ball_land_width_mm: float = Field(default=0.18, gt=0.0)
+    max_center_gouge_mm: float = Field(default=0.22, gt=0.0)
+    max_blend_step_mm: float = Field(default=0.075, gt=0.0)
+
     @classmethod
     def from_tool_recipe(
         cls,
@@ -228,6 +249,43 @@ class RadialSliceCertificationSummary(BaseModel):
     slice_pass: bool
 
 
+class BallNoseFluteCertificationResult(BaseModel):
+    """Meridional & normal-plane ball/corner-radius metrology certification for a single flute (M14.2)."""
+
+    flute_index: int
+    commanded_c_at_blend_deg: float
+    slice_azimuth_deg: float
+    meridian_angle_deg: float
+    nose_kind: Literal["ball_nose", "corner_radius"]
+    nominal_nose_radius_mm: float
+    measured_nose_radius_mm: float
+    nose_radius_error_mm: float
+    nose_radius_pass: bool
+    nose_profile_max_dev_mm: float
+    nose_profile_pass: bool
+    measured_ball_primary_deg: Optional[float] = None
+    ball_primary_error_deg: Optional[float] = None
+    ball_primary_pass: bool
+    measured_ball_secondary_deg: Optional[float] = None
+    ball_secondary_error_deg: Optional[float] = None
+    ball_secondary_pass: bool
+    measured_ball_land_width_mm: float
+    ball_land_error_mm: Optional[float] = None
+    ball_land_pass: bool
+    center_gouge_detected: bool
+    center_gouge_reasons: List[str] = Field(default_factory=list)
+    blend_gouge_detected: bool
+    blend_gouge_reasons: List[str] = Field(default_factory=list)
+    undercut_detected: bool
+    undercut_reasons: List[str] = Field(default_factory=list)
+    cutting_edge_3d: List[List[float]] = Field(default_factory=list)
+    meridional_profile_2d: List[List[float]] = Field(default_factory=list)
+    facets: List[Dict[str, Any]] = Field(default_factory=list)
+    profile_2d: List[List[float]] = Field(default_factory=list)
+    slice_plane: Dict[str, Any] = Field(default_factory=dict)
+    flute_pass: bool
+
+
 class GrinderCertificationReport(BaseModel):
     """Authoritative closed-loop CAM certification report (`PASS` / `FAIL`)."""
 
@@ -247,6 +305,7 @@ class GrinderCertificationReport(BaseModel):
     subtractive_summary: SubtractiveSummary
     flute_results: List[FluteCertificationResult]
     radial_slice_results: List[RadialSliceCertificationSummary] = Field(default_factory=list)
+    ball_nose_results: List[BallNoseFluteCertificationResult] = Field(default_factory=list)
     gate_checks: Dict[str, bool]
     failure_reasons: List[str]
     elapsed_wall_s: float
@@ -654,6 +713,32 @@ def render_certification_markdown(report: GrinderCertificationReport) -> str:
                     f"| {op_txt} | {os_txt} | {rf.measured_od_land_width_mm:.3f} | **{rst_txt}** |"
                 )
 
+    if report.ball_nose_results:
+        lines.append("")
+        lines.append("## 4C. Meridional & Normal-Plane Ball/Corner Metrology (`slice_mode=ball_meridional`)")
+        lines.append(
+            "| Flute | `R_nose` (mm) | `MaxDev` (mm) | Prim (°) | Sec (°) | Land (mm) | CenterGouge | BlendGouge | Status |"
+        )
+        lines.append("|---:|---:|---:|---:|---:|---:|:---:|:---:|:---:|")
+        for bf in report.ball_nose_results:
+            bp_txt = (
+                f"{bf.measured_ball_primary_deg:.2f}"
+                if bf.measured_ball_primary_deg is not None
+                else "N/A"
+            )
+            bs_txt = (
+                f"{bf.measured_ball_secondary_deg:.2f}"
+                if bf.measured_ball_secondary_deg is not None
+                else "N/A"
+            )
+            bst_txt = "PASS" if bf.flute_pass else "FAIL"
+            lines.append(
+                f"| {bf.flute_index} | {bf.measured_nose_radius_mm:.3f} "
+                f"| {bf.nose_profile_max_dev_mm:.4f} | {bp_txt} | {bs_txt} "
+                f"| {bf.measured_ball_land_width_mm:.3f} | {bf.center_gouge_detected} "
+                f"| {bf.blend_gouge_detected} | **{bst_txt}** |"
+            )
+
     lines.append("")
     lines.append("## 5. Gate Checks & Failure Diagnostics")
     for k, ok_val in report.gate_checks.items():
@@ -856,6 +941,175 @@ def evaluate_radial_slices_for_plugin(
             )
         )
     return out_slices
+
+
+def evaluate_ball_nose_for_plugin(
+    plugin: GrindingSubtractivePlugin,
+    manifest: MachineManifest,
+    tool_recipe: GrinderToolRecipe,
+    resolved_targets: CertificationTargets,
+) -> List[BallNoseFluteCertificationResult]:
+    """Evaluate 3D cutting-edge, meridional radius/profile & normal-plane facets across `1..Z` flutes."""
+    if not resolved_targets.check_ball_nose_metrology:
+        return []
+
+    d_eff = float(tool_recipe.effective_diameter_mm)
+    stickout = float(tool_recipe.effective_stickout_mm)
+    r_tool = 0.5 * d_eff
+    tgt_r_nose = (
+        float(resolved_targets.target_nose_radius_mm)
+        if resolved_targets.target_nose_radius_mm is not None
+        else r_tool
+    )
+    z_blend = (
+        float(resolved_targets.ball_blend_z_mm)
+        if resolved_targets.ball_blend_z_mm is not None
+        else (stickout - tgt_r_nose)
+    )
+    c_blend_list = (
+        [float(c) for c in resolved_targets.ball_flute_c_at_blend_deg]
+        if resolved_targets.ball_flute_c_at_blend_deg
+        else list(tool_recipe.commanded_flute_c_angles_deg)
+    )
+    helix_deg = (
+        float(resolved_targets.ball_helix_angle_deg)
+        if resolved_targets.ball_helix_angle_deg is not None
+        else float(tool_recipe.helix_angle_deg)
+    )
+    phi_top = float(resolved_targets.ball_workhead_top_azimuth_deg)
+    gamma_deg = float(resolved_targets.ball_meridian_angle_deg)
+
+    c_joint_sign = 1.0
+    if "C" in manifest.axis_mapping:
+        try:
+            c_joint_sign = float(manifest.get_joint(manifest.axis_mapping["C"]).sign)
+        except KeyError:
+            c_joint_sign = 1.0
+
+    tgt_prim = (
+        float(resolved_targets.target_ball_primary_clearance_deg)
+        if resolved_targets.target_ball_primary_clearance_deg is not None
+        else float(resolved_targets.target_primary_clearance_deg)
+    )
+    tgt_sec = (
+        resolved_targets.target_ball_secondary_clearance_deg
+        if resolved_targets.target_ball_secondary_clearance_deg is not None
+        else resolved_targets.target_secondary_clearance_deg
+    )
+    tgt_land = (
+        float(resolved_targets.target_ball_land_width_mm)
+        if resolved_targets.target_ball_land_width_mm is not None
+        else float(resolved_targets.target_land_width_mm)
+    )
+
+    if len(c_blend_list) <= 1:
+        min_pitch_deg = 180.0
+    else:
+        rems_b = sorted((float(c) % 360.0) for c in c_blend_list)
+        gaps_b = [rems_b[i + 1] - rems_b[i] for i in range(len(rems_b) - 1)]
+        gaps_b.append(360.0 - rems_b[-1] + rems_b[0])
+        min_pitch_deg = max(25.0, min(gaps_b))
+
+    results: List[BallNoseFluteCertificationResult] = []
+    for idx_f, c_bl in enumerate(c_blend_list, start=1):
+        phi_blend_deg = round((phi_top - c_joint_sign * c_bl) % 360.0, 5)
+        met = plugin.inspect_ball_nose_metrology(
+            {
+                "flute_angle_deg": phi_blend_deg,
+                "z_ref_mm": z_blend,
+                "helix_angle_deg": helix_deg,
+                "c_joint_sign": c_joint_sign,
+                "nominal_diameter_mm": d_eff,
+                "nose_radius_mm": tgt_r_nose,
+                "reference_tip_z_mm": stickout,
+                "meridian_angle_deg": gamma_deg,
+                "min_land_width_mm": resolved_targets.min_ball_land_width_mm,
+                "max_center_gouge_mm": resolved_targets.max_center_gouge_mm,
+                "max_blend_step_mm": resolved_targets.max_blend_step_mm,
+                "pitch_span_deg": min_pitch_deg,
+            }
+        )
+
+        m_r = float(met.get("measured_nose_radius_mm", 0.0))
+        m_dev = float(met.get("nose_profile_max_dev_mm", 999.0))
+        m_p = met.get("ball_primary_clearance_deg")
+        m_s = met.get("ball_secondary_clearance_deg")
+        m_l = float(met.get("ball_land_width_mm", 0.0))
+        c_gouge = bool(met.get("center_gouge_detected", False))
+        b_gouge = bool(met.get("blend_gouge_detected", False))
+        undercut = bool(met.get("undercut_detected", False))
+
+        r_err = round(m_r - tgt_r_nose, 5)
+        r_ok = abs(r_err) <= float(resolved_targets.nose_radius_tol_mm)
+        prof_ok = m_dev <= float(resolved_targets.max_nose_profile_dev_mm)
+
+        p_err = round(float(m_p) - tgt_prim, 4) if m_p is not None else None
+        p_ok = p_err is not None and abs(p_err) <= float(resolved_targets.ball_primary_tol_deg)
+
+        if tgt_sec is None:
+            s_err = None
+            s_ok = True
+            l_err = round(m_l - tgt_land, 5)
+            l_ok = m_l >= float(resolved_targets.min_ball_land_width_mm)
+        else:
+            s_err = round(float(m_s) - float(tgt_sec), 4) if m_s is not None else None
+            s_ok = (
+                s_err is not None
+                and abs(s_err) <= float(resolved_targets.ball_secondary_tol_deg)
+            )
+            l_err = round(m_l - tgt_land, 5)
+            l_ok = abs(l_err) <= float(resolved_targets.ball_land_tol_mm)
+
+        fl_ok = bool(
+            r_ok
+            and prof_ok
+            and p_ok
+            and s_ok
+            and l_ok
+            and (not c_gouge)
+            and (not b_gouge)
+            and (not undercut)
+        )
+        nose_k: Literal["ball_nose", "corner_radius"] = (
+            "corner_radius" if str(met.get("nose_kind")) == "corner_radius" else "ball_nose"
+        )
+        results.append(
+            BallNoseFluteCertificationResult(
+                flute_index=idx_f,
+                commanded_c_at_blend_deg=round(c_bl, 5),
+                slice_azimuth_deg=phi_blend_deg,
+                meridian_angle_deg=round(gamma_deg, 4),
+                nose_kind=nose_k,
+                nominal_nose_radius_mm=round(tgt_r_nose, 5),
+                measured_nose_radius_mm=round(m_r, 5),
+                nose_radius_error_mm=r_err,
+                nose_radius_pass=r_ok,
+                nose_profile_max_dev_mm=round(m_dev, 5),
+                nose_profile_pass=prof_ok,
+                measured_ball_primary_deg=round(float(m_p), 4) if m_p is not None else None,
+                ball_primary_error_deg=p_err,
+                ball_primary_pass=p_ok,
+                measured_ball_secondary_deg=round(float(m_s), 4) if m_s is not None else None,
+                ball_secondary_error_deg=s_err,
+                ball_secondary_pass=s_ok,
+                measured_ball_land_width_mm=round(m_l, 5),
+                ball_land_error_mm=l_err,
+                ball_land_pass=l_ok,
+                center_gouge_detected=c_gouge,
+                center_gouge_reasons=[str(x) for x in met.get("center_gouge_reasons", [])],
+                blend_gouge_detected=b_gouge,
+                blend_gouge_reasons=[str(x) for x in met.get("blend_gouge_reasons", [])],
+                undercut_detected=undercut,
+                undercut_reasons=[str(x) for x in met.get("undercut_reasons", [])],
+                cutting_edge_3d=list(met.get("cutting_edge_3d", [])),
+                meridional_profile_2d=list(met.get("meridional_profile_2d", [])),
+                facets=list(met.get("facets", [])),
+                profile_2d=list(met.get("profile_2d", [])),
+                slice_plane=dict(met.get("slice_plane", {})),
+                flute_pass=fl_ok,
+            )
+        )
+    return results
 
 
 def run_grinder_cam_certification(
@@ -1161,6 +1415,15 @@ def run_grinder_cam_certification(
             resolved_targets,
         )
 
+    ball_nose_results: List[BallNoseFluteCertificationResult] = []
+    if resolved_targets.check_ball_nose_metrology:
+        ball_nose_results = evaluate_ball_nose_for_plugin(
+            plugin,
+            manifest,
+            tool_recipe,
+            resolved_targets,
+        )
+
     # 7. Export watertight post-grind STL bytes (graceful empty handling if stock wiped out)
     import trimesh
 
@@ -1201,6 +1464,11 @@ def run_grinder_cam_certification(
         gate_checks["all_radial_slices_in_tolerance"] = (
             len(radial_slice_results) > 0
             and all(rs.slice_pass for rs in radial_slice_results)
+        )
+    if resolved_targets.check_ball_nose_metrology:
+        gate_checks["all_ball_flutes_in_tolerance"] = (
+            len(ball_nose_results) == tool_recipe.num_flutes
+            and all(bf.flute_pass for bf in ball_nose_results)
         )
 
     failure_reasons: List[str] = []
@@ -1287,6 +1555,36 @@ def run_grinder_cam_certification(
                     + "; ".join(reasons_rfl)
                 )
 
+    for bfl in ball_nose_results:
+        if not bfl.flute_pass:
+            reasons_bfl: List[str] = []
+            if not bfl.nose_radius_pass:
+                reasons_bfl.append(
+                    f"nose_R={bfl.measured_nose_radius_mm:.3f}mm (target {bfl.nominal_nose_radius_mm:.3f}±{resolved_targets.nose_radius_tol_mm:.3f}mm)"
+                )
+            if not bfl.nose_profile_pass:
+                reasons_bfl.append(
+                    f"nose_dev={bfl.nose_profile_max_dev_mm:.4f}mm > {resolved_targets.max_nose_profile_dev_mm:.4f}mm"
+                )
+            if not bfl.ball_primary_pass:
+                reasons_bfl.append(
+                    f"ball_primary={bfl.measured_ball_primary_deg}°"
+                )
+            if not bfl.ball_secondary_pass:
+                reasons_bfl.append(
+                    f"ball_secondary={bfl.measured_ball_secondary_deg}°"
+                )
+            if not bfl.ball_land_pass:
+                reasons_bfl.append(
+                    f"ball_land={bfl.measured_ball_land_width_mm:.3f}mm"
+                )
+            if bfl.undercut_detected:
+                reasons_bfl.extend(bfl.undercut_reasons)
+            failure_reasons.append(
+                f"Ball/Corner Flute {bfl.flute_index} (γ={bfl.meridian_angle_deg:.1f}°) FAILED: "
+                + "; ".join(reasons_bfl)
+            )
+
     all_passed = all(gate_checks.values()) and len(failure_reasons) == 0
     verdict: Literal["PASS", "FAIL"] = "PASS" if all_passed else "FAIL"
     elapsed = round(time.perf_counter() - t_start, 4)
@@ -1337,6 +1635,7 @@ def run_grinder_cam_certification(
         ),
         flute_results=flute_results,
         radial_slice_results=radial_slice_results,
+        ball_nose_results=ball_nose_results,
         gate_checks=gate_checks,
         failure_reasons=failure_reasons,
         elapsed_wall_s=elapsed,

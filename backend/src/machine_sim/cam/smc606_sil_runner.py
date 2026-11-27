@@ -24,10 +24,12 @@ import trimesh
 
 from machine_sim.cam.endface_synthesizer import ControllerFamily, Smc606MotionPlan
 from machine_sim.certification.grinder_cert_gate import (
+    BallNoseFluteCertificationResult,
     CertificationTargets,
     FluteCertificationResult,
     RadialSliceCertificationSummary,
     _infer_workhead_reference_azimuth_deg,
+    evaluate_ball_nose_for_plugin,
     evaluate_radial_slices_for_plugin,
 )
 from machine_sim.certification.workspace_catalog import (
@@ -84,6 +86,8 @@ class Smc606SilVerificationReport(BaseModel):
     flute_results: List[FluteCertificationResult] = Field(default_factory=list)
     all_radial_slices_pass: bool = True
     radial_slice_results: List[RadialSliceCertificationSummary] = Field(default_factory=list)
+    all_ball_flutes_pass: bool = True
+    ball_nose_results: List[BallNoseFluteCertificationResult] = Field(default_factory=list)
     final_axes: Dict[str, float] = Field(default_factory=dict)
     failure_reasons: List[str] = Field(default_factory=list)
 
@@ -528,6 +532,15 @@ def run_smc606_closed_loop_sil(
             resolved_targets,
         )
 
+    ball_nose_results: List[BallNoseFluteCertificationResult] = []
+    if resolved_targets.check_ball_nose_metrology:
+        ball_nose_results = evaluate_ball_nose_for_plugin(
+            post_plugin,
+            manifest,
+            tool_recipe,
+            resolved_targets,
+        )
+
     final_axes = {k: round(float(v), 5) for k, v in session.axes.items()}
     returned_to_home = all(
         abs(float(final_axes.get(ax, 0.0)) - float(home.get(ax, 0.0))) <= 1e-2
@@ -548,6 +561,14 @@ def run_smc606_closed_loop_sil(
             and all(rs.slice_pass for rs in radial_slice_results)
         )
         if resolved_targets.check_radial_metrology
+        else True
+    )
+    all_ball_ok = (
+        (
+            len(ball_nose_results) == tool_recipe.num_flutes
+            and all(bf.flute_pass for bf in ball_nose_results)
+        )
+        if resolved_targets.check_ball_nose_metrology
         else True
     )
 
@@ -575,6 +596,10 @@ def run_smc606_closed_loop_sil(
     if not all_radial_ok:
         failure_reasons.append(
             "One or more axial heights failed post-SIL transverse radial 2D slice metrology."
+        )
+    if not all_ball_ok:
+        failure_reasons.append(
+            "One or more flutes failed post-SIL meridional/normal-plane ball-nose metrology."
         )
 
     sil_pass = len(failure_reasons) == 0
@@ -605,6 +630,8 @@ def run_smc606_closed_loop_sil(
         flute_results=flute_results,
         all_radial_slices_pass=all_radial_ok,
         radial_slice_results=radial_slice_results,
+        all_ball_flutes_pass=all_ball_ok,
+        ball_nose_results=ball_nose_results,
         final_axes=final_axes,
         failure_reasons=failure_reasons,
     )

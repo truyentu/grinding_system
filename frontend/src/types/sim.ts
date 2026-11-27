@@ -792,10 +792,27 @@ export interface MetrologySlicePlaneDTO {
 }
 
 export const METROLOGY_SLICE_MODES = ["endface", "radial_od"] as const;
-export type MetrologySliceMode = (typeof METROLOGY_SLICE_MODES)[number];
+export type MetrologySliceMode =
+  | (typeof METROLOGY_SLICE_MODES)[number]
+  | "ball_meridional";
 
 export interface MetrologyReportDTO {
   slice_mode?: MetrologySliceMode;
+  nose_kind?: "ball_nose" | "corner_radius" | null;
+  meridian_angle_deg?: number | null;
+  nominal_nose_radius_mm?: number | null;
+  measured_nose_radius_mm?: number | null;
+  nose_profile_max_dev_mm?: number | null;
+  nose_form_error_mm?: number | null;
+  ball_primary_clearance_deg?: number | null;
+  ball_secondary_clearance_deg?: number | null;
+  ball_land_width_mm?: number | null;
+  center_gouge_detected?: boolean;
+  center_gouge_reasons?: string[];
+  blend_gouge_detected?: boolean;
+  blend_gouge_reasons?: string[];
+  cutting_edge_3d?: Vec3[];
+  meridional_profile_2d?: Vec2[];
   z_slice_mm?: number | null;
   measured_outer_diameter_mm?: number | null;
   flute_edge_diameter_mm?: number | null;
@@ -821,6 +838,10 @@ export interface MetrologyQueryDTO {
   slice_mode?: MetrologySliceMode;
   z_slice_mm?: number | null;
   nominal_diameter_mm?: number | null;
+  nose_radius_mm?: number | null;
+  meridian_angle_deg?: number | null;
+  helix_angle_deg?: number | null;
+  z_ref_mm?: number | null;
   max_od_overcut_mm?: number | null;
   radius_mm?: number;
   flute_angle_deg?: number;
@@ -1281,6 +1302,19 @@ export interface CertificationTargetsDTO {
   target_od_land_width_mm?: number | null;
   od_land_tol_mm?: number;
   min_od_land_width_mm?: number;
+  check_ball_nose_metrology?: boolean;
+  nose_kind?: "ball_nose" | "corner_radius";
+  target_nose_radius_mm?: number | null;
+  nose_radius_tol_mm?: number;
+  nose_profile_tol_mm?: number;
+  ball_meridian_angle_deg?: number;
+  target_ball_primary_clearance_deg?: number | null;
+  ball_primary_tol_deg?: number;
+  target_ball_secondary_clearance_deg?: number | null;
+  ball_secondary_tol_deg?: number;
+  target_ball_land_width_mm?: number | null;
+  ball_land_tol_mm?: number;
+  min_ball_land_width_mm?: number;
 }
 
 export interface DatumCertificationSummaryDTO {
@@ -1379,6 +1413,54 @@ export interface RadialSliceCertificationSummaryDTO {
   flute_results: RadialFluteSliceResultDTO[];
 }
 
+export interface BallNoseFluteCertificationResultDTO {
+  flute_index: number;
+  nose_kind: "ball_nose" | "corner_radius";
+  meridian_angle_deg: number;
+  commanded_c_at_blend_deg: number;
+  slice_azimuth_deg: number;
+  nominal_nose_radius_mm: number;
+  measured_nose_radius_mm: number;
+  nose_radius_error_mm: number | null;
+  nose_radius_pass: boolean;
+  nose_profile_max_dev_mm: number;
+  nose_profile_pass: boolean;
+  measured_ball_primary_deg: number | null;
+  ball_primary_error_deg: number | null;
+  ball_primary_pass: boolean;
+  measured_ball_secondary_deg: number | null;
+  ball_secondary_error_deg: number | null;
+  ball_secondary_pass: boolean;
+  measured_ball_land_width_mm: number;
+  ball_land_error_mm: number | null;
+  ball_land_pass: boolean;
+  center_gouge_detected: boolean;
+  center_gouge_reasons: string[];
+  blend_gouge_detected: boolean;
+  blend_gouge_reasons: string[];
+  undercut_detected: boolean;
+  undercut_reasons: string[];
+  cutting_edge_3d: Vec3[];
+  meridional_profile_2d: Vec2[];
+  facets: MetrologyFacetDTO[];
+  profile_2d: Vec2[];
+  slice_plane: MetrologySlicePlaneDTO;
+  flute_pass: boolean;
+}
+
+export interface Smc600PvtBenchSilSummaryDTO {
+  qualification_status: "SIL_SIMULATED_PASS" | "SIL_SIMULATED_FAIL";
+  controller_family: "SMC604-BAS" | "SMC606-BAS";
+  hardware_connected: false;
+  allow_live_hardware: false;
+  review_only: 1;
+  executed_pvt_tables: number;
+  executed_total_steps: number;
+  max_active_pvt_axes: number;
+  passed_cases: number;
+  total_cases: number;
+}
+
 export interface GrinderCertificationReportDTO {
   verdict: CertificationVerdict;
   smc604_606_release_authorized: boolean;
@@ -1396,12 +1478,14 @@ export interface GrinderCertificationReportDTO {
   subtractive_summary: SubtractiveSummaryDTO;
   flute_results: FluteCertificationResultDTO[];
   radial_slice_results?: RadialSliceCertificationSummaryDTO[];
+  ball_nose_results?: BallNoseFluteCertificationResultDTO[];
   gate_checks: Record<string, boolean>;
   failure_reasons: string[];
   elapsed_wall_s: number;
   compile_result?: GcodeCompileResponseDTO;
   smc600_package?: Smc600PackageSummaryDTO | null;
   pvt_package?: Smc600PvtPackageSummaryDTO | null;
+  pvt_bench_sil?: Smc600PvtBenchSilSummaryDTO | null;
 }
 
 export interface GrinderCertificationRunRequestDTO {
@@ -1452,7 +1536,18 @@ export const HELICAL_CYCLE_MODES = [
   "complete_regrind",
 ] as const;
 export type HelicalCycleMode = (typeof HELICAL_CYCLE_MODES)[number];
-export type CamSynthesisMode = "endface_m11" | HelicalCycleMode;
+
+export const BALL_NOSE_CYCLE_MODES = [
+  "ball_nose",
+  "corner_radius",
+  "corner_chamfer",
+] as const;
+export type BallNoseCycleMode = (typeof BALL_NOSE_CYCLE_MODES)[number];
+
+export type CamSynthesisMode =
+  | "endface_m11"
+  | HelicalCycleMode
+  | BallNoseCycleMode;
 
 export type Smc600LatchFamily = "channel_20170308" | "legacy_axis";
 
@@ -1507,10 +1602,22 @@ export interface HelicalRegrindParamsDTO extends EndfaceCamParamsDTO {
   helix_angle_deg?: number | null;
 }
 
+export interface BallNoseCamParamsDTO extends EndfaceCamParamsDTO {
+  cycle_mode: BallNoseCycleMode;
+  corner_radius_mm: number | null;
+  include_ball_gash: boolean;
+  helix_angle_deg?: number | null;
+}
+
 export interface Smc606MotionSegmentDTO {
   segment_index: number;
   phase: string;
-  motion_domain: "stationary" | "xyz_linear_mm" | "rotary_deg" | "xyz_c_helical";
+  motion_domain:
+    | "stationary"
+    | "xyz_linear_mm"
+    | "rotary_deg"
+    | "xyz_c_helical"
+    | "xyz_b_c_swept";
   flute_index?: number | null;
   facet_kind?: "primary" | "secondary" | "gullet" | "gash" | null;
   pass_index?: number | null;
@@ -1537,7 +1644,8 @@ export interface Smc606MotionPlanDTO {
   latch_mode: "single_shot_in20";
   feed_metric_policy:
     | "per_domain_no_mixed_mm_deg"
-    | "helical_contact_arc_mm_pvt";
+    | "helical_contact_arc_mm_pvt"
+    | "swept_5axis_contact_arc_mm_pvt";
   c0_datum_deg: number;
   unwrapped_flute_c_deg: number[];
   total_segments: number;
@@ -1555,7 +1663,9 @@ export interface GrinderCamSynthesizeRequestDTO {
   helix_angle_deg?: number | null;
   wheel_recipe_id?: string | null;
   wheel_wear_mm?: number | null;
-  cycle_mode?: HelicalCycleMode;
+  cycle_mode?: HelicalCycleMode | BallNoseCycleMode;
+  corner_radius_mm?: number | null;
+  include_ball_gash?: boolean;
   include_end_gash?: boolean;
   include_gullet_pass?: boolean;
   rough_stock_mm?: number;
@@ -1580,8 +1690,12 @@ export interface GrinderCamSynthesizeResponseDTO
   extends GrinderCertificationReportDTO {
   gcode_text: string;
   smc606_plan: Smc606MotionPlanDTO;
-  synthesis_params: EndfaceCamParamsDTO | HelicalRegrindParamsDTO;
+  synthesis_params:
+    | EndfaceCamParamsDTO
+    | HelicalRegrindParamsDTO
+    | BallNoseCamParamsDTO;
   smc600_package?: Smc600PackageSummaryDTO | null;
   pvt_package?: Smc600PvtPackageSummaryDTO | null;
+  pvt_bench_sil?: Smc600PvtBenchSilSummaryDTO | null;
   sil_report?: Record<string, unknown>;
 }

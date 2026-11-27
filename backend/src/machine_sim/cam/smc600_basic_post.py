@@ -910,11 +910,12 @@ def compile_smc600_basic_package(
     if latch_family not in ("channel_20170308", "legacy_axis"):
         raise ValueError(f"Unsupported latch_family: {latch_family!r}")
 
-    if any(seg.motion_domain == "xyz_c_helical" for seg in plan.segments):
+    if any(seg.motion_domain in ("xyz_c_helical", "xyz_b_c_swept") for seg in plan.segments):
         raise ValueError(
-            "Smc606MotionPlan contains simultaneous XYZ+C helical segments ('xyz_c_helical'); "
-            "scalar SMCLineUnit post-processing is forbidden per spec §2.2 — "
-            "use compile_smc600_pvt_package (SMCPvtTableUnit + SMCPvtMove) instead."
+            "Smc606MotionPlan contains simultaneous multi-axis helical/swept segments "
+            "('xyz_c_helical' / 'xyz_b_c_swept'); scalar SMCLineUnit post-processing is "
+            "forbidden per spec §2.2 — use compile_smc600_pvt_package "
+            "(SMCPvtTableUnit + SMCPvtMove) instead."
         )
 
     family: ControllerFamily = plan.controller_family

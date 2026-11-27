@@ -1,5 +1,11 @@
-"""Parametric End-Face & Helical Grinder CAM Synthesizers, SMC600 BASIC/PVT Posts & SIL Suite (M11..M13)."""
+"""Parametric End-Face, Helical & 5-Axis Ball-Nose CAM Synthesizers, SMC600 Posts & SIL Suite (M11..M14)."""
 
+from machine_sim.cam.ballnose_5axis_synthesizer import (
+    BallNoseCamParams,
+    BallNoseCamSynthesisResult,
+    BallNoseCycleMode,
+    synthesize_ballnose_5axis_cam,
+)
 from machine_sim.cam.endface_synthesizer import (
     AxisMotionLimits,
     EndfaceCamParams,
@@ -8,6 +14,7 @@ from machine_sim.cam.endface_synthesizer import (
     Smc606MotionSegment,
     TProfileTiming,
     compute_helical_t_profile_timing,
+    compute_swept_5axis_t_profile_timing,
     compute_t_profile_timing,
     default_axis_limits_for_manifest,
     synthesize_endface_cam,
@@ -47,8 +54,12 @@ from machine_sim.cam.smc600_bench_sil import (
     Smc600HmiModbusClient,
     Smc600HmiStatusSnapshot,
     Smc600LoopbackBenchHarness,
+    Smc600PvtBenchSilReport,
+    Smc600PvtLoopbackBenchHarness,
     render_smc600_bench_sil_markdown,
+    render_smc600_pvt_bench_sil_markdown,
     run_smc600_bench_sil_qualification,
+    run_smc600_pvt_bench_sil,
 )
 from machine_sim.cam.smc606_sil_runner import (
     Smc606SilVerificationReport,
@@ -57,6 +68,9 @@ from machine_sim.cam.smc606_sil_runner import (
 
 __all__ = [
     "AxisMotionLimits",
+    "BallNoseCamParams",
+    "BallNoseCamSynthesisResult",
+    "BallNoseCycleMode",
     "EndfaceCamParams",
     "EndfaceCamSynthesisResult",
     "HelicalCycleMode",
@@ -74,10 +88,12 @@ __all__ = [
     "Smc600HmiStatusSnapshot",
     "Smc600HmiStepPayload",
     "Smc600LoopbackBenchHarness",
+    "Smc600PvtBenchSilReport",
     "Smc600PvtCompiledPackage",
     "Smc600PvtJsonDocument",
     "Smc600PvtKinematicAudit",
     "Smc600PvtKnotTable",
+    "Smc600PvtLoopbackBenchHarness",
     "Smc600SdkSymbolIndex",
     "Smc606MotionPlan",
     "Smc606MotionSegment",
@@ -87,12 +103,16 @@ __all__ = [
     "compile_smc600_pvt_package",
     "compute_helical_delta_c_deg",
     "compute_helical_t_profile_timing",
+    "compute_swept_5axis_t_profile_timing",
     "compute_t_profile_timing",
     "default_axis_limits_for_manifest",
     "load_smc600_sdk_symbol_index",
     "render_smc600_bench_sil_markdown",
+    "render_smc600_pvt_bench_sil_markdown",
     "run_smc600_bench_sil_qualification",
+    "run_smc600_pvt_bench_sil",
     "run_smc606_closed_loop_sil",
+    "synthesize_ballnose_5axis_cam",
     "synthesize_endface_cam",
     "synthesize_helical_regrind_cam",
     "unwrap_flute_c_angles_deg",

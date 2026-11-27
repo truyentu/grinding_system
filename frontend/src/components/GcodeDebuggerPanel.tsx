@@ -30,8 +30,10 @@ import {
   formatFluteAnglesCsv,
   formatSmc600PackageBadge,
   formatSmc600PvtBadge,
+  isBallNoseSynthesisMode,
   isSmc600PackageReadyForExport,
   isSmc600PvtReadyForExport,
+  normalizeBallNoseSynthesisInputs,
   normalizeEndfaceSynthesisInputs,
   normalizeHelicalSynthesisInputs,
   parseFluteAnglesCsv,
@@ -66,6 +68,9 @@ export interface GcodeDebuggerPanelProps {
     req: GrinderCamSynthesizeRequestDTO,
   ) => Promise<GrinderCamSynthesizeResponseDTO | null>;
   onSynthesizeHelicalCam?: (
+    req: GrinderCamSynthesizeRequestDTO,
+  ) => Promise<GrinderCamSynthesizeResponseDTO | null>;
+  onSynthesizeBallNoseCam?: (
     req: GrinderCamSynthesizeRequestDTO,
   ) => Promise<GrinderCamSynthesizeResponseDTO | null>;
   onRegisterQuickCertify?: (trigger: (() => Promise<void>) | null) => void;
@@ -191,6 +196,7 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
   onRunCertification,
   onSynthesizeCam,
   onSynthesizeHelicalCam,
+  onSynthesizeBallNoseCam,
   onRegisterQuickCertify,
 }) => {
   const defaultExpanded =
@@ -230,6 +236,7 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
   const [finishPassesInput, setFinishPassesInput] = useState<string>("1");
   const [cutFeedInput, setCutFeedInput] = useState<string>("240");
   const [helixAngleInput, setHelixAngleInput] = useState<string>("35.0");
+  const [cornerRadiusInput, setCornerRadiusInput] = useState<string>("1.5");
   const [camSynthesisMode, setCamSynthesisMode] =
     useState<CamSynthesisMode>("endface_m11");
   const [latestSmc600Pkg, setLatestSmc600Pkg] = useState<{
@@ -770,8 +777,15 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
   ]);
 
   const handleSynthesizeAndCertifyCam = useCallback(async () => {
-    const isHelical = camSynthesisMode !== "endface_m11";
-    if (isHelical ? !onSynthesizeHelicalCam && !onSynthesizeCam : !onSynthesizeCam) {
+    const isBallNose = isBallNoseSynthesisMode(camSynthesisMode);
+    const isHelical =
+      camSynthesisMode === "helical_od_gash" ||
+      camSynthesisMode === "complete_regrind";
+    if (isBallNose) {
+      if (!onSynthesizeBallNoseCam && !onSynthesizeCam) return;
+    } else if (isHelical) {
+      if (!onSynthesizeHelicalCam && !onSynthesizeCam) return;
+    } else if (!onSynthesizeCam) {
       return;
     }
     if (!parsedFluteAngles.valid) {
@@ -818,7 +832,18 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
           : baseTargets.target_land_width_mm,
     };
 
-    const tech = isHelical
+    const ballTech = isBallNose
+      ? normalizeBallNoseSynthesisInputs({
+          cycleModeRaw: camSynthesisMode,
+          cornerRadiusRaw: cornerRadiusInput,
+          roughPassesRaw: roughPassesInput,
+          finishPassesRaw: finishPassesInput,
+          cutFeedRaw: cutFeedInput,
+          helixAngleRaw: helixAngleInput,
+          includeBallGash: true,
+        })
+      : null;
+    const helTech = isHelical
       ? normalizeHelicalSynthesisInputs({
           cycleModeRaw: camSynthesisMode,
           roughPassesRaw: roughPassesInput,
@@ -827,33 +852,50 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
           helixAngleRaw: helixAngleInput,
           includeEndGash: true,
         })
-      : normalizeEndfaceSynthesisInputs({
-          roughPassesRaw: roughPassesInput,
-          finishPassesRaw: finishPassesInput,
-          cutFeedRaw: cutFeedInput,
-        });
+      : null;
+    const tech =
+      ballTech ??
+      helTech ??
+      normalizeEndfaceSynthesisInputs({
+        roughPassesRaw: roughPassesInput,
+        finishPassesRaw: finishPassesInput,
+        cutFeedRaw: cutFeedInput,
+      });
 
     const reqPayload: GrinderCamSynthesizeRequestDTO = {
-      program_name: isHelical
-        ? `m13_${camSynthesisMode}_${machineId}_${selectedToolRecipeId || "endmill"}.nc`
-        : `m11_${machineId}_${selectedToolRecipeId || "endmill"}.nc`,
+      program_name: isBallNose
+        ? `m14_${camSynthesisMode}_${machineId}_${selectedToolRecipeId || "endmill"}.nc`
+        : isHelical
+          ? `m13_${camSynthesisMode}_${machineId}_${selectedToolRecipeId || "endmill"}.nc`
+          : `m11_${machineId}_${selectedToolRecipeId || "endmill"}.nc`,
       tool_recipe_id: selectedToolRecipeId || "10mm_4flute_standard",
       flute_c_angles_deg:
         parsedFluteAngles.angles.length > 0 ? parsedFluteAngles.angles : null,
       c0_datum_deg: parseFiniteOrZero(c0DatumInput),
       wheel_recipe_id: selectedWheelRecipeId || null,
-      ...(isHelical
+      ...(ballTech
         ? {
             helix_angle_deg:
-              typeof tech.helix_angle_deg === "number"
-                ? tech.helix_angle_deg
+              typeof ballTech.helix_angle_deg === "number"
+                ? ballTech.helix_angle_deg
                 : null,
-            cycle_mode: camSynthesisMode,
-            include_end_gash: true,
-            include_gullet_pass: true,
+            cycle_mode: ballTech.cycle_mode,
+            corner_radius_mm: ballTech.corner_radius_mm,
+            include_ball_gash: ballTech.include_ball_gash,
             include_pvt_package: true,
           }
-        : {}),
+        : helTech
+          ? {
+              helix_angle_deg:
+                typeof helTech.helix_angle_deg === "number"
+                  ? helTech.helix_angle_deg
+                  : null,
+              cycle_mode: helTech.cycle_mode,
+              include_end_gash: true,
+              include_gullet_pass: true,
+              include_pvt_package: true,
+            }
+          : {}),
       rough_stock_mm: tech.rough_stock_mm,
       rough_passes: tech.rough_passes,
       finish_passes: tech.finish_passes,
@@ -865,16 +907,18 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
       targets: targetsPayload,
       max_steps_per_block: 4,
       sync_to_session: true,
-      include_smc600_package: !isHelical,
+      include_smc600_package: !isHelical && !isBallNose,
       allow_live_hardware: false,
     };
 
     setErrorText(null);
     setStatusMessage(null);
     const resp =
-      isHelical && onSynthesizeHelicalCam
-        ? await onSynthesizeHelicalCam(reqPayload)
-        : await onSynthesizeCam!(reqPayload);
+      isBallNose && onSynthesizeBallNoseCam
+        ? await onSynthesizeBallNoseCam(reqPayload)
+        : isHelical && onSynthesizeHelicalCam
+          ? await onSynthesizeHelicalCam(reqPayload)
+          : await onSynthesizeCam!(reqPayload);
     if (!resp) return;
     setLatestSmc600Pkg({
       verdict: resp.verdict,
@@ -901,10 +945,12 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
   }, [
     c0DatumInput,
     camSynthesisMode,
+    cornerRadiusInput,
     cutFeedInput,
     finishPassesInput,
     helixAngleInput,
     machineId,
+    onSynthesizeBallNoseCam,
     onSynthesizeCam,
     onSynthesizeHelicalCam,
     parsedFluteAngles,
@@ -1625,8 +1671,42 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
                       <option value="complete_regrind">
                         Complete Regrind: Helical OD + Gash + End-Face (M13 · PVT)
                       </option>
+                      <option value="ball_nose">
+                        5-Axis Ball-Nose Relief + Gash (M14 · XYZ+B+C PVT)
+                      </option>
+                      <option value="corner_radius">
+                        5-Axis Corner-Radius Toroidal Regrind (M14 · XYZ+B+C PVT)
+                      </option>
+                      <option value="corner_chamfer">
+                        4-Axis Safe Corner-Chamfer Regrind (M14 · XYZ+C PVT)
+                      </option>
                     </select>
                   </label>
+
+                  {camSynthesisMode === "corner_radius" && (
+                    <label
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 2,
+                        fontSize: 10,
+                        color: "#94a3b8",
+                      }}
+                    >
+                      <span>Corner Radius R_corner (0.5–4.0 mm)</span>
+                      <input
+                        type="number"
+                        step="0.25"
+                        min="0.5"
+                        max="4.0"
+                        aria-label="Corner Radius mm"
+                        value={cornerRadiusInput}
+                        disabled={busy || certifying || synthesizing}
+                        onChange={(e) => setCornerRadiusInput(e.target.value)}
+                        style={COMPACT_INPUT_STYLE}
+                      />
+                    </label>
+                  )}
 
                   <div
                     style={{

@@ -1066,7 +1066,11 @@ def run_smc600_bench_sil_qualification(
     )
     pure_domain_plan = (
         all(
-            (s.distance_mm == 0.0 or s.rotary_span_deg == 0.0)
+            (
+                s.distance_mm == 0.0
+                or s.rotary_span_deg == 0.0
+                or s.motion_domain in ("xyz_c_helical", "xyz_b_c_swept")
+            )
             for s in plan.segments
         )
         if plan is not None
@@ -1540,6 +1544,613 @@ def render_smc600_bench_sil_markdown(report: Smc600BenchSilReport) -> str:
         f"> **Honesty & Safety Boundary:** {report.disclaimer}",
         "",
         "## Case Matrix (`F01–F05 / L01–L02 / H01 / C01`)",
+        "",
+        "| Case | Purpose | SIL Status | Key Observations |",
+        "|:---|:---|:---|:---|",
+    ]
+    for c in report.cases:
+        obs_joined = " ".join(c.observations)
+        lines.append(f"| `{c.id}` | {c.purpose} | **`{c.status}`** | {obs_joined} |")
+    lines.append("")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# M14.3 Multi-Axis 4-Axis (`XYZ+C`) & 5-Axis (`XYZ+B+C`) PVT Loopback Bench SIL
+# ---------------------------------------------------------------------------
+
+
+class Smc600PvtBenchSilReport(BaseModel):
+    """Multi-axis `PVT` (`SMCPvtTableUnit` + `SMCPvtMove`) loopback SIL bench qualification report."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    schema_version: Literal["smc600_pvt_bench_sil.v1"] = "smc600_pvt_bench_sil.v1"
+    qualification_status: QualificationStatus
+    hardware_connected: Literal[False] = False
+    allow_live_hardware: Literal[False] = False
+    review_only: Literal[1] = 1
+    motion_commands_sent_to_hardware: Literal[False] = False
+    host: Literal["127.0.0.1"] = "127.0.0.1"
+    physical_bench_ledger_status: Literal["NOT_RUN"] = "NOT_RUN"
+    machine_id: str
+    controller_family: ControllerFamily
+    program_name: str
+    executed_pvt_tables: int
+    executed_total_steps: int
+    max_active_pvt_axes: int
+    terminal_commanded_positions: List[float]
+    total_cases: int
+    passed_cases: int
+    disclaimer: str = (
+        "SIL_SIMULATED_PASS qualifies 4-axis (XYZ+C) and 5-axis (XYZ+B+C) cubic-Hermite PVT "
+        "knot tables (SMCPvtTableUnit + SMCPvtMove), 1,014 PE SDK symbols, latch/DSTP fault logic, "
+        "and HMI <-> SMC600 Protocol v1 over 127.0.0.1 loopback (hardware_connected: false). "
+        "Physical bench ledger docs/evidence/smc604-606-bench-status.json remains NOT_RUN."
+    )
+    cases: List[Smc600BenchSilCaseResult]
+
+    def to_summary_dict(self) -> Dict[str, Any]:
+        return {
+            "qualification_status": self.qualification_status,
+            "controller_family": self.controller_family,
+            "hardware_connected": False,
+            "allow_live_hardware": False,
+            "review_only": 1,
+            "executed_pvt_tables": int(self.executed_pvt_tables),
+            "executed_total_steps": int(self.executed_total_steps),
+            "max_active_pvt_axes": int(self.max_active_pvt_axes),
+            "passed_cases": int(self.passed_cases),
+            "total_cases": int(self.total_cases),
+        }
+
+
+class Smc600PvtLoopbackBenchHarness:
+    """Loopback `127.0.0.1` Modbus TCP server executing 4-axis (`SMC604-BAS`) & 5-axis (`SMC606-BAS`)
+    `PVT` cubic-Hermite knot tables + `HMI <-> SMC600 Protocol v1` handshake.
+    """
+
+    def __init__(
+        self,
+        *,
+        axis_count: int = 5,
+        pvt_tables: Sequence[Any] = (),
+        host: str = "127.0.0.1",
+        allow_live_hardware: bool = False,
+    ) -> None:
+        self.host = _enforce_bench_sil_loopback(host, allow_live_hardware)
+        self.allow_live_hardware = False
+        self.axis_count = 5 if int(axis_count) >= 5 else 4
+        self._pvt_tables = list(pvt_tables)
+        self._plc: Optional[MockSMC606SoftPLC] = None
+
+        self._last_seq: int = 0
+        self._job_state: int = 0
+        self._positions: List[float] = [0.0] * self.axis_count
+        self._axis_done: List[int] = [1] * self.axis_count
+        self._stop_reasons: List[int] = [0] * self.axis_count
+
+        self._active_mode: int = 0
+        self._active_pvt_idx: int = -1
+        self._pvt_base_pos: List[float] = [0.0] * self.axis_count
+        self._move_origin: List[float] = [0.0] * self.axis_count
+        self._move_delta: List[float] = [0.0] * self.axis_count
+        self._move_duration_s: float = 0.0
+        self._move_elapsed_s: float = 0.0
+        self._move_timeout_s: float = 10.0
+        self._move_tdec_s: float = 0.08
+
+    @property
+    def port(self) -> int:
+        if self._plc is None:
+            raise RuntimeError("Smc600PvtLoopbackBenchHarness is not started")
+        return int(self._plc.port)
+
+    def _read_u16(self, addr: int) -> int:
+        assert self._plc is not None
+        with self._plc._lock:
+            return int(self._plc._registers.get(addr, 0)) & 0xFFFF
+
+    def _read_i16(self, addr: int) -> int:
+        return int(decode_holding_registers("HOLDING_INT16", [self._read_u16(addr)]))
+
+    def _read_f32(self, addr: int) -> float:
+        assert self._plc is not None
+        with self._plc._lock:
+            r0 = int(self._plc._registers.get(addr, 0)) & 0xFFFF
+            r1 = int(self._plc._registers.get(addr + 1, 0)) & 0xFFFF
+        return float(decode_holding_registers("HOLDING_FLOAT32_BE", [r0, r1]))
+
+    def _write_u16(self, addr: int, val: int) -> None:
+        assert self._plc is not None
+        with self._plc._lock:
+            self._plc._registers[addr] = int(val) & 0xFFFF
+
+    def _write_i16(self, addr: int, val: int) -> None:
+        assert self._plc is not None
+        enc = encode_holding_registers("HOLDING_INT16", int(val))
+        with self._plc._lock:
+            self._plc._registers[addr] = enc[0]
+
+    def _write_f32(self, addr: int, val: float) -> None:
+        assert self._plc is not None
+        enc = encode_holding_registers("HOLDING_FLOAT32_BE", float(val))
+        with self._plc._lock:
+            self._plc._registers[addr] = enc[0]
+            self._plc._registers[addr + 1] = enc[1]
+
+    def _write_coil(self, addr: int, val: bool) -> None:
+        assert self._plc is not None
+        with self._plc._lock:
+            self._plc._coils[addr] = bool(val)
+
+    def start(self) -> "Smc600PvtLoopbackBenchHarness":
+        if self._plc is not None:
+            return self
+        plc = MockSMC606SoftPLC(protocol="modbus_tcp", host=self.host, port=0)
+        plc.start()
+        self._plc = plc
+        self._last_seq = self._read_u16(200)
+        self._job_state = 0
+        self._write_u16(201, self._last_seq)
+        self._write_u16(202, 0)
+        self._write_u16(203, 0)
+        self._write_u16(204, 1)
+        self._write_i16(207, 0)
+        self._write_u16(208, 0)
+        self._write_u16(209, 0)
+        self._write_i16(210, 0)
+        self._publish()
+        return self
+
+    def stop(self) -> None:
+        plc = self._plc
+        self._plc = None
+        if plc is not None:
+            plc.stop()
+
+    def __enter__(self) -> "Smc600PvtLoopbackBenchHarness":
+        return self.start()
+
+    def __exit__(self, _exc_type: Any, _exc_val: Any, _exc_tb: Any) -> None:
+        self.stop()
+
+    def _publish(self) -> None:
+        all_done = True
+        for ax in range(self.axis_count):
+            self._write_f32(50 + 2 * ax, self._positions[ax])
+            if self._axis_done[ax] != 1:
+                all_done = False
+        self._write_coil(0, all_done)
+        self._write_u16(202, self._job_state)
+
+    def _eval_pvt_rel_at(self, tbl: Any, t_val: float) -> Dict[int, float]:
+        from machine_sim.cam.smc600_pvt_post import AXIS_INDEX_MAP, _eval_cubic_hermite
+
+        times = [float(x) for x in tbl.time_s]
+        t_clamped = max(0.0, min(times[-1], float(t_val)))
+        seg_i = 0
+        for idx_k in range(len(times) - 1):
+            if t_clamped <= times[idx_k + 1] + 1e-12:
+                seg_i = idx_k
+                break
+            seg_i = idx_k
+        tau = t_clamped - times[seg_i]
+        out: Dict[int, float] = {}
+        for ax_name in tbl.axes:
+            ax_i = AXIS_INDEX_MAP[ax_name]
+            if ax_i >= self.axis_count:
+                continue
+            p_arr = tbl.positions[ax_name]
+            v_arr = tbl.velocities[ax_name]
+            pv, _, _ = _eval_cubic_hermite(
+                times[seg_i],
+                times[seg_i + 1],
+                float(p_arr[seg_i]) - float(p_arr[0]),
+                float(p_arr[seg_i + 1]) - float(p_arr[0]),
+                float(v_arr[seg_i]),
+                float(v_arr[seg_i + 1]),
+                tau,
+            )
+            out[ax_i] = pv
+        return out
+
+    def step_controller(self, dt_s: float = 0.02) -> None:
+        req_seq = self._read_u16(200)
+        if req_seq != self._last_seq:
+            cmd = self._read_u16(1)
+            app_result = 0
+            if cmd == 1:
+                if self._job_state in (1, 5) or any(d != 1 for d in self._axis_done):
+                    app_result = 1001
+                else:
+                    job_mode = self._read_i16(0)
+                    job_feed = self._read_f32(30)
+                    job_tacc = self._read_f32(32)
+                    job_tdec = self._read_f32(34)
+                    job_timeout = self._read_f32(36)
+
+                    if job_mode == 4:
+                        pvt_idx = int(round(self._read_f32(20)))
+                        if (
+                            pvt_idx < 0
+                            or pvt_idx >= len(self._pvt_tables)
+                            or not (0.0 < job_timeout <= 3600.0)
+                        ):
+                            app_result = 1002
+                        else:
+                            tbl = self._pvt_tables[pvt_idx]
+                            if any(ai >= self.axis_count for ai in tbl.axis_indices):
+                                app_result = 1003
+                                self._job_state = 4
+                            else:
+                                self._active_mode = 4
+                                self._active_pvt_idx = pvt_idx
+                                self._pvt_base_pos = list(self._positions)
+                                self._move_duration_s = max(0.01, float(tbl.time_s[-1]))
+                                self._move_elapsed_s = 0.0
+                                self._move_timeout_s = job_timeout
+                                self._move_tdec_s = max(0.02, job_tdec)
+                                self._stop_reasons = [0] * self.axis_count
+                                for ai in range(self.axis_count):
+                                    self._axis_done[ai] = 0 if ai in tbl.axis_indices else 1
+                                self._job_state = 1
+                                self._write_u16(208, req_seq)
+                    elif 0 <= job_mode <= (3 if self.axis_count >= 5 else 2):
+                        cnt = min(self.axis_count, job_mode + 2)
+                        deltas = [
+                            self._read_f32(20 + 2 * i) if i < cnt else 0.0
+                            for i in range(self.axis_count)
+                        ]
+                        if (
+                            not (0.0 < job_feed < 1e9)
+                            or not (0.0 < job_tacc <= 60.0 and 0.0 < job_tdec <= 60.0)
+                            or not (0.0 < job_timeout <= 3600.0)
+                            or sum(abs(v) for v in deltas) <= 0.0
+                        ):
+                            app_result = 1002
+                        else:
+                            self._active_mode = job_mode
+                            self._active_pvt_idx = -1
+                            self._move_origin = list(self._positions)
+                            self._move_delta = deltas
+                            seg_len = math.hypot(*deltas[:cnt])
+                            dur, _, _ = _eval_scalar_t_profile(
+                                seg_len, job_feed, job_tacc, job_tdec
+                            )
+                            self._move_duration_s = max(0.01, dur)
+                            self._move_elapsed_s = 0.0
+                            self._move_timeout_s = job_timeout
+                            self._move_tdec_s = job_tdec
+                            self._stop_reasons = [0] * self.axis_count
+                            for ai in range(self.axis_count):
+                                self._axis_done[ai] = 0 if ai < cnt else 1
+                            self._job_state = 1
+                            self._write_u16(208, req_seq)
+                    else:
+                        app_result = 1002
+            elif cmd in (2, 3):
+                if self._job_state in (1, 5):
+                    self._active_mode = 0
+                    self._move_origin = list(self._positions)
+                    self._move_delta = [0.0] * self.axis_count
+                    self._move_duration_s = 0.02
+                    self._move_elapsed_s = 0.0
+                    stop_code = 13 if cmd == 2 else 14
+                    for ai in range(self.axis_count):
+                        if self._axis_done[ai] == 0:
+                            self._stop_reasons[ai] = stop_code
+                    self._job_state = 5
+                else:
+                    app_result = 1004
+            else:
+                app_result = 1004
+
+            self._write_u16(203, app_result)
+            self._write_u16(202, self._job_state)
+            self._last_seq = req_seq
+            self._write_u16(201, req_seq)
+
+        if self._job_state in (1, 5) and dt_s >= 0.0:
+            self._move_elapsed_s += float(dt_s)
+            if self._move_elapsed_s > self._move_timeout_s:
+                for ai in range(self.axis_count):
+                    self._axis_done[ai] = 1
+                self._job_state = 4
+                self._write_u16(203, 1005)
+            else:
+                if self._active_mode == 4 and self._job_state == 1:
+                    tbl = self._pvt_tables[self._active_pvt_idx]
+                    rel_map = self._eval_pvt_rel_at(tbl, self._move_elapsed_s)
+                    for ai, rv in rel_map.items():
+                        self._positions[ai] = self._pvt_base_pos[ai] + rv
+                else:
+                    frac = min(1.0, self._move_elapsed_s / max(1e-6, self._move_duration_s))
+                    for ai in range(self.axis_count):
+                        self._positions[ai] = self._move_origin[ai] + frac * self._move_delta[ai]
+
+                if self._move_elapsed_s >= self._move_duration_s - 1e-12:
+                    for ai in range(self.axis_count):
+                        self._axis_done[ai] = 1
+                    self._job_state = 2 if self._job_state == 1 else 3
+
+        self._publish()
+
+
+def run_smc600_pvt_bench_sil(
+    pvt_package: Any,
+    *,
+    plan: Optional[Smc606MotionPlan] = None,
+    manifest: Optional[MachineManifest] = None,
+    tool_recipe: Optional[GrinderToolRecipe] = None,
+    wheel_recipe: Optional[GrinderWheelRecipe] = None,
+    host: str = "127.0.0.1",
+    allow_live_hardware: bool = False,
+    machine_dir: Optional[Union[str, Path]] = None,
+    bench_evidence_json_path: Optional[Union[str, Path]] = None,
+    output_dir: Optional[Union[str, Path]] = None,
+) -> Smc600PvtBenchSilReport:
+    """Qualify a 4-axis (`XYZ+C`) or 5-axis (`XYZ+B+C`) `Smc600PvtCompiledPackage` over loopback
+    `127.0.0.1` `HMI <-> SMC600 Protocol v1` (`SIL_SIMULATED_PASS`, `hardware_connected=False`).
+    """
+    _enforce_bench_sil_loopback(host, allow_live_hardware)
+    if bool(getattr(pvt_package, "allow_live_hardware", False)):
+        raise PermissionError("Smc600PvtCompiledPackage must have allow_live_hardware=False")
+    if int(getattr(pvt_package, "review_only", 0)) != 1:
+        raise ValueError("Smc600PvtCompiledPackage must have review_only == 1")
+
+    base_rep = run_smc600_bench_sil_qualification(
+        plan=plan,
+        manifest=manifest,
+        tool_recipe=tool_recipe,
+        wheel_recipe=wheel_recipe,
+        host="127.0.0.1",
+        allow_live_hardware=False,
+        machine_dir=machine_dir,
+        bench_evidence_json_path=bench_evidence_json_path,
+        output_dir=None,
+    )
+    cases_out: List[Smc600BenchSilCaseResult] = list(base_rep.cases)
+
+    family: ControllerFamily = pvt_package.controller_family
+    axis_count = 5 if family == "SMC606-BAS" else 4
+    pvt_tables = list(pvt_package.pvt_tables)
+    max_active_axes = max([len(t.axes) for t in pvt_tables] + [4])
+
+    # --- P01: Multi-Axis PVT Kinematic, SDK & BASIC Static Audit ---
+    ka = pvt_package.kinematic_audit
+    sa = pvt_package.static_audit
+    p01_ok = (
+        bool(ka.audit_pass)
+        and bool(sa.audit_pass)
+        and int(sa.sdk_export_count) == 1014
+        and bool(ka.feed_metric_invariant)
+        and float(ka.max_overshoot) == 0.0
+        and len(pvt_tables) > 0
+        and all(all(ai < axis_count for ai in t.axis_indices) for t in pvt_tables)
+    )
+    cases_out.append(
+        Smc600BenchSilCaseResult(
+            id="P01",
+            purpose=f"{family} {max_active_axes}-axis PVT kinematic, overshoot=0 & 1,014-symbol SDK audit",
+            status="SIL_SIMULATED_PASS" if p01_ok else "SIL_SIMULATED_FAIL",
+            observations=[
+                f"Audited {len(pvt_tables)} PVT tables ({sum(t.knot_count for t in pvt_tables)} knots, max_axes={max_active_axes}): overshoot={ka.max_overshoot:.10f}, metric_invariant={ka.feed_metric_invariant}.",
+                f"Verified ReviewOnly=1 and {len(sa.verified_smc_symbols)} SMC* calls against {sa.sdk_export_count} PE SDK exports.",
+            ],
+            metrics={
+                "total_pvt_tables": len(pvt_tables),
+                "max_active_pvt_axes": max_active_axes,
+                "max_overshoot": float(ka.max_overshoot),
+                "sdk_export_count": int(sa.sdk_export_count),
+            },
+        )
+    )
+
+    # --- P02: Loopback 127.0.0.1 Protocol v1 Execution of All 4/5-Axis PVT Tables ---
+    executed_tables = 0
+    executed_steps = 0
+    terminal_pos: List[float] = [0.0] * axis_count
+    max_pos_err = 0.0
+    cmd4_ok = False
+    stop_ok = False
+
+    with Smc600PvtLoopbackBenchHarness(
+        axis_count=axis_count,
+        pvt_tables=pvt_tables,
+        host="127.0.0.1",
+        allow_live_hardware=False,
+    ) as p_bench:
+        raw_cli = ModbusTcpClient("127.0.0.1", p_bench.port, unit_id=1, timeout_s=2.0)
+        raw_cli.connect()
+        try:
+            def _read_pos_all() -> List[float]:
+                regs_p = raw_cli.read_holding_registers(50, 2 * axis_count)
+                return [
+                    float(
+                        decode_holding_registers(
+                            "HOLDING_FLOAT32_BE", regs_p[2 * i : 2 * i + 2]
+                        )
+                    )
+                    for i in range(axis_count)
+                ]
+
+            def _next_seq_val() -> int:
+                ack = int(raw_cli.read_holding_registers(201, 1)[0]) & 0xFFFF
+                nxt = (ack + 1) & 0xFFFF
+                return 1 if nxt == 0 else nxt
+
+            # Execute non-PVT positioning/index steps + every PVT table over Modbus TCP Protocol v1
+            if plan is not None:
+                # Seed initial flute index if present
+                if plan.unwrapped_flute_c_deg:
+                    c0_seed = float(plan.unwrapped_flute_c_deg[0])
+                    if abs(c0_seed) > 1e-7:
+                        raw_cli.write_multiple_registers(0, [2, 1])
+                        disp_w: List[int] = []
+                        for v_d in (0.0, 0.0, 0.0, c0_seed):
+                            disp_w.extend(encode_holding_registers("HOLDING_FLOAT32_BE", v_d))
+                        raw_cli.write_multiple_registers(20, disp_w)
+                        prof_w: List[int] = []
+                        for v_p in (90.0, 0.08, 0.08, 30.0):
+                            prof_w.extend(encode_holding_registers("HOLDING_FLOAT32_BE", v_p))
+                        raw_cli.write_multiple_registers(30, prof_w)
+                        sq = _next_seq_val()
+                        raw_cli.write_multiple_registers(200, [sq])
+                        p_bench.step_controller(20.0)
+                        executed_steps += 1
+
+            from machine_sim.cam.smc600_pvt_post import AXIS_INDEX_MAP
+
+            for tbl in pvt_tables:
+                before_pos = _read_pos_all()
+                raw_cli.write_multiple_registers(0, [4, 1])
+                raw_cli.write_multiple_registers(
+                    20, encode_holding_registers("HOLDING_FLOAT32_BE", float(tbl.table_index))
+                )
+                dur_t = max(0.02, float(tbl.time_s[-1]))
+                prof_w = []
+                for v_p in (max(0.1, float(tbl.peak_contact_speed_mm_s)), 0.08, 0.08, dur_t * 4.0 + 5.0):
+                    prof_w.extend(encode_holding_registers("HOLDING_FLOAT32_BE", v_p))
+                raw_cli.write_multiple_registers(30, prof_w)
+                sq = _next_seq_val()
+                raw_cli.write_multiple_registers(200, [sq])
+
+                # Step at midpoint & completion to exercise real cubic-Hermite evaluation
+                p_bench.step_controller(0.5 * dur_t)
+                r200 = raw_cli.read_holding_registers(200, 10)
+                assert (int(r200[1]) & 0xFFFF) == sq
+                p_bench.step_controller(0.6 * dur_t + 0.05)
+                r_done = raw_cli.read_holding_registers(200, 10)
+                assert (int(r_done[2]) & 0xFFFF) == 2
+                assert (int(r_done[3]) & 0xFFFF) == 0
+
+                after_pos = _read_pos_all()
+                for ax_name in tbl.axes:
+                    ai = AXIS_INDEX_MAP[ax_name]
+                    exp_rel = float(tbl.positions[ax_name][-1]) - float(tbl.positions[ax_name][0])
+                    meas_rel = after_pos[ai] - before_pos[ai]
+                    max_pos_err = max(max_pos_err, abs(meas_rel - exp_rel))
+
+                executed_tables += 1
+                executed_steps += 1
+
+            terminal_pos = _read_pos_all()
+
+            # Verify removed Command=4 rejected (1004) without zeroing IEEE50..58
+            raw_cli.write_multiple_registers(1, [4])
+            sq4 = _next_seq_val()
+            raw_cli.write_multiple_registers(200, [sq4])
+            p_bench.step_controller(0.01)
+            r_c4 = raw_cli.read_holding_registers(200, 4)
+            pos_after_c4 = _read_pos_all()
+            cmd4_ok = (int(r_c4[3]) & 0xFFFF) == 1004 and all(
+                abs(pos_after_c4[i] - terminal_pos[i]) < 1e-5 for i in range(axis_count)
+            )
+
+            # Verify stop command during active PVT preserves REG208 accepted start sequence
+            raw_cli.write_multiple_registers(0, [4, 1])
+            raw_cli.write_multiple_registers(
+                20, encode_holding_registers("HOLDING_FLOAT32_BE", 0.0)
+            )
+            sq_run = _next_seq_val()
+            raw_cli.write_multiple_registers(200, [sq_run])
+            p_bench.step_controller(0.002)
+            raw_cli.write_multiple_registers(1, [3])
+            sq_stp = _next_seq_val()
+            raw_cli.write_multiple_registers(200, [sq_stp])
+            p_bench.step_controller(0.005)
+            r_stopping = raw_cli.read_holding_registers(200, 10)
+            p_bench.step_controller(0.05)
+            r_stopped = raw_cli.read_holding_registers(200, 10)
+            stop_ok = (
+                (int(r_stopping[2]) & 0xFFFF) == 5
+                and (int(r_stopped[2]) & 0xFFFF) == 3
+                and (int(r_stopped[8]) & 0xFFFF) == sq_run
+            )
+        finally:
+            raw_cli.close()
+
+    p02_ok = (
+        executed_tables == len(pvt_tables)
+        and executed_tables > 0
+        and max_pos_err <= 1e-4
+        and cmd4_ok
+        and stop_ok
+    )
+    cases_out.append(
+        Smc600BenchSilCaseResult(
+            id="P02",
+            purpose=f"Loopback 127.0.0.1 Protocol v1 execution of {executed_tables} {max_active_axes}-axis PVT tables",
+            status="SIL_SIMULATED_PASS" if p02_ok else "SIL_SIMULATED_FAIL",
+            observations=[
+                f"Executed all {executed_tables}/{len(pvt_tables)} PVT tables over 127.0.0.1 Modbus TCP (max_terminal_err={max_pos_err:.6f}, axes={axis_count}).",
+                f"Verified Command=4 rejected=1004 without zeroing IEEE50..{50 + 2 * (axis_count - 1)} and immediate stop 5->3 preserving REG208.",
+            ],
+            metrics={
+                "executed_pvt_tables": executed_tables,
+                "executed_total_steps": executed_steps,
+                "max_terminal_position_error": round(max_pos_err, 8),
+                "cmd4_rejected_1004": cmd4_ok,
+                "stop_preserved_reg208": stop_ok,
+            },
+        )
+    )
+
+    passed_cnt = sum(1 for c in cases_out if c.status == "SIL_SIMULATED_PASS")
+    overall: QualificationStatus = (
+        "SIL_SIMULATED_PASS" if passed_cnt == len(cases_out) else "SIL_SIMULATED_FAIL"
+    )
+    out_rep = Smc600PvtBenchSilReport(
+        qualification_status=overall,
+        hardware_connected=False,
+        allow_live_hardware=False,
+        review_only=1,
+        motion_commands_sent_to_hardware=False,
+        host="127.0.0.1",
+        physical_bench_ledger_status="NOT_RUN",
+        machine_id=str(pvt_package.machine_id),
+        controller_family=family,
+        program_name=str(pvt_package.program_name),
+        executed_pvt_tables=executed_tables,
+        executed_total_steps=executed_steps,
+        max_active_pvt_axes=max_active_axes,
+        terminal_commanded_positions=[round(v, 5) for v in terminal_pos],
+        total_cases=len(cases_out),
+        passed_cases=passed_cnt,
+        cases=cases_out,
+    )
+
+    if output_dir is not None:
+        out_p = Path(output_dir)
+        out_p.mkdir(parents=True, exist_ok=True)
+        stem = Path(str(pvt_package.program_name)).stem or "program"
+        (out_p / f"{stem}.bench_sil.json").write_text(
+            out_rep.model_dump_json(indent=2),
+            encoding="utf-8",
+        )
+        (out_p / f"{stem}.bench_sil.md").write_text(
+            render_smc600_pvt_bench_sil_markdown(out_rep),
+            encoding="utf-8",
+        )
+
+    return out_rep
+
+
+def render_smc600_pvt_bench_sil_markdown(report: Smc600PvtBenchSilReport) -> str:
+    """Render an honest engineering Markdown report for 4/5-axis `PVT` loopback SIL qualification."""
+    lines: List[str] = [
+        f"# SMC604/606 Multi-Axis PVT SIL Bench Qualification Report — `{report.program_name}`",
+        "",
+        f"- **Qualification Status:** **`{report.qualification_status}`** (`{report.passed_cases}/{report.total_cases}` cases)",
+        f"- **Controller Family / Machine:** `{report.controller_family}` / `{report.machine_id}` (`max_active_pvt_axes = {report.max_active_pvt_axes}`)",
+        f"- **Executed PVT Tables / Steps:** `{report.executed_pvt_tables}` tables / `{report.executed_total_steps}` steps (`ReviewOnly = {report.review_only}`)",
+        f"- **Hardware Connected:** `hardware_connected: false` (`allow_live_hardware: false`, host `{report.host}`)",
+        f"- **Physical Bench Ledger (`docs/evidence/smc604-606-bench-status.json`):** `{report.physical_bench_ledger_status}` *(untouched)*",
+        "",
+        f"> **Honesty & Safety Boundary:** {report.disclaimer}",
+        "",
+        "## Case Matrix (`F01–F05 / L01–L02 / H01 / C01 / P01–P02`)",
         "",
         "| Case | Purpose | SIL Status | Key Observations |",
         "|:---|:---|:---|:---|",
