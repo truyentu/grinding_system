@@ -13,6 +13,7 @@ import type {
   HelicalRegrindParamsDTO,
   MachineCategory,
   MetrologyReportDTO,
+  MetrologySliceMode,
   MetrologySlicePlaneDTO,
   PitchMode,
   RadialFluteSliceResultDTO,
@@ -499,6 +500,8 @@ export function isBallNoseSynthesisMode(
 export interface RawBallNoseSynthesisInputs extends RawEndfaceSynthesisInputs {
   cycleModeRaw?: string;
   cornerRadiusRaw?: string;
+  chamferWidthRaw?: string;
+  chamferAngleRaw?: string;
   includeBallGash?: boolean;
   helixAngleRaw?: string;
 }
@@ -524,6 +527,25 @@ export function normalizeBallNoseSynthesisInputs(
       : 1.5;
   }
 
+  let chamfer_width_mm: number | undefined = undefined;
+  let chamfer_angle_deg: number | undefined = undefined;
+  if (cycle_mode === "corner_chamfer") {
+    const parsedCw =
+      raw.chamferWidthRaw !== undefined
+        ? Number.parseFloat(raw.chamferWidthRaw)
+        : 0.75;
+    chamfer_width_mm = Number.isFinite(parsedCw)
+      ? Math.round(Math.max(0.15, Math.min(3.5, parsedCw)) * 1000) / 1000
+      : 0.75;
+    const parsedCa =
+      raw.chamferAngleRaw !== undefined
+        ? Number.parseFloat(raw.chamferAngleRaw)
+        : 45.0;
+    chamfer_angle_deg = Number.isFinite(parsedCa)
+      ? Math.round(Math.max(15.0, Math.min(75.0, parsedCa)) * 100) / 100
+      : 45.0;
+  }
+
   let helix_angle_deg: number | null = null;
   if (raw.helixAngleRaw !== undefined && raw.helixAngleRaw.trim() !== "") {
     const parsedHelix = Number.parseFloat(raw.helixAngleRaw);
@@ -536,7 +558,78 @@ export function normalizeBallNoseSynthesisInputs(
     ...base,
     cycle_mode,
     corner_radius_mm,
+    ...(chamfer_width_mm !== undefined ? { chamfer_width_mm } : {}),
+    ...(chamfer_angle_deg !== undefined ? { chamfer_angle_deg } : {}),
     include_ball_gash: raw.includeBallGash ?? true,
     ...(helix_angle_deg !== null ? { helix_angle_deg } : {}),
+  };
+}
+
+export interface SliceModeKpiDeltaView {
+  primaryErrorDeg: number | null;
+  primaryPass: boolean;
+  showPrimary: boolean;
+  secondaryErrorDeg: number | null;
+  secondaryPass: boolean;
+  showSecondary: boolean;
+  landErrorMm: number | null;
+  landPass: boolean;
+  showLand: boolean;
+}
+
+export function resolveSliceModeKpiDeltas(
+  sliceMode: MetrologySliceMode,
+  targets: CertificationTargetsDTO | null | undefined,
+  endfaceFlute: FluteCertificationResultDTO | null | undefined,
+  radialFlute: RadialFluteSliceResultDTO | null | undefined,
+  ballFlute: BallNoseFluteCertificationResultDTO | null | undefined,
+): SliceModeKpiDeltaView {
+  if (sliceMode === "ball_meridional") {
+    const hasSecTarget =
+      (targets?.target_ball_secondary_clearance_deg ??
+        targets?.target_secondary_clearance_deg ??
+        null) !== null;
+    return {
+      primaryErrorDeg: ballFlute?.ball_primary_error_deg ?? null,
+      primaryPass: ballFlute?.ball_primary_pass ?? false,
+      showPrimary: Boolean(ballFlute),
+      secondaryErrorDeg: ballFlute?.ball_secondary_error_deg ?? null,
+      secondaryPass: ballFlute?.ball_secondary_pass ?? false,
+      showSecondary: Boolean(ballFlute) && hasSecTarget,
+      landErrorMm: ballFlute?.ball_land_error_mm ?? null,
+      landPass: ballFlute?.ball_land_pass ?? false,
+      showLand: Boolean(ballFlute),
+    };
+  }
+
+  if (sliceMode === "radial_od") {
+    const hasSecTarget =
+      (targets?.target_od_secondary_clearance_deg ??
+        targets?.target_secondary_clearance_deg ??
+        null) !== null;
+    return {
+      primaryErrorDeg: radialFlute?.od_primary_error_deg ?? null,
+      primaryPass: radialFlute?.od_primary_pass ?? false,
+      showPrimary: Boolean(radialFlute),
+      secondaryErrorDeg: radialFlute?.od_secondary_error_deg ?? null,
+      secondaryPass: radialFlute?.od_secondary_pass ?? false,
+      showSecondary: Boolean(radialFlute) && hasSecTarget,
+      landErrorMm: radialFlute?.od_land_error_mm ?? null,
+      landPass: radialFlute?.od_land_pass ?? false,
+      showLand: Boolean(radialFlute),
+    };
+  }
+
+  const hasSecTarget = (targets?.target_secondary_clearance_deg ?? null) !== null;
+  return {
+    primaryErrorDeg: endfaceFlute?.primary_error_deg ?? null,
+    primaryPass: endfaceFlute?.primary_pass ?? false,
+    showPrimary: Boolean(endfaceFlute),
+    secondaryErrorDeg: endfaceFlute?.secondary_error_deg ?? null,
+    secondaryPass: endfaceFlute?.secondary_pass ?? false,
+    showSecondary: Boolean(endfaceFlute) && hasSecTarget,
+    landErrorMm: endfaceFlute?.land_error_mm ?? null,
+    landPass: endfaceFlute?.land_pass ?? false,
+    showLand: Boolean(endfaceFlute),
   };
 }

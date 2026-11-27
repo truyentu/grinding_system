@@ -17,6 +17,7 @@ import {
   formatSmc600PvtBadge,
   isSmc600PackageReadyForExport,
   isSmc600PvtReadyForExport,
+  resolveSliceModeKpiDeltas,
 } from "../utils/certificationHelpers.ts";
 import { CrossSectionView } from "./CrossSectionView.tsx";
 
@@ -125,6 +126,24 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
     [ballResults, selectedFluteIndex],
   );
 
+  const kpiDeltas = useMemo(
+    () =>
+      resolveSliceModeKpiDeltas(
+        effectiveSliceMode,
+        certificationReport?.targets,
+        activeCertFlute,
+        activeRadialFlute,
+        activeBallFlute,
+      ),
+    [
+      activeBallFlute,
+      activeCertFlute,
+      activeRadialFlute,
+      certificationReport?.targets,
+      effectiveSliceMode,
+    ],
+  );
+
   const effectiveRemovedVol =
     typeof removedVolumeMm3 === "number" && Number.isFinite(removedVolumeMm3)
       ? removedVolumeMm3
@@ -154,11 +173,36 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
         Number.isFinite(parsedGam) && parsedGam >= 10 && parsedGam <= 88
           ? parsedGam
           : 45.0;
+      const targetNoseR =
+        certificationReport?.targets.target_nose_radius_mm ??
+        activeBallFlute?.nominal_nose_radius_mm ??
+        null;
+      const toolDiam = certificationReport?.tool_recipe.diameter_mm ?? null;
+      const toolStickout = certificationReport?.tool_recipe.stickout_mm ?? null;
+      const toolHelix = certificationReport?.tool_recipe.helix_angle_deg ?? null;
+      const zRefMm =
+        typeof toolStickout === "number" &&
+        typeof targetNoseR === "number" &&
+        targetNoseR > 0
+          ? Math.round((toolStickout - targetNoseR) * 10000) / 10000
+          : null;
+      const minBallLand =
+        certificationReport?.targets.min_ball_land_width_mm ?? 0.2;
       onInspectMetrology({
         slice_mode: "ball_meridional",
         meridian_angle_deg: gamDeg,
         flute_angle_deg: fluteAngleDeg,
-        min_land_width_mm: 0.2,
+        min_land_width_mm: minBallLand,
+        ...(typeof toolDiam === "number"
+          ? { nominal_diameter_mm: toolDiam }
+          : {}),
+        ...(typeof targetNoseR === "number"
+          ? { nose_radius_mm: targetNoseR }
+          : {}),
+        ...(typeof toolHelix === "number"
+          ? { helix_angle_deg: toolHelix }
+          : {}),
+        ...(typeof zRefMm === "number" ? { z_ref_mm: zRefMm } : {}),
       });
       return;
     }
@@ -1059,30 +1103,56 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
                       .bas (PVT ReviewOnly=1)
                     </a>
                     {certificationReport.pvt_bench_sil && (
-                      <a
-                        href={buildSmc600PackageArtifactUrl(
-                          machineId,
-                          "bench_sil_md",
-                        )}
-                        download
-                        style={{
-                          flex: 1,
-                          minWidth: 78,
-                          textAlign: "center",
-                          textDecoration: "none",
-                          padding: "4px 5px",
-                          borderRadius: 4,
-                          background: "#0f172a",
-                          border: "1px solid #10b981",
-                          color: "#6ee7b7",
-                          fontSize: 10,
-                          fontWeight: 700,
-                          fontFamily:
-                            "ui-monospace, SFMono-Regular, Menlo, monospace",
-                        }}
-                      >
-                        .bench_sil.md
-                      </a>
+                      <>
+                        <a
+                          href={buildSmc600PackageArtifactUrl(
+                            machineId,
+                            "bench_sil_json",
+                          )}
+                          download
+                          style={{
+                            flex: 1,
+                            minWidth: 78,
+                            textAlign: "center",
+                            textDecoration: "none",
+                            padding: "4px 5px",
+                            borderRadius: 4,
+                            background: "#0f172a",
+                            border: "1px solid #10b981",
+                            color: "#6ee7b7",
+                            fontSize: 10,
+                            fontWeight: 700,
+                            fontFamily:
+                              "ui-monospace, SFMono-Regular, Menlo, monospace",
+                          }}
+                        >
+                          .bench_sil.json
+                        </a>
+                        <a
+                          href={buildSmc600PackageArtifactUrl(
+                            machineId,
+                            "bench_sil_md",
+                          )}
+                          download
+                          style={{
+                            flex: 1,
+                            minWidth: 78,
+                            textAlign: "center",
+                            textDecoration: "none",
+                            padding: "4px 5px",
+                            borderRadius: 4,
+                            background: "#0f172a",
+                            border: "1px solid #10b981",
+                            color: "#6ee7b7",
+                            fontSize: 10,
+                            fontWeight: 700,
+                            fontFamily:
+                              "ui-monospace, SFMono-Regular, Menlo, monospace",
+                          }}
+                        >
+                          .bench_sil.md
+                        </a>
+                      </>
                     )}
                   </div>
                 </div>
@@ -1602,38 +1672,17 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
             >
               {formatMetric(metrologyReport?.primary_clearance_deg, "°")}
             </div>
-            {effectiveSliceMode === "radial_od" ? (
-              activeRadialFlute && (
-                <div
-                  style={{
-                    fontSize: 9.5,
-                    color: activeRadialFlute.od_primary_pass
-                      ? "#6ee7b7"
-                      : "#fca5a5",
-                    fontFamily:
-                      "ui-monospace, SFMono-Regular, Menlo, monospace",
-                  }}
-                >
-                  Δ{" "}
-                  {formatSignedDelta(
-                    activeRadialFlute.od_primary_error_deg,
-                    "°",
-                  )}
-                </div>
-              )
-            ) : (
-              activeCertFlute && (
-                <div
-                  style={{
-                    fontSize: 9.5,
-                    color: activeCertFlute.primary_pass ? "#6ee7b7" : "#fca5a5",
-                    fontFamily:
-                      "ui-monospace, SFMono-Regular, Menlo, monospace",
-                  }}
-                >
-                  Δ {formatSignedDelta(activeCertFlute.primary_error_deg, "°")}
-                </div>
-              )
+            {kpiDeltas.showPrimary && (
+              <div
+                style={{
+                  fontSize: 9.5,
+                  color: kpiDeltas.primaryPass ? "#6ee7b7" : "#fca5a5",
+                  fontFamily:
+                    "ui-monospace, SFMono-Regular, Menlo, monospace",
+                }}
+              >
+                Δ {formatSignedDelta(kpiDeltas.primaryErrorDeg, "°")}
+              </div>
             )}
           </div>
 
@@ -1659,46 +1708,17 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
             >
               {formatMetric(metrologyReport?.secondary_clearance_deg, "°")}
             </div>
-            {effectiveSliceMode === "radial_od" ? (
-              activeRadialFlute &&
-              (certificationReport?.targets.target_od_secondary_clearance_deg ??
-                certificationReport?.targets.target_secondary_clearance_deg) !==
-                null && (
-                <div
-                  style={{
-                    fontSize: 9.5,
-                    color: activeRadialFlute.od_secondary_pass
-                      ? "#6ee7b7"
-                      : "#fca5a5",
-                    fontFamily:
-                      "ui-monospace, SFMono-Regular, Menlo, monospace",
-                  }}
-                >
-                  Δ{" "}
-                  {formatSignedDelta(
-                    activeRadialFlute.od_secondary_error_deg,
-                    "°",
-                  )}
-                </div>
-              )
-            ) : (
-              activeCertFlute &&
-              certificationReport?.targets.target_secondary_clearance_deg !==
-                null && (
-                <div
-                  style={{
-                    fontSize: 9.5,
-                    color: activeCertFlute.secondary_pass
-                      ? "#6ee7b7"
-                      : "#fca5a5",
-                    fontFamily:
-                      "ui-monospace, SFMono-Regular, Menlo, monospace",
-                  }}
-                >
-                  Δ{" "}
-                  {formatSignedDelta(activeCertFlute.secondary_error_deg, "°")}
-                </div>
-              )
+            {kpiDeltas.showSecondary && (
+              <div
+                style={{
+                  fontSize: 9.5,
+                  color: kpiDeltas.secondaryPass ? "#6ee7b7" : "#fca5a5",
+                  fontFamily:
+                    "ui-monospace, SFMono-Regular, Menlo, monospace",
+                }}
+              >
+                Δ {formatSignedDelta(kpiDeltas.secondaryErrorDeg, "°")}
+              </div>
             )}
           </div>
 
@@ -1722,39 +1742,17 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
             >
               {formatMetric(metrologyReport?.land_width_mm, " mm")}
             </div>
-            {effectiveSliceMode === "radial_od" ? (
-              activeRadialFlute && (
-                <div
-                  style={{
-                    fontSize: 9.5,
-                    color: activeRadialFlute.od_land_pass
-                      ? "#6ee7b7"
-                      : "#fca5a5",
-                    fontFamily:
-                      "ui-monospace, SFMono-Regular, Menlo, monospace",
-                  }}
-                >
-                  Δ{" "}
-                  {formatSignedDelta(
-                    activeRadialFlute.od_land_error_mm,
-                    " mm",
-                    3,
-                  )}
-                </div>
-              )
-            ) : (
-              activeCertFlute && (
-                <div
-                  style={{
-                    fontSize: 9.5,
-                    color: activeCertFlute.land_pass ? "#6ee7b7" : "#fca5a5",
-                    fontFamily:
-                      "ui-monospace, SFMono-Regular, Menlo, monospace",
-                  }}
-                >
-                  Δ {formatSignedDelta(activeCertFlute.land_error_mm, " mm", 3)}
-                </div>
-              )
+            {kpiDeltas.showLand && (
+              <div
+                style={{
+                  fontSize: 9.5,
+                  color: kpiDeltas.landPass ? "#6ee7b7" : "#fca5a5",
+                  fontFamily:
+                    "ui-monospace, SFMono-Regular, Menlo, monospace",
+                }}
+              >
+                Δ {formatSignedDelta(kpiDeltas.landErrorMm, " mm", 3)}
+              </div>
             )}
           </div>
 

@@ -558,11 +558,19 @@ class Smc600HmiModbusClient:
         port: int,
         allow_live_hardware: bool = False,
         timeout_s: float = 2.0,
+        axis_count: int = 4,
     ) -> None:
+        if int(axis_count) < 1 or int(axis_count) > 6:
+            raise ValueError(f"axis_count must lie in 1..6, got {axis_count}")
         safe_host = _enforce_bench_sil_loopback(host, allow_live_hardware)
         self._client = ModbusTcpClient(safe_host, int(port), unit_id=1, timeout_s=timeout_s)
+        self._axis_count: int = int(axis_count)
         self._pending_seq: Optional[int] = None
         self._last_seq: int = 0
+
+    @property
+    def axis_count(self) -> int:
+        return self._axis_count
 
     @property
     def has_outstanding_request(self) -> bool:
@@ -576,12 +584,12 @@ class Smc600HmiModbusClient:
 
     def read_status(self) -> Smc600HmiStatusSnapshot:
         regs_200 = self._client.read_holding_registers(200, 11)
-        pos_regs = self._client.read_holding_registers(50, 8)
+        pos_regs = self._client.read_holding_registers(50, 2 * self._axis_count)
         coils = self._client.read_coils(0, 1)
 
         positions = [
             float(decode_holding_registers("HOLDING_FLOAT32_BE", pos_regs[2 * i : 2 * i + 2]))
-            for i in range(4)
+            for i in range(self._axis_count)
         ]
         return Smc600HmiStatusSnapshot(
             reg200_req_seq=int(regs_200[0]) & 0xFFFF,
@@ -655,6 +663,44 @@ class Smc600HmiModbusClient:
         self._client.write_multiple_registers(30, prof_regs)
 
         # Commit REG200 strictly LAST
+        seq = self._next_seq(snap.reg201_ack_seq)
+        self._client.write_multiple_registers(200, [seq])
+        self._pending_seq = seq
+        return seq
+
+    def send_pvt_table_async(
+        self,
+        table_index: int,
+        *,
+        feed: float,
+        tacc_s: float = 0.08,
+        tdec_s: float = 0.08,
+        timeout_s: float = 30.0,
+        bypass_client_running_check: bool = False,
+    ) -> int:
+        """Write `REG0=4`, `REG1=1`, `IEEE20=table_index`, `IEEE30..36`, then commit `REG200` LAST."""
+        if self._pending_seq is not None:
+            raise RuntimeError(
+                f"Cannot issue PVT start: 1 outstanding request (seq={self._pending_seq}) awaiting REG201 ack."
+            )
+        snap = self.read_status()
+        if snap.reg200_req_seq != snap.reg201_ack_seq:
+            self._pending_seq = snap.reg200_req_seq
+            raise RuntimeError("Controller already has an unacknowledged outstanding request.")
+        if (not bypass_client_running_check) and snap.reg202_job_state in (1, 5):
+            raise RuntimeError(
+                f"Cannot issue PVT start while controller JobState={snap.reg202_job_state} (running/stopping)."
+            )
+
+        self._client.write_multiple_registers(0, [4, 1])
+        self._client.write_multiple_registers(
+            20, encode_holding_registers("HOLDING_FLOAT32_BE", float(table_index))
+        )
+        prof_regs: List[int] = []
+        for v in (float(feed), float(tacc_s), float(tdec_s), float(timeout_s)):
+            prof_regs.extend(encode_holding_registers("HOLDING_FLOAT32_BE", v))
+        self._client.write_multiple_registers(30, prof_regs)
+
         seq = self._next_seq(snap.reg201_ack_seq)
         self._client.write_multiple_registers(200, [seq])
         self._pending_seq = seq
@@ -1955,30 +2001,24 @@ def run_smc600_pvt_bench_sil(
     cmd4_ok = False
     stop_ok = False
 
+    outstanding_guard_ok = False
     with Smc600PvtLoopbackBenchHarness(
         axis_count=axis_count,
         pvt_tables=pvt_tables,
         host="127.0.0.1",
         allow_live_hardware=False,
     ) as p_bench:
-        raw_cli = ModbusTcpClient("127.0.0.1", p_bench.port, unit_id=1, timeout_s=2.0)
-        raw_cli.connect()
+        hmi_cli = Smc600HmiModbusClient(
+            host="127.0.0.1",
+            port=p_bench.port,
+            allow_live_hardware=False,
+            axis_count=axis_count,
+        )
+        hmi_cli.connect()
         try:
-            def _read_pos_all() -> List[float]:
-                regs_p = raw_cli.read_holding_registers(50, 2 * axis_count)
-                return [
-                    float(
-                        decode_holding_registers(
-                            "HOLDING_FLOAT32_BE", regs_p[2 * i : 2 * i + 2]
-                        )
-                    )
-                    for i in range(axis_count)
-                ]
-
-            def _next_seq_val() -> int:
-                ack = int(raw_cli.read_holding_registers(201, 1)[0]) & 0xFFFF
-                nxt = (ack + 1) & 0xFFFF
-                return 1 if nxt == 0 else nxt
+            boot_snap = hmi_cli.reconnect_sync()
+            assert boot_snap.protocol_version == 1
+            assert len(boot_snap.commanded_positions) == axis_count
 
             # Execute non-PVT positioning/index steps + every PVT table over Modbus TCP Protocol v1
             if plan is not None:
@@ -1986,46 +2026,54 @@ def run_smc600_pvt_bench_sil(
                 if plan.unwrapped_flute_c_deg:
                     c0_seed = float(plan.unwrapped_flute_c_deg[0])
                     if abs(c0_seed) > 1e-7:
-                        raw_cli.write_multiple_registers(0, [2, 1])
-                        disp_w: List[int] = []
-                        for v_d in (0.0, 0.0, 0.0, c0_seed):
-                            disp_w.extend(encode_holding_registers("HOLDING_FLOAT32_BE", v_d))
-                        raw_cli.write_multiple_registers(20, disp_w)
-                        prof_w: List[int] = []
-                        for v_p in (90.0, 0.08, 0.08, 30.0):
-                            prof_w.extend(encode_holding_registers("HOLDING_FLOAT32_BE", v_p))
-                        raw_cli.write_multiple_registers(30, prof_w)
-                        sq = _next_seq_val()
-                        raw_cli.write_multiple_registers(200, [sq])
+                        hmi_cli.send_start_async(
+                            Smc600HmiJobPayload(
+                                mode_reg0=2,
+                                dx=0.0,
+                                dy=0.0,
+                                dz=0.0,
+                                dc=c0_seed,
+                                feed=90.0,
+                                tacc_s=0.08,
+                                tdec_s=0.08,
+                                timeout_s=30.0,
+                            )
+                        )
                         p_bench.step_controller(20.0)
+                        ack_seed = hmi_cli.poll_ack()
+                        assert not hmi_cli.has_outstanding_request
+                        assert ack_seed.reg202_job_state == 2
                         executed_steps += 1
 
             from machine_sim.cam.smc600_pvt_post import AXIS_INDEX_MAP
 
-            for tbl in pvt_tables:
-                before_pos = _read_pos_all()
-                raw_cli.write_multiple_registers(0, [4, 1])
-                raw_cli.write_multiple_registers(
-                    20, encode_holding_registers("HOLDING_FLOAT32_BE", float(tbl.table_index))
-                )
+            for idx_t, tbl in enumerate(pvt_tables):
+                before_pos = list(hmi_cli.read_status().commanded_positions)
                 dur_t = max(0.02, float(tbl.time_s[-1]))
-                prof_w = []
-                for v_p in (max(0.1, float(tbl.peak_contact_speed_mm_s)), 0.08, 0.08, dur_t * 4.0 + 5.0):
-                    prof_w.extend(encode_holding_registers("HOLDING_FLOAT32_BE", v_p))
-                raw_cli.write_multiple_registers(30, prof_w)
-                sq = _next_seq_val()
-                raw_cli.write_multiple_registers(200, [sq])
+                sq = hmi_cli.send_pvt_table_async(
+                    int(tbl.table_index),
+                    feed=max(0.1, float(tbl.peak_contact_speed_mm_s)),
+                    tacc_s=0.08,
+                    tdec_s=0.08,
+                    timeout_s=dur_t * 4.0 + 5.0,
+                )
+                if idx_t == 0:
+                    try:
+                        hmi_cli.send_command_async(3)
+                    except RuntimeError:
+                        outstanding_guard_ok = True
 
                 # Step at midpoint & completion to exercise real cubic-Hermite evaluation
                 p_bench.step_controller(0.5 * dur_t)
-                r200 = raw_cli.read_holding_registers(200, 10)
-                assert (int(r200[1]) & 0xFFFF) == sq
+                mid_snap = hmi_cli.poll_ack()
+                assert mid_snap.reg201_ack_seq == sq
+                assert not hmi_cli.has_outstanding_request
                 p_bench.step_controller(0.6 * dur_t + 0.05)
-                r_done = raw_cli.read_holding_registers(200, 10)
-                assert (int(r_done[2]) & 0xFFFF) == 2
-                assert (int(r_done[3]) & 0xFFFF) == 0
+                done_snap = hmi_cli.read_status()
+                assert done_snap.reg202_job_state == 2
+                assert done_snap.reg203_app_result == 0
 
-                after_pos = _read_pos_all()
+                after_pos = list(done_snap.commanded_positions)
                 for ax_name in tbl.axes:
                     ai = AXIS_INDEX_MAP[ax_name]
                     exp_rel = float(tbl.positions[ax_name][-1]) - float(tbl.positions[ax_name][0])
@@ -2035,46 +2083,47 @@ def run_smc600_pvt_bench_sil(
                 executed_tables += 1
                 executed_steps += 1
 
-            terminal_pos = _read_pos_all()
+            terminal_pos = list(hmi_cli.read_status().commanded_positions)
 
             # Verify removed Command=4 rejected (1004) without zeroing IEEE50..58
-            raw_cli.write_multiple_registers(1, [4])
-            sq4 = _next_seq_val()
-            raw_cli.write_multiple_registers(200, [sq4])
+            sq4 = hmi_cli.send_command_async(4)
             p_bench.step_controller(0.01)
-            r_c4 = raw_cli.read_holding_registers(200, 4)
-            pos_after_c4 = _read_pos_all()
-            cmd4_ok = (int(r_c4[3]) & 0xFFFF) == 1004 and all(
+            snap_c4 = hmi_cli.poll_ack()
+            assert snap_c4.reg201_ack_seq == sq4
+            pos_after_c4 = list(snap_c4.commanded_positions)
+            cmd4_ok = snap_c4.reg203_app_result == 1004 and all(
                 abs(pos_after_c4[i] - terminal_pos[i]) < 1e-5 for i in range(axis_count)
             )
 
             # Verify stop command during active PVT preserves REG208 accepted start sequence
-            raw_cli.write_multiple_registers(0, [4, 1])
-            raw_cli.write_multiple_registers(
-                20, encode_holding_registers("HOLDING_FLOAT32_BE", 0.0)
+            sq_run = hmi_cli.send_pvt_table_async(
+                0,
+                feed=max(0.1, float(pvt_tables[0].peak_contact_speed_mm_s)),
+                tacc_s=0.08,
+                tdec_s=0.08,
+                timeout_s=30.0,
             )
-            sq_run = _next_seq_val()
-            raw_cli.write_multiple_registers(200, [sq_run])
             p_bench.step_controller(0.002)
-            raw_cli.write_multiple_registers(1, [3])
-            sq_stp = _next_seq_val()
-            raw_cli.write_multiple_registers(200, [sq_stp])
+            _ = hmi_cli.poll_ack()
+            sq_stp = hmi_cli.send_command_async(3)
             p_bench.step_controller(0.005)
-            r_stopping = raw_cli.read_holding_registers(200, 10)
+            snap_stopping = hmi_cli.poll_ack()
+            assert snap_stopping.reg201_ack_seq == sq_stp
             p_bench.step_controller(0.05)
-            r_stopped = raw_cli.read_holding_registers(200, 10)
+            snap_stopped = hmi_cli.read_status()
             stop_ok = (
-                (int(r_stopping[2]) & 0xFFFF) == 5
-                and (int(r_stopped[2]) & 0xFFFF) == 3
-                and (int(r_stopped[8]) & 0xFFFF) == sq_run
+                snap_stopping.reg202_job_state == 5
+                and snap_stopped.reg202_job_state == 3
+                and snap_stopped.reg208_accepted_start_seq == sq_run
             )
         finally:
-            raw_cli.close()
+            hmi_cli.close()
 
     p02_ok = (
         executed_tables == len(pvt_tables)
         and executed_tables > 0
         and max_pos_err <= 1e-4
+        and outstanding_guard_ok
         and cmd4_ok
         and stop_ok
     )

@@ -638,27 +638,131 @@ class TestM14BallNose5AxisSynthesizerAndSil:
                 machine_dir=m_dir_4ax,
             )
 
-        res_chamfer = synthesize_ballnose_5axis_cam(
-            manifest_4ax,
-            recipe_4ax,
-            wheel_recipe=wheel_12v9,
-            params=BallNoseCamParams(
-                cycle_mode="corner_chamfer",
-                chamfer_width_mm=0.75,
-                chamfer_angle_deg=45.0,
-                flute_length_mm=12.0,
-                rough_passes=0,
-                finish_passes=1,
-                spark_out_passes=0,
-                include_setter_probe=True,
-            ),
-            machine_dir=m_dir_4ax,
+        for cw, ca in ((0.75, 45.0), (1.20, 30.0)):
+            res_chamfer = synthesize_ballnose_5axis_cam(
+                manifest_4ax,
+                recipe_4ax,
+                wheel_recipe=wheel_12v9,
+                params=BallNoseCamParams(
+                    cycle_mode="corner_chamfer",
+                    chamfer_width_mm=cw,
+                    chamfer_angle_deg=ca,
+                    flute_length_mm=12.0,
+                    rough_passes=0,
+                    finish_passes=1,
+                    spark_out_passes=0,
+                    include_setter_probe=True,
+                ),
+                machine_dir=m_dir_4ax,
+            )
+            assert res_chamfer.certification_report.verdict == "PASS", (
+                res_chamfer.certification_report.failure_reasons
+            )
+            assert res_chamfer.certification_report.trajectory_safety.critical_crash_count == 0
+            assert res_chamfer.certification_report.subtractive_summary.is_watertight_stl is True
+
+            # Verify genuine 3D conical chamfer OD reduction at midpoint height vs cylindrical body
+            h_ch = cw * math.tan(math.radians(ca))
+            z_mid = 38.0 - 0.5 * h_ch
+            polys_mid = res_chamfer.plugin._stock.slice(z_mid).to_polygons()
+            mid_od = max(2.0 * float(np.max(np.hypot(pl[:, 0], pl[:, 1]))) for pl in polys_mid)
+            polys_body = res_chamfer.plugin._stock.slice(30.0).to_polygons()
+            body_od = max(2.0 * float(np.max(np.hypot(pl[:, 0], pl[:, 1]))) for pl in polys_body)
+            assert mid_od == pytest.approx(10.0 - cw, abs=0.08)
+            assert body_od == pytest.approx(10.0, abs=0.05)
+
+    def test_5axis_left_hand_helix_unequal_flutes_worn_wheels_and_extreme_toroids(self) -> None:
+        from machine_sim.cam.ballnose_5axis_synthesizer import (
+            BallNoseCamParams,
+            synthesize_ballnose_5axis_cam,
         )
-        assert res_chamfer.certification_report.verdict == "PASS", (
-            res_chamfer.certification_report.failure_reasons
+        from machine_sim.certification.workspace_catalog import GrinderToolRecipe
+
+        manifest, m_dir = self._load_machine("custom_5axis_xyzbc_grinder")
+        wheels = self._load_wheels()
+
+        # 1. Left-hand helix (-30 deg) + unequal 4 flutes + heavy 0.50 mm wheel wear on 11V9 & 12V9
+        lh_recipe = GrinderToolRecipe(
+            recipe_id="m14_lh_ball_d10_z4_unequal",
+            name="M14 LH -30 D10 Unequal 4F Ball-Nose",
+            diameter_mm=10.0,
+            flute_length_mm=14.0,
+            overall_length_mm=70.0,
+            shank_diameter_mm=10.0,
+            stickout_mm=38.0,
+            helix_angle_deg=-30.0,
+            num_flutes=4,
+            flute_c_angles_deg=[0.0, 85.0, 180.0, 265.0],
+            c0_datum_deg=358.0,
+            primary_clearance_deg=9.0,
+            secondary_clearance_deg=20.0,
+            primary_land_width_mm=0.80,
         )
-        assert res_chamfer.certification_report.trajectory_safety.critical_crash_count == 0
-        assert res_chamfer.certification_report.subtractive_summary.is_watertight_stl is True
+        for ws_key in ("11V9", "12V9"):
+            worn_w = wheels[ws_key].model_copy(update={"current_wear_mm": 0.50})
+            res_lh = synthesize_ballnose_5axis_cam(
+                manifest,
+                lh_recipe,
+                wheel_recipe=worn_w,
+                params=BallNoseCamParams(
+                    cycle_mode="ball_nose",
+                    flute_length_mm=14.0,
+                    rough_passes=0,
+                    finish_passes=1,
+                    spark_out_passes=0,
+                ),
+                machine_dir=m_dir,
+            )
+            cert_lh = res_lh.certification_report
+            assert cert_lh.verdict == "PASS", (ws_key, cert_lh.failure_reasons)
+            assert len(cert_lh.ball_nose_results) == 4
+            for bf in cert_lh.ball_nose_results:
+                assert bf.flute_pass is True
+                assert bf.nose_profile_max_dev_mm <= 0.08
+                assert bf.center_gouge_detected is False
+                assert bf.blend_gouge_detected is False
+
+        # 2. Small Toroidal Ø4 mm / R_corner = 0.5 mm & Large-corner Ø10 mm / R_corner = 4.0 mm (r_flat = 1.0 mm)
+        for d_val, r_c, stick_v, fl_len, land_v in (
+            (4.0, 0.5, 30.0, 12.0, 0.35),
+            (10.0, 4.0, 38.0, 16.0, 0.80),
+        ):
+            rec_tor = GrinderToolRecipe(
+                recipe_id=f"m14_tor_d{int(d_val)}_r{r_c}",
+                name=f"M14 Toroid D{d_val} R{r_c}",
+                diameter_mm=d_val,
+                flute_length_mm=fl_len,
+                overall_length_mm=50.0 if d_val == 4.0 else 70.0,
+                shank_diameter_mm=d_val,
+                stickout_mm=stick_v,
+                helix_angle_deg=30.0,
+                num_flutes=2,
+                flute_c_angles_deg=[0.0, 180.0],
+                c0_datum_deg=0.0,
+                primary_clearance_deg=9.0,
+                secondary_clearance_deg=20.0,
+                primary_land_width_mm=land_v,
+            )
+            res_tor = synthesize_ballnose_5axis_cam(
+                manifest,
+                rec_tor,
+                wheel_recipe=wheels["11V9"].model_copy(update={"current_wear_mm": 0.20}),
+                params=BallNoseCamParams(
+                    cycle_mode="corner_radius",
+                    corner_radius_mm=r_c,
+                    flute_length_mm=fl_len,
+                    rough_passes=0,
+                    finish_passes=1,
+                    spark_out_passes=0,
+                ),
+                machine_dir=m_dir,
+            )
+            cert_tor = res_tor.certification_report
+            assert cert_tor.verdict == "PASS", (d_val, r_c, cert_tor.failure_reasons)
+            assert cert_tor.targets.check_endface_metrology is True
+            assert len(cert_tor.flute_results) == 2
+            for bf in cert_tor.ball_nose_results:
+                assert bf.measured_nose_radius_mm == pytest.approx(r_c, abs=0.08)
 
 
 class TestM14Smc606PvtPostBenchSilAndFastApi:
@@ -765,6 +869,11 @@ class TestM14Smc606PvtPostBenchSilAndFastApi:
         assert "PvtAxisCount=5" in pvt_5ax.basic_source
         assert "SMCPvtMove(PvtAxisCount, PvtAxes(0))" in pvt_5ax.basic_source
         assert any(t.axes == ["X", "Y", "Z", "C", "B"] and t.axis_indices == [0, 1, 2, 3, 4] for t in pvt_5ax.pvt_tables)
+        assert pvt_5ax.kinematic_audit.naive_smcline_hypothesis_spread_ratio > 1.05
+        for tbl in pvt_5ax.pvt_tables:
+            avg_spd = tbl.contact_arc_length_mm / max(1e-6, tbl.time_s[-1])
+            assert tbl.peak_contact_speed_mm_s >= avg_spd - 1e-5
+            assert tbl.peak_contact_speed_mm_s <= 6.0 * avg_spd + 0.5
 
         # Loopback `127.0.0.1` Protocol v1 PVT Bench SIL on 5-axis `XYZ+B+C`
         with pytest.raises(PermissionError):
@@ -899,25 +1008,66 @@ class TestM14Smc606PvtPostBenchSilAndFastApi:
             assert r_art.status_code == 200, (kind, r_art.text)
             assert len(r_art.content) > 32
 
-        # 4. WebSocket `inspect_metrology` with `slice_mode="ball_meridional"`
+        # 4. WebSocket `inspect_metrology` (`slice_mode="ball_meridional"`) on actual ground Toroidal stock
         with client.websocket_connect("/ws/sim") as ws:
             _ = ws.receive_json()  # Initial Pose
             ws.send_json({"cmd": "select_machine", "machine_id": "custom_5axis_xyzbc_grinder"})
             _ = ws.receive_json()  # Machine Loaded
+
+            r_tor_ws = client.post(
+                "/api/machines/custom_5axis_xyzbc_grinder/cam/synthesize-ballnose-5axis",
+                json={
+                    "tool_recipe_id": "10mm_4flute_standard",
+                    "flute_c_angles_deg": [0.0, 180.0],
+                    "c0_datum_deg": 10.0,
+                    "cycle_mode": "corner_radius",
+                    "corner_radius_mm": 2.0,
+                    "rough_passes": 0,
+                    "finish_passes": 1,
+                    "spark_out_passes": 0,
+                    "include_ball_gash": True,
+                    "include_pvt_package": False,
+                    "sync_to_session": True,
+                    "allow_live_hardware": False,
+                },
+            )
+            assert r_tor_ws.status_code == 200, r_tor_ws.text
+            tor_data = r_tor_ws.json()
+            assert tor_data["verdict"] == "PASS", tor_data.get("failure_reasons")
+            slice_az = float(tor_data["ball_nose_results"][0]["slice_azimuth_deg"])
+
             ws.send_json(
                 {
                     "cmd": "inspect_metrology",
                     "query": {
                         "slice_mode": "ball_meridional",
                         "meridian_angle_deg": 45.0,
-                        "flute_angle_deg": 0.0,
+                        "flute_angle_deg": slice_az,
+                        "min_land_width_mm": 0.2,
                     },
                 }
             )
-            msg = ws.receive_json()
-            while msg.get("type") != "metrology_report":
-                msg = ws.receive_json()
-            assert msg["report"]["slice_mode"] == "ball_meridional"
-            assert "measured_nose_radius_mm" in msg["report"]
+            import json as _json
+
+            saw_binary_mesh = False
+            msg = None
+            for _ in range(16):
+                raw_ws = ws.receive()
+                if "bytes" in raw_ws and raw_ws["bytes"] is not None:
+                    assert raw_ws["bytes"][0] == 0x01
+                    saw_binary_mesh = True
+                    continue
+                if "text" in raw_ws and raw_ws["text"] is not None:
+                    cand = _json.loads(raw_ws["text"])
+                    if cand.get("type") == "metrology_report":
+                        msg = cand
+                        break
+            assert saw_binary_mesh is True
+            assert msg is not None
+            ws_rep = msg["report"]
+            assert ws_rep["slice_mode"] == "ball_meridional"
+            assert ws_rep["nose_kind"] == "corner_radius"
+            assert ws_rep["measured_nose_radius_mm"] == pytest.approx(2.0, abs=0.08)
+            assert ws_rep["undercut_detected"] is False
 
 

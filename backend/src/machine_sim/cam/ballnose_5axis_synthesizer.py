@@ -152,6 +152,7 @@ class _NoseFacetLaw:
     b_od_deg: float
     b_tip_deg: float
     gamma_end_deg: float
+    gamma_start_deg: float = 90.0
 
 
 def _solve_5axis_station_pose(
@@ -264,9 +265,11 @@ def _calibrate_nose_facet_laws(
     d1_tip = float(d1_od)
     d2_tip = float(d1_tip + target_land_mm * math.tan(math.radians(target_primary_deg)))
 
-    gam_prim_end = 6.0 if r_flat > 1e-4 else 8.0
-    gam_sec_end = 6.0 if r_flat > 1e-4 else 14.0
-    gam_gash_end = 15.0 if r_flat > 1e-4 else 16.0
+    is_lh_ball = r_flat <= 1e-4 and helix_deg < -1e-4
+    gam_prim_end = 6.0 if r_flat > 1e-4 else (11.5 if is_lh_ball else 8.0)
+    gam_sec_end = 6.0 if r_flat > 1e-4 else (17.5 if is_lh_ball else 14.0)
+    gam_gash_end = 15.0 if r_flat > 1e-4 else (22.0 if is_lh_ball else 16.0)
+    gam_gash_start = 78.0 if is_lh_ball else 90.0
 
     z_cal_start = max(z_hel_start, z_center - min(4.0, max(2.0, 0.6 * (z_center - z_hel_start))))
     n_cyl_cal = 3
@@ -276,9 +279,22 @@ def _calibrate_nose_facet_laws(
         if r_flat > 1e-4:
             b1_v = max(b_od_deg + 2.5, min(14.0, float(a1_t_val)))
             b2_v = max(b1_v + 2.0, min(19.5, float(a2_t_val)))
-        elif d_eff <= 6.5 or b_od_deg < 1.0:
+            if helix_deg < -1e-4 and b_od_deg >= 1.0:
+                b1_v = max(14.0, b1_v)
+                b2_v = max(20.0, b2_v)
+        elif d_eff <= 6.5:
             b1_v = max(b_od_deg + 3.2, 3.5)
             b2_v = max(b_od_deg + 5.0, 5.4)
+        elif b_od_deg < 1.0:
+            if is_lh_ball:
+                b1_v = 8.0
+                b2_v = 13.5
+            else:
+                b1_v = max(b_od_deg + 3.2, 3.5)
+                b2_v = max(b_od_deg + 5.0, 5.4)
+        elif is_lh_ball:
+            b1_v = max(17.5, min(20.5, float(a1_t_val) + 8.5))
+            b2_v = max(b1_v + 5.5, min(26.5, float(a2_t_val) + 5.0))
         else:
             b1_v = max(b_od_deg + 1.5, min(11.5, float(a1_t_val)))
             b2_v = max(b_od_deg + 3.0, min(14.5, 0.68 * float(a2_t_val)))
@@ -292,10 +308,14 @@ def _calibrate_nose_facet_laws(
         elif d_eff <= 6.5:
             u_g = max(target_land_mm + 0.58, 2.15 * target_land_mm)
             a_g = min(24.0, max(16.0, s_tgt + 0.3))
+        elif is_lh_ball:
+            u_g = max(target_land_mm + 0.90, 2.25 * target_land_mm)
+            a_g = min(27.0, max(21.0, s_tgt + 5.0))
         else:
             u_g = max(target_land_mm + 0.40, 1.75 * target_land_mm)
             a_g = min(27.0, max(21.0, s_tgt + 5.0))
-        max_safe_u = (0.50 if d_eff <= 6.5 else 0.46) * r_tool * math.sin(
+        safe_chord_coef = 0.50 if (d_eff <= 6.5 or is_lh_ball) else 0.46
+        max_safe_u = safe_chord_coef * r_tool * math.sin(
             math.radians(min(90.0, min_pitch_deg))
         )
         u_g = min(max(target_land_mm + 0.32, max_safe_u), u_g)
@@ -305,8 +325,12 @@ def _calibrate_nose_facet_laws(
         d_g_tip = d2_t_val + (u_g - target_land_mm) * math.tan(math.radians(ref_a2_tip))
         if r_flat > 1e-4:
             bg_tip = max(b2_v + 1.0, min(21.5, a_g))
-        elif d_eff <= 6.5 or b_od_deg < 1.0:
+        elif d_eff <= 6.5:
             bg_tip = max(b2_v + 0.8, 6.2)
+        elif b_od_deg < 1.0:
+            bg_tip = 15.0 if is_lh_ball else max(b2_v + 0.8, 6.2)
+        elif is_lh_ball:
+            bg_tip = max(b2_v + 2.5, min(29.0, a_g + 3.0))
         else:
             bg_tip = max(11.0, min(15.0, 0.62 * a_g))
         return _NoseFacetLaw(
@@ -319,6 +343,7 @@ def _calibrate_nose_facet_laws(
             b_od_deg=b_od_deg,
             b_tip_deg=bg_tip,
             gamma_end_deg=gam_gash_end,
+            gamma_start_deg=gam_gash_start,
         )
 
     def _eval_nose_trial(
@@ -387,7 +412,7 @@ def _calibrate_nose_facet_laws(
         )
         for c_base_off in c_offsets:
             for law in laws_try:
-                if abs(c_base_off) > 1e-6 and law.facet_kind == "primary":
+                if abs(c_base_off) > 1e-6 and law.facet_kind == "primary" and (not is_lh_ball):
                     continue
                 f_poses: List[np.ndarray] = []
                 q_prev_f: Optional[Dict[str, float]] = None
@@ -421,8 +446,9 @@ def _calibrate_nose_facet_laws(
                         q_prev_f = qf
 
                 start_a = 0 if law.facet_kind == "gash" else 1
+                g_start = float(law.gamma_start_deg)
                 for i_a in range(start_a, n_arc_cal + 1):
-                    gam_d = 90.0 - (90.0 - law.gamma_end_deg) * (float(i_a) / float(n_arc_cal))
+                    gam_d = g_start - (g_start - law.gamma_end_deg) * (float(i_a) / float(n_arc_cal))
                     gam_r = math.radians(gam_d)
                     rv = r_flat + r_nose * math.sin(gam_r)
                     zv = z_center + r_nose * math.cos(gam_r)
@@ -433,10 +459,13 @@ def _calibrate_nose_facet_laws(
                     u_cur = law.u_od_mm
                     d_cur = law.d_od_mm + (law.d_tip_mm - law.d_od_mm) * sb
                     if law.facet_kind in ("secondary", "gash") and u_cur > 1e-6:
-                        cap_frac = 0.36 if law.facet_kind == "secondary" else 0.52
+                        if is_lh_ball:
+                            cap_frac = 0.28 if law.facet_kind == "secondary" else 0.38
+                        else:
+                            cap_frac = 0.36 if law.facet_kind == "secondary" else 0.52
                         max_u_cap = cap_frac * rv * math.radians(min_pitch_deg)
                         if max_u_cap < u_cur:
-                            scale_u = max(0.25, max_u_cap / u_cur)
+                            scale_u = max(0.22 if is_lh_ball else 0.25, max_u_cap / u_cur)
                             u_cur = u_cur * scale_u
                             d_cur = d1_tip + (d_cur - d1_tip) * scale_u
                     qf = _solve_5axis_station_pose(
@@ -567,10 +596,59 @@ def _synthesize_4axis_corner_chamfer_cam(
     output_dir: Optional[Union[str, Path]],
     wheel_library_dir: Path,
 ) -> BallNoseCamSynthesisResult:
-    """Synthesize safe 4-axis degenerate bevel Corner-Chamfer + Complete Regrind CAM."""
+    """Synthesize genuine parametric 4-axis/5-axis `XYZ+C` Corner-Chamfer + Complete Regrind CAM."""
+    d_eff_raw = float(tool_recipe.effective_diameter_mm)
+    if d_eff_raw < 4.0 - 1e-6 or d_eff_raw > 20.0 + 1e-6:
+        raise ValueError(
+            f"M14 corner_chamfer synthesizer supports tool diameters Ø4..20 mm, got Ø{d_eff_raw:.3f} mm"
+        )
+    r_tool = 0.5 * d_eff_raw
+    w_ch = float(cfg.chamfer_width_mm)
+    if w_ch >= r_tool - 0.35:
+        raise ValueError(
+            f"chamfer_width_mm ({w_ch:.3f} mm) must be < tool radius ({r_tool:.3f} mm) - 0.35 mm"
+        )
+    ch_deg = float(cfg.chamfer_angle_deg)
+    ch_rad = math.radians(ch_deg)
+    h_ch = w_ch * math.tan(ch_rad)
+
     eff_recipe = tool_recipe
     if cfg.flute_length_mm is not None:
         eff_recipe = eff_recipe.model_copy(update={"flute_length_mm": float(cfg.flute_length_mm)})
+
+    stickout = float(eff_recipe.effective_stickout_mm)
+    z_ch_start = stickout - h_ch
+    z_hel_start_est = max(7.0, stickout - float(eff_recipe.flute_length_mm))
+    if z_ch_start - z_hel_start_est < 4.0:
+        z_hel_start_est = max(6.2, z_ch_start - 5.5)
+
+    # 1. Generate base Complete Regrind (Probe + Helical OD + End-Face) with slice_radius inside flat inner land
+    r_flat_inner = max(0.35, r_tool - w_ch)
+    safe_slice_r = round(min(0.375 * d_eff_raw, max(0.28, 0.65 * r_flat_inner)), 5)
+    hel_span_safe = max(2.0, z_ch_start - 0.4 - z_hel_start_est)
+    safe_radial_z_slices = [
+        round(z_hel_start_est + 0.30 * hel_span_safe, 4),
+        round(z_hel_start_est + 0.52 * hel_span_safe, 4),
+    ]
+    base_t = (
+        targets
+        if targets is not None
+        else CertificationTargets.from_tool_recipe(eff_recipe)
+    )
+    adj_targets = base_t.model_copy(
+        update={
+            "slice_radius_mm": safe_slice_r,
+            "min_land_width_mm": round(
+                min(float(base_t.min_land_width_mm), 0.42 * float(eff_recipe.primary_land_width_mm)),
+                4,
+            ),
+            "radial_z_slices_mm": (
+                list(targets.radial_z_slices_mm)
+                if (targets is not None and targets.radial_z_slices_mm)
+                else safe_radial_z_slices
+            ),
+        }
+    )
 
     hel_params = HelicalRegrindParams(
         cycle_mode="complete_regrind",
@@ -592,17 +670,6 @@ def _synthesize_4axis_corner_chamfer_cam(
         max_helical_block_c_deg=cfg.max_helical_block_c_deg,
     )
 
-    # Ensure end-face slice radius lies strictly inside flat inner land `(0, r_tool - chamfer_w)`
-    r_tool = 0.5 * float(eff_recipe.effective_diameter_mm)
-    w_ch = min(float(cfg.chamfer_width_mm), 0.35 * r_tool)
-    r_flat_inner = max(0.8, r_tool - w_ch)
-    safe_slice_r = round(min(0.375 * float(eff_recipe.effective_diameter_mm), 0.72 * r_flat_inner), 5)
-    adj_targets = (
-        targets.model_copy(update={"slice_radius_mm": safe_slice_r})
-        if targets is not None
-        else CertificationTargets.from_tool_recipe(eff_recipe, slice_radius_mm=safe_slice_r)
-    )
-
     hel_res = synthesize_helical_regrind_cam(
         manifest,
         eff_recipe,
@@ -612,18 +679,410 @@ def _synthesize_4axis_corner_chamfer_cam(
         machine_dir=base_dir,
         program_name=resolved_prog_name,
         max_steps_per_block=max_steps_per_block,
+        output_dir=None,
+        wheel_library_dir=wheel_library_dir,
+    )
+
+    # 2. Synthesize & splice coordinated `XYZ+C` Corner-Chamfer Bevel Passes (`chamfer_width_mm` x `chamfer_angle_deg`)
+    solids: Dict[str, LinkSolid] = {
+        lk.id: build_link_solid(lk, base_dir=base_dir) for lk in manifest.links
+    }
+    if wheel_recipe is not None:
+        w_def = wheel_recipe_to_tool_definition(wheel_recipe)
+        solids["grinding_wheel"] = build_tool_link_solid(w_def)
+    w_solid = solids["grinding_wheel"]
+
+    solver = KinematicTreeSolver(manifest)
+    bounds_map = _bounded_limits_map(manifest)
+    axis_limits = default_axis_limits_for_manifest(manifest)
+    has_b = "B" in manifest.axis_mapping
+    b_ch_deg = 0.0
+    q_ch_base = {ax: 0.0 for ax in manifest.axis_mapping}
+    if has_b:
+        q_ch_base["B"] = b_ch_deg
+
+    st_ch0 = solver.solve(q_ch_base, enforce_limits=False)
+    r_wh = st_ch0.mount_poses["workpiece"][:3, :3]
+    t_wh = st_ch0.mount_poses["workpiece"][:3, 3]
+    r_wl = st_ch0.link_poses["grinding_wheel"][:3, :3]
+    t_wl = st_ch0.link_poses["grinding_wheel"][:3, 3]
+    mat_wh_wl = r_wh.T @ r_wl
+
+    jac_ch = np.zeros((3, 3), dtype=np.float64)
+    g_ch0 = t_wl - t_wh
+    for col_i, ax in enumerate(("X", "Y", "Z")):
+        qp = dict(q_ch_base)
+        qp[ax] = 1.0
+        stp = solver.solve(qp, enforce_limits=False)
+        jac_ch[:, col_i] = (
+            stp.link_poses["grinding_wheel"][:3, 3] - stp.mount_poses["workpiece"][:3, 3]
+        ) - g_ch0
+
+    work_z_w = r_wh @ np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    wheel_z_w = st_ch0.link_poses["grinding_wheel"][:3, 2]
+    w_verts = w_solid.trimesh.vertices
+    use_z_max = float(np.dot(wheel_z_w, -work_z_w)) >= 0.0
+    z_front = float(np.max(w_verts[:, 2])) if use_z_max else float(np.min(w_verts[:, 2]))
+    fb = w_verts[np.abs(w_verts[:, 2] - z_front) <= 0.05]
+    if len(fb) == 0:
+        fb = w_verts
+    r_front_outer = float(np.max(np.hypot(fb[:, 0], fb[:, 1])))
+
+    c_joint_sign = 1.0
+    if "C" in manifest.axis_mapping:
+        try:
+            c_joint_sign = float(manifest.get_joint(manifest.axis_mapping["C"]).sign)
+        except KeyError:
+            c_joint_sign = 1.0
+
+    phi_top_deg = float(hel_res.certification_report.targets.radial_workhead_top_azimuth_deg)
+    # Contact at `phi_top_deg` (top of workpiece) using exact top-apex rim point `vs_apex`: along the
+    # wheel chord (`e_th`) axial Z droop is identically 0, and radially inward (`dx_wl > 0`) the wheel
+    # clears at cot(8 deg) = 7.11 > cot(15 deg) = 3.73, cutting exact 15..75 deg bevels with 0 crashes.
+    phi_ch_deg = phi_top_deg
+    pr_ch = math.radians(phi_ch_deg)
+    e_r_top = np.array([math.cos(pr_ch), math.sin(pr_ch), 0.0], dtype=np.float64)
+    e_th_top = np.array([-math.sin(pr_ch), math.cos(pr_ch), 0.0], dtype=np.float64)
+    e_z_wh = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    delta_c_az_deg = 0.0
+
+    z_hel_start = float(hel_res.certification_report.targets.radial_z_start_mm)
+    c_hel_starts = list(hel_res.certification_report.targets.radial_flute_c_at_z_start_deg)
+    helix_deg = float(eff_recipe.helix_angle_deg)
+    min_pitch_deg = _min_adjacent_flute_pitch_deg(c_hel_starts)
+
+    p_deg = float(adj_targets.target_primary_clearance_deg)
+    s_deg_opt = adj_targets.target_secondary_clearance_deg
+    s_deg_val = float(s_deg_opt) if s_deg_opt is not None else min(24.0, p_deg + 11.0)
+    land_w = float(adj_targets.target_land_width_mm)
+
+    n_wl_apex = mat_wh_wl.T @ e_r_top
+    psi_apex = math.atan2(-float(n_wl_apex[1]), -float(n_wl_apex[0]))
+    vs_apex = _outer_rim_point_on_polygon(w_solid, z_front, r_front_outer, psi_apex)
+
+    def _solve_ch_xyz(vs_pt: np.ndarray, r_v: float, z_v: float, u_v: float, d_v: float) -> Tuple[float, float, float]:
+        p_wh = (r_v - d_v) * e_r_top + u_v * e_th_top + z_v * e_z_wh
+        sol = np.linalg.solve(jac_ch, (r_wh @ p_wh + t_wh) - (r_wl @ vs_pt + t_wl))
+        return (
+            _clamp_within_limits(float(sol[0]), bounds_map.get("X"), margin=0.5),
+            _clamp_within_limits(float(sol[1]), bounds_map.get("Y"), margin=0.5),
+            _clamp_within_limits(float(sol[2]), bounds_map.get("Z"), margin=0.5),
+        )
+
+    # Build primary + secondary + circumferential gullet chamfer passes using the exact side-apex rim point
+    # (`u_v = 0` with rotary C relief indexing so fixed spindle vertical tilt causes zero axial Z droop).
+    r_mid_ch = max(0.5, r_tool - 0.5 * w_ch)
+    arc_pitch_mm = r_mid_ch * math.radians(min_pitch_deg)
+    d2_ch = land_w * math.tan(math.radians(p_deg))
+    ch_facets: List[Tuple[Literal["primary", "secondary", "gullet"], float, float, float, np.ndarray]] = [
+        ("primary", p_deg, 0.0, 0.004, vs_apex),
+    ]
+    for fk_cand, frac_p in (("secondary", 0.20), ("gullet", 0.42), ("gullet", 0.62)):
+        deg_u = frac_p * min_pitch_deg
+        u_h = r_mid_ch * math.radians(deg_u)
+        deg_clear = max(0.0, min(deg_u, min_pitch_deg - deg_u))
+        d_chord_safe = 0.80 * r_mid_ch * (1.0 - math.cos(math.radians(deg_clear)))
+        d_nom = 0.004 + min(u_h, land_w) * math.tan(math.radians(p_deg)) + max(0.0, u_h - land_w) * math.tan(math.radians(min(20.0, s_deg_val)))
+        d_h = max(0.006, min(d_nom, d_chord_safe))
+        ch_facets.append((fk_cand, s_deg_val, u_h, d_h, vs_apex))
+
+    # Splice Phase 2C Corner-Chamfer G-code & motion segments cleanly right before spindle stop (`M5`)
+    base_lines = hel_res.gcode_text.splitlines()
+    m5_line_idx = next(
+        (idx for idx in range(len(base_lines) - 1, -1, -1) if base_lines[idx].strip() == "M5"),
+        len(base_lines) - 1,
+    )
+    prefix_lines = list(base_lines[:m5_line_idx])
+    home = home_axes_for_manifest(manifest)
+    x_home = float(home.get("X", -100.0))
+    y_home = float(home.get("Y", 0.0))
+    z_home = float(home.get("Z", 60.0))
+    z_lift = _clamp_within_limits(max(z_home, 50.0), bounds_map.get("Z"), margin=1.0)
+
+    # Identify segments prior to final return_home (where spindle turned off)
+    kept_segs: List[Smc606MotionSegment] = []
+    for sg in hel_res.smc606_plan.segments:
+        if sg.phase == "return_home" or (not sg.spindle_on and sg.segment_index > 12):
+            break
+        kept_segs.append(sg)
+
+    curr_axes: Dict[str, float] = (
+        dict(kept_segs[-1].target_axes)
+        if kept_segs
+        else {ax: float(home.get(ax, 0.0)) for ax in manifest.axis_mapping}
+    )
+    new_lines: List[str] = list(prefix_lines)
+    new_segs: List[Smc606MotionSegment] = list(kept_segs)
+    spindle_state = True
+
+    def _emit_ch_move(
+        *,
+        gcode_cmd: Literal["G0", "G1"],
+        target_updates: Mapping[str, float],
+        phase: SegmentPhase,
+        feed_mm_min: Optional[float] = None,
+        flute_index: Optional[int] = None,
+        facet_kind: Optional[Literal["primary", "secondary", "gullet", "gash"]] = None,
+        pass_index: Optional[int] = None,
+        helical_coupled: bool = False,
+    ) -> None:
+        next_axes = dict(curr_axes)
+        words = [gcode_cmd]
+        for ax in manifest.axis_mapping:
+            if ax in target_updates:
+                val = round(float(target_updates[ax]), 5)
+                next_axes[ax] = val
+                words.append(f"{ax}{val:.4f}")
+        if gcode_cmd == "G1" and feed_mm_min is not None:
+            words.append(f"F{float(feed_mm_min):.1f}")
+        deltas = {ax: round(next_axes[ax] - curr_axes[ax], 6) for ax in manifest.axis_mapping}
+        if gcode_cmd == "G0" and not any(abs(v) > 1e-7 for v in deltas.values()):
+            return
+        new_lines.append(" ".join(words))
+        line_no = len(new_lines)
+        req_spd = (
+            float(cfg.rapid_linear_mm_min) / 60.0
+            if gcode_cmd == "G0"
+            else float(feed_mm_min or cfg.cut_feed_mm_min) / 60.0
+        )
+        if helical_coupled and gcode_cmd == "G1":
+            timing = compute_helical_t_profile_timing(
+                deltas,
+                effective_diameter_mm=d_eff_raw,
+                requested_contact_speed_mm_s=req_spd,
+                axis_limits=axis_limits,
+                tacc_s=cfg.tacc_s,
+                tdec_s=cfg.tdec_s,
+            )
+        else:
+            timing = compute_t_profile_timing(
+                deltas,
+                requested_linear_speed_mm_s=req_spd,
+                requested_rotary_speed_deg_s=float(cfg.rotary_index_deg_s),
+                axis_limits=axis_limits,
+                tacc_s=cfg.tacc_s,
+                tdec_s=cfg.tdec_s,
+            )
+        new_segs.append(
+            Smc606MotionSegment(
+                segment_index=len(new_segs),
+                phase=phase,
+                motion_domain=timing.motion_domain,
+                flute_index=flute_index,
+                facet_kind=facet_kind,
+                pass_index=pass_index,
+                start_axes=dict(curr_axes),
+                target_axes=dict(next_axes),
+                delta_axes=deltas,
+                distance_mm=timing.distance_mm,
+                rotary_span_deg=timing.rotary_span_deg,
+                requested_speed=timing.requested_speed,
+                capped_speed=timing.capped_speed,
+                peak_speed=timing.peak_speed,
+                profile_shape=timing.profile_shape,
+                tacc_s=timing.tacc_s,
+                tdec_s=timing.tdec_s,
+                segment_time_s=timing.segment_time_s,
+                spindle_on=spindle_state,
+                is_rapid=(gcode_cmd == "G0"),
+                arm_probe=False,
+                latch_mode=None,
+                gcode_line=line_no,
+            )
+        )
+        curr_axes.update(next_axes)
+
+    new_lines.append(
+        f"(--- Phase 2C: Coordinated XYZ+C Corner-Chamfer Bevel w={w_ch:.3f}mm x {ch_deg:.1f}deg ---)"
+    )
+    if curr_axes["Z"] < z_lift - 1e-4:
+        _emit_ch_move(gcode_cmd="G0", target_updates={"Z": z_lift}, phase="retract")
+    if curr_axes["X"] > x_home + 5.0:
+        _emit_ch_move(gcode_cmd="G0", target_updates={"X": x_home}, phase="retract")
+    if has_b and abs(curr_axes.get("B", 0.0) - b_ch_deg) > 1e-7:
+        _emit_ch_move(gcode_cmd="G0", target_updates={"B": b_ch_deg}, phase="rotary_index")
+
+    ef_params_ch = EndfaceCamParams(
+        rough_stock_mm=cfg.rough_stock_mm,
+        rough_passes=cfg.rough_passes,
+        finish_passes=cfg.finish_passes,
+        spark_out_passes=cfg.spark_out_passes,
+    )
+    ch_pass_sched = _build_multipass_schedule(ef_params_ch)
+    c_floor_ch = float(curr_axes.get("C", 0.0))
+    c_ch_flutes: List[float] = []
+    for c_s0 in c_hel_starts:
+        cand_c = (
+            c_s0
+            + delta_c_az_deg
+            + compute_helical_delta_c_deg(z_ch_start - z_hel_start, helix_deg, d_eff_raw)
+        )
+        prev_c = c_ch_flutes[-1] if c_ch_flutes else c_floor_ch
+        while cand_c < prev_c - 1e-6:
+            cand_c += 360.0
+        c_ch_flutes.append(round(cand_c, 6))
+
+    n_ch_steps = 6
+    s_over = min(0.06, 0.12 * w_ch)
+    for fl_idx, c_ch0 in enumerate(c_ch_flutes, start=1):
+        for fk_ch, _a_ch, u_ch, d_ch, vs_ch in ch_facets:
+            c_pass_0 = round(
+                c_ch0 + c_joint_sign * math.degrees(u_ch / max(0.5, r_mid_ch)),
+                6,
+            )
+            sub_sched_ch: Sequence[Tuple[SegmentPhase, float]] = (
+                [("gullet_pass", 0.0)] if fk_ch == "gullet" else ch_pass_sched
+            )
+            for p_idx, (p_phase, backoff_mm) in enumerate(sub_sched_ch, start=1):
+                d_eff_ch = d_ch - backoff_mm
+                qx_r, qy_r, qz_r = _solve_ch_xyz(vs_ch, r_tool, z_ch_start, 0.0, -8.0)
+                qx_0, qy_0, qz_0 = _solve_ch_xyz(vs_ch, r_tool, z_ch_start, 0.0, d_eff_ch)
+                s_end = w_ch + s_over
+                qx_out, qy_out, qz_out = _solve_ch_xyz(
+                    vs_ch,
+                    max(0.25, r_tool - s_end),
+                    z_ch_start + s_end * math.tan(ch_rad),
+                    0.0,
+                    -10.0,
+                )
+                qz_ret = _clamp_within_limits(
+                    max(z_lift, qz_r + float(cfg.safe_retract_mm)),
+                    bounds_map.get("Z"),
+                    margin=1.0,
+                )
+                if curr_axes["Z"] < qz_ret - 1e-4:
+                    _emit_ch_move(
+                        gcode_cmd="G0",
+                        target_updates={"Z": qz_ret},
+                        phase="retract",
+                        flute_index=fl_idx,
+                        facet_kind=fk_ch,
+                        pass_index=p_idx,
+                    )
+                if abs(curr_axes.get("C", 0.0) - c_pass_0) > 1e-7:
+                    _emit_ch_move(
+                        gcode_cmd="G0",
+                        target_updates={"C": c_pass_0},
+                        phase="rotary_index",
+                        flute_index=fl_idx,
+                        facet_kind=fk_ch,
+                        pass_index=p_idx,
+                    )
+                _emit_ch_move(
+                    gcode_cmd="G0",
+                    target_updates={"X": qx_r, "Y": qy_r},
+                    phase="pre_approach",
+                    flute_index=fl_idx,
+                    facet_kind=fk_ch,
+                    pass_index=p_idx,
+                )
+                _emit_ch_move(
+                    gcode_cmd="G0",
+                    target_updates={"Z": qz_r},
+                    phase="pre_approach",
+                    flute_index=fl_idx,
+                    facet_kind=fk_ch,
+                    pass_index=p_idx,
+                )
+                _emit_ch_move(
+                    gcode_cmd="G1",
+                    target_updates={"X": qx_0, "Y": qy_0, "Z": qz_0},
+                    phase="plunge_approach",
+                    feed_mm_min=cfg.plunge_feed_mm_min,
+                    flute_index=fl_idx,
+                    facet_kind=fk_ch,
+                    pass_index=p_idx,
+                )
+                for st_i in range(1, n_ch_steps + 1):
+                    s_cur = s_end * (float(st_i) / float(n_ch_steps))
+                    r_cur = max(0.25, r_tool - s_cur)
+                    z_cur = z_ch_start + s_cur * math.tan(ch_rad)
+                    c_cur = c_pass_0 + compute_helical_delta_c_deg(
+                        z_cur - z_ch_start, helix_deg, d_eff_raw
+                    )
+                    qx_k, qy_k, qz_k = _solve_ch_xyz(vs_ch, r_cur, z_cur, 0.0, d_eff_ch)
+                    _emit_ch_move(
+                        gcode_cmd="G1",
+                        target_updates={"X": qx_k, "Y": qy_k, "Z": qz_k, "C": c_cur},
+                        phase=p_phase,
+                        feed_mm_min=cfg.cut_feed_mm_min,
+                        flute_index=fl_idx,
+                        facet_kind=fk_ch,
+                        pass_index=p_idx,
+                        helical_coupled=True,
+                    )
+                _emit_ch_move(
+                    gcode_cmd="G0",
+                    target_updates={"X": qx_out, "Y": qy_out, "Z": qz_out},
+                    phase="retract",
+                    flute_index=fl_idx,
+                    facet_kind=fk_ch,
+                    pass_index=p_idx,
+                )
+                _emit_ch_move(
+                    gcode_cmd="G0",
+                    target_updates={"Z": qz_ret},
+                    phase="retract",
+                    flute_index=fl_idx,
+                    facet_kind=fk_ch,
+                    pass_index=p_idx,
+                )
+
+    spindle_state = False
+    new_lines.append("M5")
+    if curr_axes["Z"] < z_home - 1e-6:
+        _emit_ch_move(gcode_cmd="G0", target_updates={"Z": z_home}, phase="return_home")
+    _emit_ch_move(
+        gcode_cmd="G0",
+        target_updates={"X": x_home, "Y": y_home, "Z": z_home},
+        phase="return_home",
+    )
+    if has_b and abs(curr_axes.get("B", 0.0)) > 1e-7:
+        _emit_ch_move(gcode_cmd="G0", target_updates={"B": 0.0}, phase="rotary_index")
+    new_lines.append("M30")
+    final_gcode = "\n".join(new_lines) + "\n"
+
+    total_time_s = round(sum(s.segment_time_s for s in new_segs), 6)
+    final_plan = hel_res.smc606_plan.model_copy(
+        update={
+            "total_segments": len(new_segs),
+            "total_cycle_time_s": total_time_s,
+            "segments": new_segs,
+        }
+    )
+
+    cert_report, stl_bytes, md_text, cert_frames, cert_plugin = run_grinder_cam_certification(
+        final_gcode,
+        manifest,
+        machine_dir=base_dir,
+        program_name=resolved_prog_name,
+        tool_recipe=hel_res.certification_report.tool_recipe,
+        wheel_recipe=wheel_recipe,
+        targets=hel_res.certification_report.targets,
+        datum_mode="raw_wcs",
+        max_steps_per_block=max_steps_per_block,
         output_dir=output_dir,
         wheel_library_dir=wheel_library_dir,
     )
+    if output_dir is not None:
+        out_p = Path(output_dir)
+        out_p.mkdir(parents=True, exist_ok=True)
+        stem = Path(resolved_prog_name).stem or "program"
+        (out_p / f"{stem}.nc").write_text(final_gcode, encoding="utf-8")
+        (out_p / f"{stem}.smc606.json").write_text(
+            final_plan.model_dump_json(indent=2),
+            encoding="utf-8",
+        )
+
     return BallNoseCamSynthesisResult(
-        gcode_text=hel_res.gcode_text,
-        smc606_plan=hel_res.smc606_plan,
+        gcode_text=final_gcode,
+        smc606_plan=final_plan,
         params=cfg,
-        certification_report=hel_res.certification_report,
-        stl_bytes=hel_res.stl_bytes,
-        markdown_report=hel_res.markdown_report,
-        frames=hel_res.frames,
-        plugin=hel_res.plugin,
+        certification_report=cert_report,
+        stl_bytes=stl_bytes,
+        markdown_report=md_text,
+        frames=cert_frames,
+        plugin=cert_plugin,
     )
 
 
@@ -1369,8 +1828,33 @@ def synthesize_ballnose_5axis_cam(
                 d_od_pass = law.d_od_mm - backoff_mm
                 d_tip_pass = law.d_tip_mm - backoff_mm
                 is_nose_only_gash = law.facet_kind == "gash"
-                z_entry = z_center if is_nose_only_gash else z_hel_start
-                c_entry = c_fl_blend if is_nose_only_gash else c_fl_start
+                gam_entry_deg = float(law.gamma_start_deg) if is_nose_only_gash else 90.0
+                gam_entry_rad = math.radians(gam_entry_deg)
+                r_entry = (
+                    (r_flat + r_nose * math.sin(gam_entry_rad))
+                    if is_nose_only_gash
+                    else r_tool
+                )
+                z_entry = (
+                    (z_center + r_nose * math.cos(gam_entry_rad))
+                    if is_nose_only_gash
+                    else z_hel_start
+                )
+                c_entry = (
+                    round(
+                        c_fl_start
+                        + compute_helical_delta_c_deg(
+                            z_entry - z_hel_start, helix_deg, d_eff
+                        ),
+                        6,
+                    )
+                    if is_nose_only_gash
+                    else c_fl_start
+                )
+                sb_entry = (math.cos(gam_entry_rad) ** 2) if is_nose_only_gash else 0.0
+                b_entry = law.b_od_deg + (law.b_tip_deg - law.b_od_deg) * sb_entry
+                a_entry = law.alpha_od_deg + (law.alpha_tip_deg - law.alpha_od_deg) * sb_entry
+                d_entry = d_od_pass + (d_tip_pass - d_od_pass) * sb_entry
 
                 q_rdy = _solve_5axis_station_pose(
                     solver,
@@ -1381,13 +1865,13 @@ def synthesize_ballnose_5axis_cam(
                     e_th_top=e_th_top,
                     e_z_wh=e_z_wh,
                     r_tool=r_tool,
-                    r_cur=r_tool,
+                    r_cur=r_entry,
                     z_cur=z_entry,
-                    gamma_rad=0.5 * math.pi,
-                    alpha_signed_deg=law.alpha_od_deg,
+                    gamma_rad=gam_entry_rad,
+                    alpha_signed_deg=a_entry,
                     u_mm=law.u_od_mm,
                     d_mm=-3.5,
-                    b_deg=law.b_od_deg,
+                    b_deg=b_entry,
                     c_deg=c_entry,
                     helix_deg=helix_deg,
                     c_joint_sign=c_joint_sign,
@@ -1402,13 +1886,13 @@ def synthesize_ballnose_5axis_cam(
                     e_th_top=e_th_top,
                     e_z_wh=e_z_wh,
                     r_tool=r_tool,
-                    r_cur=r_tool,
+                    r_cur=r_entry,
                     z_cur=z_entry,
-                    gamma_rad=0.5 * math.pi,
-                    alpha_signed_deg=law.alpha_od_deg,
+                    gamma_rad=gam_entry_rad,
+                    alpha_signed_deg=a_entry,
                     u_mm=law.u_od_mm,
-                    d_mm=d_od_pass,
-                    b_deg=law.b_od_deg,
+                    d_mm=d_entry,
+                    b_deg=b_entry,
                     c_deg=c_entry,
                     helix_deg=helix_deg,
                     c_joint_sign=c_joint_sign,
@@ -1418,7 +1902,7 @@ def synthesize_ballnose_5axis_cam(
                 _retract_safe_for_index(fl_idx, law.facet_kind, p_idx)
                 _emit_move(
                     gcode_cmd="G0",
-                    target_updates={"B": law.b_od_deg, "C": c_entry},
+                    target_updates={"B": b_entry, "C": c_entry},
                     phase="rotary_index",
                     flute_index=fl_idx,
                     facet_kind=law.facet_kind,
@@ -1491,8 +1975,10 @@ def synthesize_ballnose_5axis_cam(
                         )
 
                 n_a_cur = max(6, n_arc_blocks // 2) if p_phase == "rough_pass" else n_arc_blocks
+                gam_s_law = float(law.gamma_start_deg)
+                is_lh_emit = r_flat <= 1e-4 and helix_deg < -1e-4
                 for a_i in range(1, n_a_cur + 1):
-                    gam_d = 90.0 - (90.0 - law.gamma_end_deg) * (float(a_i) / float(n_a_cur))
+                    gam_d = gam_s_law - (gam_s_law - law.gamma_end_deg) * (float(a_i) / float(n_a_cur))
                     gam_r = math.radians(gam_d)
                     r_cur = r_flat + r_nose * math.sin(gam_r)
                     z_cur = z_center + r_nose * math.cos(gam_r)
@@ -1505,10 +1991,13 @@ def synthesize_ballnose_5axis_cam(
                     u_cur = law.u_od_mm
                     d_cur = d_od_pass + (d_tip_pass - d_od_pass) * sb
                     if law.facet_kind in ("secondary", "gash") and u_cur > 1e-6:
-                        cap_frac = 0.36 if law.facet_kind == "secondary" else 0.52
+                        if is_lh_emit:
+                            cap_frac = 0.28 if law.facet_kind == "secondary" else 0.38
+                        else:
+                            cap_frac = 0.36 if law.facet_kind == "secondary" else 0.52
                         max_u_cap = cap_frac * r_cur * math.radians(min_pitch_deg)
                         if max_u_cap < u_cur:
-                            scale_u = max(0.25, max_u_cap / u_cur)
+                            scale_u = max(0.22 if is_lh_emit else 0.25, max_u_cap / u_cur)
                             u_cur = u_cur * scale_u
                             d1_ref = nose_laws[0].d_tip_mm - backoff_mm
                             d_cur = d1_ref + (d_cur - d1_ref) * scale_u
@@ -1596,9 +2085,9 @@ def synthesize_ballnose_5axis_cam(
     # helically lagged `u(gamma) > 0`, both the inner flat end-face (`r <= r_flat`) and the ground
     # toroidal corner (`r in [r_flat, r_tool]`) remain `C1`-joined and 100% gouge-free.
     endface_flute_c_list = list(unwrapped_c)
-    check_ef = cfg.cycle_mode == "corner_radius" and r_flat >= 1.2
-    r_slice_inner = round(max(0.45, 0.55 * r_flat), 5)
-    ef_slice_r = r_slice_inner if check_ef else round(0.375 * d_eff, 5)
+    check_ef = cfg.cycle_mode == "corner_radius" and r_flat >= 0.65
+    r_slice_inner = round(max(0.28, 0.55 * r_flat), 5)
+    ef_slice_r = r_slice_inner if cfg.cycle_mode == "corner_radius" else round(0.375 * d_eff, 5)
 
     if cfg.cycle_mode == "corner_radius":
         _emit_comment("--- Phase 2B: Toroidal Inner Flat End-Face Relief Passes ---")

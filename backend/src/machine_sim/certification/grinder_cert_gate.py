@@ -1010,6 +1010,14 @@ def evaluate_ball_nose_for_plugin(
         gaps_b.append(360.0 - rems_b[-1] + rems_b[0])
         min_pitch_deg = max(25.0, min(gaps_b))
 
+    plugin.set_workpiece_metrology_context(
+        nose_radius_mm=tgt_r_nose,
+        helix_angle_deg=helix_deg,
+        z_ref_mm=z_blend,
+        c_joint_sign=c_joint_sign,
+        pitch_span_deg=min_pitch_deg,
+    )
+
     results: List[BallNoseFluteCertificationResult] = []
     for idx_f, c_bl in enumerate(c_blend_list, start=1):
         phi_blend_deg = round((phi_top - c_joint_sign * c_bl) % 360.0, 5)

@@ -237,6 +237,8 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
   const [cutFeedInput, setCutFeedInput] = useState<string>("240");
   const [helixAngleInput, setHelixAngleInput] = useState<string>("35.0");
   const [cornerRadiusInput, setCornerRadiusInput] = useState<string>("1.5");
+  const [chamferWidthInput, setChamferWidthInput] = useState<string>("0.75");
+  const [chamferAngleInput, setChamferAngleInput] = useState<string>("45.0");
   const [camSynthesisMode, setCamSynthesisMode] =
     useState<CamSynthesisMode>("endface_m11");
   const [latestSmc600Pkg, setLatestSmc600Pkg] = useState<{
@@ -836,6 +838,8 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
       ? normalizeBallNoseSynthesisInputs({
           cycleModeRaw: camSynthesisMode,
           cornerRadiusRaw: cornerRadiusInput,
+          chamferWidthRaw: chamferWidthInput,
+          chamferAngleRaw: chamferAngleInput,
           roughPassesRaw: roughPassesInput,
           finishPassesRaw: finishPassesInput,
           cutFeedRaw: cutFeedInput,
@@ -881,6 +885,12 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
                 : null,
             cycle_mode: ballTech.cycle_mode,
             corner_radius_mm: ballTech.corner_radius_mm,
+            ...(typeof ballTech.chamfer_width_mm === "number"
+              ? { chamfer_width_mm: ballTech.chamfer_width_mm }
+              : {}),
+            ...(typeof ballTech.chamfer_angle_deg === "number"
+              ? { chamfer_angle_deg: ballTech.chamfer_angle_deg }
+              : {}),
             include_ball_gash: ballTech.include_ball_gash,
             include_pvt_package: true,
           }
@@ -945,6 +955,8 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
   }, [
     c0DatumInput,
     camSynthesisMode,
+    chamferAngleInput,
+    chamferWidthInput,
     cornerRadiusInput,
     cutFeedInput,
     finishPassesInput,
@@ -1706,6 +1718,61 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
                         style={COMPACT_INPUT_STYLE}
                       />
                     </label>
+                  )}
+
+                  {camSynthesisMode === "corner_chamfer" && (
+                    <div
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns: "1fr 1fr",
+                        gap: 6,
+                      }}
+                    >
+                      <label
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 2,
+                          fontSize: 10,
+                          color: "#94a3b8",
+                        }}
+                      >
+                        <span>Chamfer Width (0.15–3.5 mm)</span>
+                        <input
+                          type="number"
+                          step="0.05"
+                          min="0.15"
+                          max="3.5"
+                          aria-label="Chamfer Width mm"
+                          value={chamferWidthInput}
+                          disabled={busy || certifying || synthesizing}
+                          onChange={(e) => setChamferWidthInput(e.target.value)}
+                          style={COMPACT_INPUT_STYLE}
+                        />
+                      </label>
+                      <label
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 2,
+                          fontSize: 10,
+                          color: "#94a3b8",
+                        }}
+                      >
+                        <span>Chamfer Angle (15–75°)</span>
+                        <input
+                          type="number"
+                          step="1"
+                          min="15"
+                          max="75"
+                          aria-label="Chamfer Angle deg"
+                          value={chamferAngleInput}
+                          disabled={busy || certifying || synthesizing}
+                          onChange={(e) => setChamferAngleInput(e.target.value)}
+                          style={COMPACT_INPUT_STYLE}
+                        />
+                      </label>
+                    </div>
                   )}
 
                   <div

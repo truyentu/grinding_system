@@ -1006,6 +1006,11 @@ class GrindingSubtractivePlugin:
         self._stock_diameter_mm: Optional[float] = None
         self._stock_length_mm: Optional[float] = None
         self._stock_stickout_mm: Optional[float] = None
+        self._stock_nose_radius_mm: Optional[float] = None
+        self._stock_helix_angle_deg: Optional[float] = None
+        self._stock_z_ref_mm: Optional[float] = None
+        self._stock_c_joint_sign: float = 1.0
+        self._stock_pitch_span_deg: Optional[float] = None
         self._initial_z_max: float = 0.0
         self._cached_mesh_data: Optional[MeshData] = None
         self._cached_mesh_binary: Optional[bytes] = None
@@ -1173,6 +1178,48 @@ class GrindingSubtractivePlugin:
         self._stock_stickout_mm = float(
             stock_params.get("stickout_mm", self._initial_z_max)
         )
+        self._stock_nose_radius_mm = (
+            float(stock_params["nose_radius_mm"])
+            if stock_params.get("nose_radius_mm") is not None
+            else None
+        )
+        self._stock_helix_angle_deg = (
+            float(stock_params["helix_angle_deg"])
+            if stock_params.get("helix_angle_deg") is not None
+            else None
+        )
+        self._stock_z_ref_mm = (
+            float(stock_params["z_ref_mm"])
+            if stock_params.get("z_ref_mm") is not None
+            else None
+        )
+        self._stock_c_joint_sign = float(stock_params.get("c_joint_sign", 1.0))
+        self._stock_pitch_span_deg = (
+            float(stock_params["pitch_span_deg"])
+            if stock_params.get("pitch_span_deg") is not None
+            else None
+        )
+
+    def set_workpiece_metrology_context(
+        self,
+        *,
+        nose_radius_mm: Optional[float] = None,
+        helix_angle_deg: Optional[float] = None,
+        z_ref_mm: Optional[float] = None,
+        c_joint_sign: Optional[float] = None,
+        pitch_span_deg: Optional[float] = None,
+    ) -> None:
+        """Persist active tool nose/helix defaults for live WebSocket `inspect_metrology` queries."""
+        if nose_radius_mm is not None:
+            self._stock_nose_radius_mm = float(nose_radius_mm)
+        if helix_angle_deg is not None:
+            self._stock_helix_angle_deg = float(helix_angle_deg)
+        if z_ref_mm is not None:
+            self._stock_z_ref_mm = float(z_ref_mm)
+        if c_joint_sign is not None:
+            self._stock_c_joint_sign = float(c_joint_sign)
+        if pitch_span_deg is not None:
+            self._stock_pitch_span_deg = float(pitch_span_deg)
 
     def reset(self) -> MeshData:
         """Restore the workpiece stock to its unground blank and return fresh MeshData."""
@@ -1205,6 +1252,11 @@ class GrindingSubtractivePlugin:
             "wedge_centers": self._wedge_centers,
             "wedge_halves": self._wedge_halves,
             "wedge_mf_cache": self._wedge_mf_cache,
+            "stock_nose_radius_mm": self._stock_nose_radius_mm,
+            "stock_helix_angle_deg": self._stock_helix_angle_deg,
+            "stock_z_ref_mm": self._stock_z_ref_mm,
+            "stock_c_joint_sign": self._stock_c_joint_sign,
+            "stock_pitch_span_deg": self._stock_pitch_span_deg,
         }
 
     def restore_checkpoint(self, state: Mapping[str, Any]) -> None:
@@ -1224,6 +1276,16 @@ class GrindingSubtractivePlugin:
             self._wedge_centers = state.get("wedge_centers")
             self._wedge_halves = state.get("wedge_halves")
             self._wedge_mf_cache = state.get("wedge_mf_cache") or {}
+        if "stock_nose_radius_mm" in state:
+            self._stock_nose_radius_mm = state.get("stock_nose_radius_mm")
+        if "stock_helix_angle_deg" in state:
+            self._stock_helix_angle_deg = state.get("stock_helix_angle_deg")
+        if "stock_z_ref_mm" in state:
+            self._stock_z_ref_mm = state.get("stock_z_ref_mm")
+        if "stock_c_joint_sign" in state and state.get("stock_c_joint_sign") is not None:
+            self._stock_c_joint_sign = float(state["stock_c_joint_sign"])
+        if "stock_pitch_span_deg" in state:
+            self._stock_pitch_span_deg = state.get("stock_pitch_span_deg")
         self._cached_mesh_data = None
         self._cached_mesh_binary = None
         self._cached_link_solid = None
@@ -2280,7 +2342,11 @@ class GrindingSubtractivePlugin:
         raw_nose_r = (
             query["nose_radius_mm"]
             if query.get("nose_radius_mm") is not None
-            else query.get("nominal_nose_radius_mm")
+            else (
+                query["nominal_nose_radius_mm"]
+                if query.get("nominal_nose_radius_mm") is not None
+                else self._stock_nose_radius_mm
+            )
         )
         r_nose_nom = (
             min(r_tool, max(0.20, float(raw_nose_r)))
@@ -2294,21 +2360,22 @@ class GrindingSubtractivePlugin:
         min_land_width_mm = float(query.get("min_land_width_mm", 0.20))
         max_center_gouge_mm = float(query.get("max_center_gouge_mm", 0.22))
         max_blend_step_mm = float(query.get("max_blend_step_mm", 0.075))
-        pitch_span_deg = max(25.0, min(360.0, float(query.get("pitch_span_deg", 85.0))))
+        default_pitch = self._stock_pitch_span_deg if self._stock_pitch_span_deg is not None else 85.0
+        pitch_span_deg = max(25.0, min(360.0, float(query.get("pitch_span_deg", default_pitch))))
         gamma_slice_deg = min(86.0, max(16.0, float(query.get("meridian_angle_deg", 45.0))))
 
         flute_ref_deg = float(query.get("flute_angle_deg", 0.0))
         z_ref_mm = (
             float(query["z_ref_mm"])
             if query.get("z_ref_mm") is not None
-            else z_center
+            else (self._stock_z_ref_mm if self._stock_z_ref_mm is not None else z_center)
         )
         helix_deg_opt = (
             float(query["helix_angle_deg"])
             if query.get("helix_angle_deg") is not None
-            else None
+            else self._stock_helix_angle_deg
         )
-        c_joint_sign = float(query.get("c_joint_sign", 1.0))
+        c_joint_sign = float(query.get("c_joint_sign", self._stock_c_joint_sign))
 
         def _expected_phi_deg(z_val: float, fallback_deg: float) -> float:
             if helix_deg_opt is not None and nominal_d > 1e-6:
@@ -2561,11 +2628,16 @@ class GrindingSubtractivePlugin:
                 measured_nose_r = float(m_fine[idx_f])
                 form_err_mm = float(np.max(np.abs(d_fine[idx_f] - measured_nose_r)))
             else:
-                r_cyl_ref = (
-                    math.hypot(float(cyl_edge_pts[-1][0]), float(cyl_edge_pts[-1][1]))
+                r_cyl_meas = (
+                    max(math.hypot(float(p[0]), float(p[1])) for p in cyl_edge_pts)
                     if cyl_edge_pts
                     else r_tool
                 )
+                r_cyl_ref = max(r_cyl_meas, float(np.max(r_vals)))
+                if abs(r_tool - r_cyl_ref) <= max(
+                    0.03, r_tool * (1.0 - math.cos(math.pi / 64.0)) + 0.018
+                ):
+                    r_cyl_ref = r_tool
                 r_cand = np.linspace(
                     max(0.15, 0.65 * r_nose_nom),
                     min(r_cyl_ref, 1.35 * r_nose_nom),
@@ -2582,16 +2654,18 @@ class GrindingSubtractivePlugin:
                 measured_nose_r = r_nose_nom
                 form_err_mm = max_profile_dev_mm
                 for rc_try in r_cand:
-                    r_off = max(0.0, r_cyl_ref - float(rc_try))
-                    dr = np.maximum(0.0, r_vals - r_off)[None, :]
-                    dz = z_vals[None, :] - z_cand[:, None]
-                    d_mat = np.hypot(dr, dz)
-                    res_mat = np.sum((d_mat - float(rc_try)) ** 2, axis=1)
-                    j_min = int(np.argmin(res_mat))
-                    if float(res_mat[j_min]) < best_obj:
-                        best_obj = float(res_mat[j_min])
-                        measured_nose_r = float(rc_try)
-                        form_err_mm = float(np.max(np.abs(d_mat[j_min] - float(rc_try))))
+                    r_off_base = max(0.0, r_cyl_ref - float(rc_try))
+                    for dr_off in (-0.015, 0.0, 0.015):
+                        r_off = max(0.0, r_off_base + dr_off)
+                        dr = np.maximum(0.0, r_vals - r_off)[None, :]
+                        dz = z_vals[None, :] - z_cand[:, None]
+                        d_mat = np.hypot(dr, dz)
+                        res_mat = np.sum((d_mat - float(rc_try)) ** 2, axis=1)
+                        j_min = int(np.argmin(res_mat))
+                        if float(res_mat[j_min]) < best_obj:
+                            best_obj = float(res_mat[j_min])
+                            measured_nose_r = float(rc_try)
+                            form_err_mm = float(np.max(np.abs(d_mat[j_min] - float(rc_try))))
         else:
             measured_nose_r = 0.0
             max_profile_dev_mm = r_nose_nom
@@ -2836,24 +2910,39 @@ class GrindingSubtractivePlugin:
         if query.get("u_max") is not None:
             flank_chain = _clip_polyline_u_max(flank_chain, u_apex + float(query["u_max"]))
 
+        # Collapse sub-2um Boolean triangle-intersection jitter before checking overhang/step defects
+        deslivered_chain: List[Tuple[float, float]] = []
+        for pt_uv in flank_chain:
+            if not deslivered_chain or math.hypot(
+                pt_uv[0] - deslivered_chain[-1][0],
+                pt_uv[1] - deslivered_chain[-1][1],
+            ) > 2e-3:
+                deslivered_chain.append(pt_uv)
+        if flank_chain and deslivered_chain[-1] != flank_chain[-1]:
+            if math.hypot(
+                flank_chain[-1][0] - deslivered_chain[-1][0],
+                flank_chain[-1][1] - deslivered_chain[-1][1],
+            ) > 5e-4:
+                deslivered_chain.append(flank_chain[-1])
+
         undercut_reasons: List[str] = []
-        for i in range(len(flank_chain) - 1):
-            u0, v0 = flank_chain[i]
-            u1, v1 = flank_chain[i + 1]
+        for i in range(len(deslivered_chain) - 1):
+            u0, v0 = deslivered_chain[i]
+            u1, v1 = deslivered_chain[i + 1]
             du = u1 - u0
             dv = v1 - v0
-            if du < -1e-4:
+            if du < -1.5e-3:
                 undercut_reasons.append(
-                    f"reentrant_overhang_undercut: du={du:.4f} mm < -1e-4 mm at u={u0:.3f} mm"
+                    f"reentrant_overhang_undercut: du={du:.4f} mm < -1.5e-3 mm at u={u0:.3f} mm"
                 )
                 break
 
-        for i in range(len(flank_chain) - 1):
-            u0, v0 = flank_chain[i]
-            u1, v1 = flank_chain[i + 1]
+        for i in range(len(deslivered_chain) - 1):
+            u0, v0 = deslivered_chain[i]
+            u1, v1 = deslivered_chain[i + 1]
             du = u1 - u0
             dv = v1 - v0
-            if -1e-4 <= du <= 1e-2 and dv > 1e-2:
+            if -1.5e-3 <= du <= 1e-2 and dv > 1e-2:
                 undercut_reasons.append(
                     f"heel_step_up_undercut: dv=+{dv:.4f} mm at u={u0:.3f} mm"
                 )

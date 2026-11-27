@@ -1605,6 +1605,8 @@ export interface HelicalRegrindParamsDTO extends EndfaceCamParamsDTO {
 export interface BallNoseCamParamsDTO extends EndfaceCamParamsDTO {
   cycle_mode: BallNoseCycleMode;
   corner_radius_mm: number | null;
+  chamfer_width_mm?: number;
+  chamfer_angle_deg?: number;
   include_ball_gash: boolean;
   helix_angle_deg?: number | null;
 }
@@ -1665,6 +1667,8 @@ export interface GrinderCamSynthesizeRequestDTO {
   wheel_wear_mm?: number | null;
   cycle_mode?: HelicalCycleMode | BallNoseCycleMode;
   corner_radius_mm?: number | null;
+  chamfer_width_mm?: number;
+  chamfer_angle_deg?: number;
   include_ball_gash?: boolean;
   include_end_gash?: boolean;
   include_gullet_pass?: boolean;

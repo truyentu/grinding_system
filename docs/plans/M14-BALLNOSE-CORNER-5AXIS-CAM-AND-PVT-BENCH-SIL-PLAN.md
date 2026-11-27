@@ -16,7 +16,7 @@
     - **Corner-Radius / Toroidal (`corner_radius`):** `Ø4–20 mm` with `R_corner = 0.5..4.0 mm` (`R_corner < D_eff / 2`), Complete Regrind joining Flat End-Face (`r: 0..R_flat`) -> Toroidal Corner Arc (`R_corner`) -> Peripheral Helical OD (`XYZ+C`).
   - `mr_ae20_4axis_grinder` (4-axis without `B` axis):
     - Explicit `ValueError` rejection when full 5-axis `ball_nose` or `corner_radius` spherical/toroidal interpolation is requested on a machine lacking axis `B`.
-    - Safe 4-axis degenerate **`corner_chamfer`** mode (`45°` bevel chamfer joining flat end-face to helical OD) verified collision-free.
+    - Safe 4-axis degenerate **`corner_chamfer`** mode (`chamfer_width_mm × chamfer_angle_deg` parametric `XYZ+C` bevel chamfer joining flat end-face to helical OD) verified collision-free.
   - Supports radial wear compensation on workspace `1A1`, `11V9`, `12V9` wheels, multi-pass `Rough -> Finish -> Spark-Out`, and `LTC0_TOOL_SETTER` (`IN20`, `single_shot_in20`) probing.
 - **Exact `C1`-Continuous 3D Cutting Edge & 5-Axis Contact Law:**
   - Constant-lead unwrapped `C` law `C_k(σ) = C_{k,0} + (360° * tan(β) / (π * D_eff)) * (z(σ) - z_hel_start)` preserves strictly monotonic unwrapped `C` (never wrapping `+358° -> -2°`), matches the cylindrical helix derivative identically at `z = z_center` (`blend gouge = 0`), and remains smooth and bounded as `r -> 0` (flat end-face / ball apex).

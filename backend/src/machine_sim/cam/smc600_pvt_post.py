@@ -414,8 +414,8 @@ def _build_pvt_table_for_swept_5axis_stroke(
         dt = t1 - t0
         if dt <= 1e-12:
             continue
-        for s_i in range(9):
-            tau = dt * (float(s_i) / 8.0)
+        for s_i in range(25):
+            tau = dt * (float(s_i) / 24.0)
             for ax in axes_order:
                 lim = axis_limits.get(ax)
                 if lim is None:
@@ -437,9 +437,27 @@ def _build_pvt_table_for_swept_5axis_stroke(
         }
 
     total_arc_mm = sum(float(sg.distance_mm) for sg in stroke_segs)
-    peak_c_speed = max(
-        [float(sg.peak_speed) for sg in stroke_segs] + [total_arc_mm / max(1e-6, knot_t[-1])]
-    )
+    d_eff_safe = max(0.1, float(effective_diameter_mm))
+    rot_rad_scale = math.pi * d_eff_safe / 360.0
+    peak_c_speed = total_arc_mm / max(1e-6, knot_t[-1])
+    for i in range(n_k - 1):
+        t0, t1 = knot_t[i], knot_t[i + 1]
+        dt = t1 - t0
+        if dt <= 1e-12:
+            continue
+        for s_i in range(25):
+            tau = dt * (float(s_i) / 24.0)
+            sq = 0.0
+            for ax in axes_order:
+                _, vv, _ = _eval_cubic_hermite(
+                    t0, t1, pos_raw[ax][i], pos_raw[ax][i + 1], vel_raw[ax][i], vel_raw[ax][i + 1], tau
+                )
+                if ax in ("X", "Y", "Z"):
+                    sq += vv * vv
+                elif ax in ("B", "C"):
+                    v_arc = vv * rot_rad_scale
+                    sq += v_arc * v_arc
+            peak_c_speed = max(peak_c_speed, math.sqrt(sq))
 
     return Smc600PvtKnotTable(
         table_index=table_index,
@@ -505,9 +523,10 @@ def verify_pvt_table_kinematics(
         dy_tot = float(tbl.positions.get("Y", [0.0, 0.0])[-1] - tbl.positions.get("Y", [0.0, 0.0])[0])
         dz_tot = float(tbl.positions.get("Z", [0.0, 0.0])[-1] - tbl.positions.get("Z", [0.0, 0.0])[0])
         dc_tot = float(tbl.positions.get("C", [0.0, 0.0])[-1] - tbl.positions.get("C", [0.0, 0.0])[0])
+        db_tot = float(tbl.positions.get("B", [0.0, 0.0])[-1] - tbl.positions.get("B", [0.0, 0.0])[0])
         l_xyz = math.sqrt(dx_tot * dx_tot + dy_tot * dy_tot + dz_tot * dz_tot)
-        l_joint = math.sqrt(l_xyz * l_xyz + dc_tot * dc_tot)
-        if l_xyz > 1e-6 and abs(dc_tot) > 1e-6:
+        l_joint = math.sqrt(l_xyz * l_xyz + dc_tot * dc_tot + db_tot * db_tot)
+        if l_xyz > 1e-6 and (abs(dc_tot) > 1e-6 or abs(db_tot) > 1e-6):
             max_naive_spread_ratio = max(max_naive_spread_ratio, l_joint / l_xyz)
 
         # Under explicit per-axis `SMCPvtTableUnit(Axis, Count, Time, Pos, Vel)`, each axis executes
