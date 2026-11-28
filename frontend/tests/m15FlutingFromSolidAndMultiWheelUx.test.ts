@@ -89,8 +89,26 @@ test("normalizeFlutingFromSolidInputs clamps radial rake [-5, +18] deg, core tap
   assert.equal(mw.core_diameter_start_mm, 5.8);
   assert.equal(mw.core_diameter_end_mm, 6.4);
   assert.equal(mw.corner_radius_mm, 1.5);
+  assert.equal(mw.chamfer_width_mm, undefined);
   assert.equal(mw.relief_wheel_recipe_id, "11V9_Cup_Diamond_100x8_D220");
   assert.equal(mw.helix_angle_deg, 35);
+
+  const mwChamfer = normalizeFlutingFromSolidInputs({
+    cycleModeRaw: "complete_tool_multiwheel",
+    endGeometryModeRaw: "corner_chamfer",
+    targetRadialRakeRaw: "18.0",
+    coreTaperDegRaw: "0.5",
+    chamferWidthRaw: "0.55",
+    chamferAngleRaw: "45",
+    roughPassesRaw: "1",
+    finishPassesRaw: "1",
+    cutFeedRaw: "220",
+  });
+  assert.equal(mwChamfer.end_geometry_mode, "corner_chamfer");
+  assert.equal(mwChamfer.target_radial_rake_deg, 18.0);
+  assert.equal(mwChamfer.corner_radius_mm, null);
+  assert.equal(mwChamfer.chamfer_width_mm, 0.55);
+  assert.equal(mwChamfer.chamfer_angle_deg, 45);
 
   const clampedLow = normalizeFlutingFromSolidInputs({
     cycleModeRaw: "fluting_from_solid",
@@ -207,6 +225,7 @@ test("fluteGulletResultToMetrologyReport maps radial rake, core Ø / web %, gull
       ...flute,
       open_core_defect: true,
       rake_hook_overcut: true,
+      adjacent_flank_gouged: true,
       overcut_detected: true,
       overcut_reasons: ["open_core_web_too_thin", "excessive_rake_hook_angle"],
       flute_pass: false,
@@ -215,6 +234,7 @@ test("fluteGulletResultToMetrologyReport maps radial rake, core Ø / web %, gull
   );
   assert.equal(defectRep.open_core_defect, true);
   assert.equal(defectRep.rake_hook_overcut, true);
+  assert.equal(defectRep.adjacent_flank_gouged, true);
   assert.equal(defectRep.undercut_detected, true);
   assert.deepEqual(defectRep.undercut_reasons, [
     "open_core_web_too_thin",

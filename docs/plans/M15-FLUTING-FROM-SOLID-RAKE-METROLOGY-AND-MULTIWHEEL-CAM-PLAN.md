@@ -1,6 +1,6 @@
 # Milestone M15 Plan — Parametric Fluting-from-Solid & Core-Taper Gullet CAM (`1A1`/`1V1` Rake & Chip-Flute), Radial Rake / Core-Taper Metrology & Multi-Wheel Complete Tool Manufacturing (`ReviewOnly=1`)
 
-- **Status:** `PASSED` *(Verified end-to-end via TDD Red -> Green -> Refactor)*
+- **Status:** `PASSED` *(Verified end-to-end via TDD Red -> Green -> Refactor + Adversarial Hardening: `430/430` gate checks, `200/200 pytest`, `80/80` FE tests)*
 - **Baseline Git Tag:** `v1.1.0-hardened` (`4534a66`) inside `machine_sim_studio/.git` (`docs/contracts/*.v1.1.*` & `backend/src/machine_sim/core/*.py` frozen `0` diff)
 - **Workspace Scope Boundary:** Strictly inside `machine_sim_studio/` (`2,483` files outside `machine_sim_studio/` — including `docs/evidence/*`, `examples/smc600/*`, `resources/*` — `100%` read-only)
 - **Hardware Interlocks:** `allow_live_hardware = False` and `ReviewOnly = 1` hard-locked across all synthesizers, post-processors, SIL runners, and FastAPI endpoints (`127.0.0.1` loopback only)

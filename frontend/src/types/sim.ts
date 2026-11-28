@@ -824,6 +824,7 @@ export interface MetrologyReportDTO {
   total_chip_space_area_mm2?: number | null;
   open_core_defect?: boolean;
   rake_hook_overcut?: boolean;
+  adjacent_flank_gouged?: boolean;
   rake_profile_2d?: Vec2[];
   od_primary_clearance_deg?: number | null;
   od_secondary_clearance_deg?: number | null;
@@ -1416,6 +1417,7 @@ export interface RadialFluteSliceResultDTO {
   gullet_area_pass?: boolean;
   open_core_defect?: boolean;
   rake_hook_overcut?: boolean;
+  adjacent_flank_gouged?: boolean;
   rake_profile_2d?: Vec2[];
   measured_od_primary_deg: number | null;
   od_primary_error_deg: number | null;

@@ -201,6 +201,7 @@ class Smc600HmiJobPayload(BaseModel):
     dy: float = 0.0
     dz: float = 0.0
     dc: float = 0.0
+    db: float = 0.0
     feed: float = 10.0
     tacc_s: float = 0.1
     tdec_s: float = 0.1
@@ -652,8 +653,11 @@ class Smc600HmiModbusClient:
         mode_word = encode_holding_registers("HOLDING_INT16", payload.mode_reg0)[0]
         self._client.write_multiple_registers(0, [mode_word, 1])
 
+        disp_vals: List[float] = [payload.dx, payload.dy, payload.dz, payload.dc]
+        if self.axis_count >= 5:
+            disp_vals.append(payload.db)
         disp_regs: List[int] = []
-        for v in (payload.dx, payload.dy, payload.dz, payload.dc):
+        for v in disp_vals:
             disp_regs.extend(encode_holding_registers("HOLDING_FLOAT32_BE", v))
         self._client.write_multiple_registers(20, disp_regs)
 
@@ -1873,6 +1877,33 @@ class Smc600PvtLoopbackBenchHarness:
                                 self._axis_done[ai] = 0 if ai < cnt else 1
                             self._job_state = 1
                             self._write_u16(208, req_seq)
+                    elif job_mode == 5:
+                        # StepKind=5 safe multi-wheel swap station barrier:
+                        # requires all axes idle/done, safe retracted Z, and B==0 on 5-axis
+                        z_retracted_ok = self._positions[2] >= 45.0
+                        b_retracted_ok = (
+                            True if self.axis_count < 5 else abs(self._positions[4]) <= 1e-3
+                        )
+                        if (
+                            not all(d == 1 for d in self._axis_done)
+                            or not z_retracted_ok
+                            or not b_retracted_ok
+                            or not (0.0 < job_timeout <= 3600.0)
+                        ):
+                            app_result = 1002
+                        else:
+                            self._active_mode = 5
+                            self._active_pvt_idx = -1
+                            self._move_origin = list(self._positions)
+                            self._move_delta = [0.0] * self.axis_count
+                            self._move_duration_s = 0.02
+                            self._move_elapsed_s = 0.0
+                            self._move_timeout_s = job_timeout
+                            self._move_tdec_s = max(0.01, job_tdec)
+                            self._stop_reasons = [0] * self.axis_count
+                            self._axis_done = [0] * self.axis_count
+                            self._job_state = 1
+                            self._write_u16(208, req_seq)
                     else:
                         app_result = 1002
             elif cmd in (2, 3):
@@ -1999,6 +2030,7 @@ def run_smc600_pvt_bench_sil(
     # --- P02: Loopback 127.0.0.1 Protocol v1 Execution of All 4/5-Axis PVT Tables ---
     executed_tables = 0
     executed_steps = 0
+    executed_tool_changes = 0
     terminal_pos: List[float] = [0.0] * axis_count
     max_pos_err = 0.0
     cmd4_ok = False
@@ -2050,7 +2082,76 @@ def run_smc600_pvt_bench_sil(
 
             from machine_sim.cam.smc600_pvt_post import AXIS_INDEX_MAP
 
+            prev_tbl_pkt: Optional[str] = None
             for idx_t, tbl in enumerate(pvt_tables):
+                cur_tbl_pkt = (tbl.active_pocket or "").strip().upper() or None
+                if (
+                    prev_tbl_pkt is not None
+                    and cur_tbl_pkt is not None
+                    and cur_tbl_pkt != prev_tbl_pkt
+                ):
+                    pre_tc_pos = list(hmi_cli.read_status().commanded_positions)
+                    # 1. Return rotary B to 0.0 deg if needed on 5-axis
+                    if axis_count >= 5 and abs(pre_tc_pos[4]) > 1e-4:
+                        sq_b0 = hmi_cli.send_start_async(
+                            Smc600HmiJobPayload(
+                                mode_reg0=3,
+                                db=-pre_tc_pos[4],
+                                feed=90.0,
+                                tacc_s=0.08,
+                                tdec_s=0.08,
+                                timeout_s=30.0,
+                            )
+                        )
+                        p_bench.step_controller(5.0)
+                        ack_b0 = hmi_cli.poll_ack()
+                        assert ack_b0.reg201_ack_seq == sq_b0
+                        assert ack_b0.reg202_job_state == 2
+                        assert ack_b0.reg203_app_result == 0
+                        executed_steps += 1
+                        pre_tc_pos = list(ack_b0.commanded_positions)
+
+                    # 2. Retract Z to safe wheel-change station (`Z >= 60.0 mm`)
+                    dz_swap = max(0.0, 60.0 - pre_tc_pos[2])
+                    if dz_swap > 1e-4:
+                        sq_z = hmi_cli.send_start_async(
+                            Smc600HmiJobPayload(
+                                mode_reg0=1,
+                                dz=dz_swap,
+                                feed=40.0,
+                                tacc_s=0.08,
+                                tdec_s=0.08,
+                                timeout_s=30.0,
+                            )
+                        )
+                        p_bench.step_controller(5.0)
+                        ack_z = hmi_cli.poll_ack()
+                        assert ack_z.reg201_ack_seq == sq_z
+                        assert ack_z.reg202_job_state == 2
+                        assert ack_z.reg203_app_result == 0
+                        executed_steps += 1
+
+                    # 3. Execute StepKind=5 (`mode_reg0=5`) safe wheel-change station barrier
+                    sq_tc = hmi_cli.send_start_async(
+                        Smc600HmiJobPayload(
+                            mode_reg0=5,
+                            feed=1.0,
+                            tacc_s=0.05,
+                            tdec_s=0.05,
+                            timeout_s=30.0,
+                        )
+                    )
+                    p_bench.step_controller(0.1)
+                    ack_tc = hmi_cli.poll_ack()
+                    assert ack_tc.reg201_ack_seq == sq_tc
+                    assert ack_tc.reg202_job_state == 2
+                    assert ack_tc.reg203_app_result == 0
+                    executed_tool_changes += 1
+                    executed_steps += 1
+
+                if cur_tbl_pkt is not None:
+                    prev_tbl_pkt = cur_tbl_pkt
+
                 before_pos = list(hmi_cli.read_status().commanded_positions)
                 dur_t = max(0.02, float(tbl.time_s[-1]))
                 sq = hmi_cli.send_pvt_table_async(
@@ -2122,11 +2223,18 @@ def run_smc600_pvt_bench_sil(
         finally:
             hmi_cli.close()
 
+    distinct_pockets = {
+        (t.active_pocket or "").strip().upper()
+        for t in pvt_tables
+        if (t.active_pocket or "").strip()
+    }
+    expected_tc_barriers = 1 if len(distinct_pockets) >= 2 else 0
     # IEEE50..58 transmit 32-bit binary32 floats (1 ULP = 1.22e-4 at C=1800 deg across 12+ PVT tables)
     ieee_f32_tol = max(1e-4, 3.0 * max([1.0] + [abs(v) for v in terminal_pos]) * (2.0 ** -23))
     p02_ok = (
         executed_tables == len(pvt_tables)
         and executed_tables > 0
+        and executed_tool_changes >= expected_tc_barriers
         and max_pos_err <= ieee_f32_tol
         and outstanding_guard_ok
         and cmd4_ok
@@ -2138,12 +2246,13 @@ def run_smc600_pvt_bench_sil(
             purpose=f"Loopback 127.0.0.1 Protocol v1 execution of {executed_tables} {max_active_axes}-axis PVT tables",
             status="SIL_SIMULATED_PASS" if p02_ok else "SIL_SIMULATED_FAIL",
             observations=[
-                f"Executed all {executed_tables}/{len(pvt_tables)} PVT tables over 127.0.0.1 Modbus TCP (max_terminal_err={max_pos_err:.6f}, axes={axis_count}).",
+                f"Executed all {executed_tables}/{len(pvt_tables)} PVT tables and {executed_tool_changes} StepKind=5 wheel-swap barriers over 127.0.0.1 Modbus TCP (max_terminal_err={max_pos_err:.6f}, axes={axis_count}).",
                 f"Verified Command=4 rejected=1004 without zeroing IEEE50..{50 + 2 * (axis_count - 1)} and immediate stop 5->3 preserving REG208.",
             ],
             metrics={
                 "executed_pvt_tables": executed_tables,
                 "executed_total_steps": executed_steps,
+                "executed_tool_changes": executed_tool_changes,
                 "max_terminal_position_error": round(max_pos_err, 8),
                 "cmd4_rejected_1004": cmd4_ok,
                 "stop_preserved_reg208": stop_ok,

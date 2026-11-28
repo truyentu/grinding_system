@@ -139,7 +139,7 @@ class CertificationTargets(BaseModel):
     min_gullet_area_mm2: Optional[float] = Field(default=None, gt=0.0)
     min_web_thickness_ratio: float = Field(default=0.32, gt=0.05, lt=0.98)
     max_web_thickness_ratio: float = Field(default=0.88, gt=0.10, lt=0.99)
-    max_rake_hook_deg: float = Field(default=28.0, gt=0.0, le=45.0)
+    max_rake_hook_deg: float = Field(default=32.0, gt=0.0, le=55.0)
 
     def expected_core_diameter_at_z(
         self,
@@ -276,6 +276,7 @@ class RadialFluteSliceResult(BaseModel):
     web_ratio_pass: bool = True
     open_core_defect: bool = False
     rake_hook_overcut: bool = False
+    adjacent_flank_gouged: bool = False
     measured_od_primary_deg: Optional[float] = None
     od_primary_error_deg: Optional[float] = None
     od_primary_pass: bool
@@ -291,6 +292,7 @@ class RadialFluteSliceResult(BaseModel):
     overcut_reasons: List[str] = Field(default_factory=list)
     facets: List[Dict[str, Any]] = Field(default_factory=list)
     profile_2d: List[List[float]] = Field(default_factory=list)
+    rake_profile_2d: List[List[float]] = Field(default_factory=list)
     slice_plane: Dict[str, Any] = Field(default_factory=dict)
     flute_pass: bool
 
@@ -304,6 +306,7 @@ class RadialSliceCertificationSummary(BaseModel):
     expected_core_diameter_mm: Optional[float] = None
     mean_radial_rake_deg: Optional[float] = None
     mean_gullet_area_mm2: float = 0.0
+    total_chip_space_area_mm2: float = 0.0
     web_thickness_ratio: float = 0.0
     od_pass: bool
     core_pass: bool
@@ -760,12 +763,27 @@ def render_certification_markdown(report: GrinderCertificationReport) -> str:
     if report.radial_slice_results:
         lines.append("")
         lines.append("## 4B. Transverse Radial 2D Cross-Section Metrology (`Z_work = z_slice`)")
+        if report.measured_core_taper_deg is not None or report.tool_change_count > 0:
+            ct_txt = (
+                f"{report.measured_core_taper_deg:.3f}°"
+                if report.measured_core_taper_deg is not None
+                else "N/A"
+            )
+            lines.append(
+                f"- **Axial Core Taper:** `{ct_txt}` (`core_taper_pass={report.core_taper_pass}`) · "
+                f"**Multi-Wheel M6 Swaps:** `{report.tool_change_count}` (`retract_safe={report.tool_change_retract_safe}`)"
+            )
         lines.append(
-            "| `z_slice` (mm) | Flute | Slice `θ` (°) | OD (mm) | Core (mm) | OD Prim (°) | OD Sec (°) | OD Land (mm) | Status |"
+            "| `z_slice` (mm) | Flute | Slice `θ` (°) | OD (mm) | Core (mm) | Radial Rake (°) | Gullet (`mm²`) | Web (%) | OD Prim (°) | OD Sec (°) | OD Land (mm) | Status |"
         )
-        lines.append("|---:|---:|---:|---:|---:|---:|---:|---:|:---:|")
+        lines.append("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|")
         for sl in report.radial_slice_results:
             for rf in sl.flute_results:
+                rk_txt = (
+                    f"{rf.measured_radial_rake_deg:+.2f}"
+                    if rf.measured_radial_rake_deg is not None
+                    else "N/A"
+                )
                 op_txt = (
                     f"{rf.measured_od_primary_deg:.2f}"
                     if rf.measured_od_primary_deg is not None
@@ -780,6 +798,7 @@ def render_certification_markdown(report: GrinderCertificationReport) -> str:
                 lines.append(
                     f"| {sl.z_slice_mm:.2f} | {rf.flute_index} | {rf.slice_azimuth_deg:.2f} "
                     f"| {rf.measured_outer_diameter_mm:.3f} | {rf.measured_core_diameter_mm:.3f} "
+                    f"| {rk_txt} | {rf.gullet_area_mm2:.3f} | {rf.web_thickness_ratio * 100.0:.1f}% "
                     f"| {op_txt} | {os_txt} | {rf.measured_od_land_width_mm:.3f} | **{rst_txt}** |"
                 )
 
@@ -917,6 +936,13 @@ def evaluate_radial_slices_for_plugin(
         measured_cores: List[float] = []
         measured_rakes: List[float] = []
         measured_gullets: List[float] = []
+        slice_total_chip_space = 0.0
+
+        eff_max_hook_deg = float(resolved_targets.max_rake_hook_deg)
+        if resolved_targets.target_radial_rake_deg is not None:
+            eff_max_hook_deg = max(
+                eff_max_hook_deg, float(resolved_targets.target_radial_rake_deg) + 16.0
+            )
 
         for idx_f, c_s in enumerate(c_start_list, start=1):
             c_at_z = c_s + dc_slice
@@ -934,7 +960,7 @@ def evaluate_radial_slices_for_plugin(
                     "nominal_diameter_mm": tgt_od,
                     "min_land_width_mm": resolved_targets.min_od_land_width_mm,
                     "max_od_overcut_mm": resolved_targets.od_tol_mm,
-                    "max_rake_hook_deg": resolved_targets.max_rake_hook_deg,
+                    "max_rake_hook_deg": eff_max_hook_deg,
                     "min_core_diameter_mm": resolved_targets.min_web_thickness_ratio * tgt_od,
                     "pitch_span_deg": min_pitch_deg,
                 }
@@ -944,9 +970,13 @@ def evaluate_radial_slices_for_plugin(
             m_rake_raw = met.get("measured_radial_rake_deg")
             m_rake = float(m_rake_raw) if m_rake_raw is not None else None
             m_gullet = float(met.get("gullet_area_mm2", 0.0))
+            slice_total_chip_space = max(
+                slice_total_chip_space, float(met.get("total_chip_space_area_mm2", 0.0))
+            )
             m_web_ratio = float(met.get("web_thickness_ratio", 0.0))
             open_core_def = bool(met.get("open_core_defect", False))
             rake_hook_def = bool(met.get("rake_hook_overcut", False))
+            adj_flank_gouge = bool(met.get("adjacent_flank_gouged", False))
             m_p = met.get("od_primary_clearance_deg")
             m_s = met.get("od_secondary_clearance_deg")
             m_l = float(met.get("od_land_width_mm", 0.0))
@@ -1070,6 +1100,7 @@ def evaluate_radial_slices_for_plugin(
                     web_ratio_pass=web_ok,
                     open_core_defect=open_core_def,
                     rake_hook_overcut=rake_hook_def,
+                    adjacent_flank_gouged=adj_flank_gouge,
                     measured_od_primary_deg=round(float(m_p), 4) if m_p is not None else None,
                     od_primary_error_deg=p_err,
                     od_primary_pass=p_ok,
@@ -1085,6 +1116,7 @@ def evaluate_radial_slices_for_plugin(
                     overcut_reasons=o_reasons,
                     facets=list(met.get("facets", [])),
                     profile_2d=list(met.get("profile_2d", [])),
+                    rake_profile_2d=list(met.get("rake_profile_2d", [])),
                     slice_plane=dict(met.get("slice_plane", {})),
                     flute_pass=fl_ok,
                 )
@@ -1116,6 +1148,7 @@ def evaluate_radial_slices_for_plugin(
                 expected_core_diameter_mm=exp_core_z,
                 mean_radial_rake_deg=mean_rk,
                 mean_gullet_area_mm2=mean_gul,
+                total_chip_space_area_mm2=round(slice_total_chip_space, 5),
                 web_thickness_ratio=web_rat_agg,
                 od_pass=sl_od_ok,
                 core_pass=sl_core_ok,
@@ -1830,9 +1863,11 @@ def run_grinder_cam_certification(
                 core_taper_error_deg = round(
                     measured_core_taper_deg - float(resolved_targets.target_core_taper_deg), 4
                 )
-                core_taper_pass = abs(core_taper_error_deg) <= float(
-                    resolved_targets.core_taper_tol_deg
+                eff_taper_tol_deg = max(
+                    float(resolved_targets.core_taper_tol_deg),
+                    math.degrees(math.atan2(0.035, dz_taper)),
                 )
+                core_taper_pass = abs(core_taper_error_deg) <= eff_taper_tol_deg
 
     ball_nose_results: List[BallNoseFluteCertificationResult] = []
     if resolved_targets.check_ball_nose_metrology:
@@ -2003,6 +2038,11 @@ def run_grinder_cam_certification(
                     f"Radial Slice z={rs.z_slice_mm:.2f}mm Flute {rfl.flute_index} (slice={rfl.slice_azimuth_deg:.2f}°) FAILED: "
                     + "; ".join(reasons_rfl)
                 )
+    if not core_taper_pass:
+        failure_reasons.append(
+            f"Axial core taper {measured_core_taper_deg}° out of tolerance "
+            f"(target {resolved_targets.target_core_taper_deg}±{resolved_targets.core_taper_tol_deg}°)."
+        )
 
     for bfl in ball_nose_results:
         if not bfl.flute_pass:

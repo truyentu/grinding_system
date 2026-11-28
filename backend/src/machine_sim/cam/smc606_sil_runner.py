@@ -86,6 +86,9 @@ class Smc606SilVerificationReport(BaseModel):
     flute_results: List[FluteCertificationResult] = Field(default_factory=list)
     all_radial_slices_pass: bool = True
     radial_slice_results: List[RadialSliceCertificationSummary] = Field(default_factory=list)
+    measured_core_taper_deg: Optional[float] = None
+    core_taper_error_deg: Optional[float] = None
+    core_taper_pass: bool = True
     all_ball_flutes_pass: bool = True
     ball_nose_results: List[BallNoseFluteCertificationResult] = Field(default_factory=list)
     final_axes: Dict[str, float] = Field(default_factory=dict)
@@ -586,6 +589,28 @@ def run_smc606_closed_loop_sil(
             resolved_targets,
         )
 
+    measured_core_taper_deg: Optional[float] = None
+    core_taper_error_deg: Optional[float] = None
+    core_taper_pass = True
+    if len(radial_slice_results) >= 2:
+        sl_sorted = sorted(radial_slice_results, key=lambda s: s.z_slice_mm)
+        dz_taper = float(sl_sorted[-1].z_slice_mm) - float(sl_sorted[0].z_slice_mm)
+        if dz_taper > 1e-4:
+            dr_core = 0.5 * (
+                float(sl_sorted[0].measured_core_diameter_mm)
+                - float(sl_sorted[-1].measured_core_diameter_mm)
+            )
+            measured_core_taper_deg = round(math.degrees(math.atan2(dr_core, dz_taper)), 4)
+            if resolved_targets.target_core_taper_deg is not None:
+                core_taper_error_deg = round(
+                    measured_core_taper_deg - float(resolved_targets.target_core_taper_deg), 4
+                )
+                eff_taper_tol_deg = max(
+                    float(resolved_targets.core_taper_tol_deg),
+                    math.degrees(math.atan2(0.035, dz_taper)),
+                )
+                core_taper_pass = abs(core_taper_error_deg) <= eff_taper_tol_deg
+
     ball_nose_results: List[BallNoseFluteCertificationResult] = []
     if resolved_targets.check_ball_nose_metrology:
         ball_nose_results = evaluate_ball_nose_for_plugin(
@@ -613,6 +638,7 @@ def run_smc606_closed_loop_sil(
         (
             len(radial_slice_results) > 0
             and all(rs.slice_pass for rs in radial_slice_results)
+            and bool(core_taper_pass)
         )
         if (resolved_targets.check_radial_metrology or resolved_targets.check_flute_gullet_metrology)
         else True
@@ -653,6 +679,11 @@ def run_smc606_closed_loop_sil(
         failure_reasons.append(
             "One or more axial heights failed post-SIL transverse radial 2D slice metrology."
         )
+    if not core_taper_pass:
+        failure_reasons.append(
+            f"Post-SIL axial core taper {measured_core_taper_deg}° out of tolerance "
+            f"(target {resolved_targets.target_core_taper_deg}±{resolved_targets.core_taper_tol_deg}°)."
+        )
     if not all_ball_ok:
         failure_reasons.append(
             "One or more flutes failed post-SIL meridional/normal-plane ball-nose metrology."
@@ -686,6 +717,9 @@ def run_smc606_closed_loop_sil(
         flute_results=flute_results,
         all_radial_slices_pass=all_radial_ok,
         radial_slice_results=radial_slice_results,
+        measured_core_taper_deg=measured_core_taper_deg,
+        core_taper_error_deg=core_taper_error_deg,
+        core_taper_pass=core_taper_pass,
         all_ball_flutes_pass=all_ball_ok,
         ball_nose_results=ball_nose_results,
         final_axes=final_axes,

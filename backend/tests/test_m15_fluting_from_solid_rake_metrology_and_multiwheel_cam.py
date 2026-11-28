@@ -459,8 +459,8 @@ class TestM15Cycle2FlutingFromSolidAndMultiWheelCam:
     @pytest.mark.parametrize(
         "diam_mm,num_flutes,rake_deg,wheel_id",
         [
-            (4.0, 2, -4.0, "12V9_Dish_Diamond_125x10_D150"),
-            (20.0, 4, 16.5, "11V9_Cup_Diamond_100x8_D220"),
+            (4.0, 2, -5.0, "12V9_Dish_Diamond_125x10_D150"),
+            (20.0, 4, 18.0, "11V9_Cup_Diamond_100x8_D220"),
         ],
     )
     def test_boundary_diameters_4mm_to_20mm_and_negative_to_high_positive_rake(
@@ -1083,5 +1083,447 @@ class TestM15Cycle3MultiWheelPvtBenchSilAndFastApi:
             assert r_4ax.json()["verdict"] == "PASS"
             assert r_4ax.json()["smc606_plan"]["controller_family"] == "SMC604-BAS"
             assert m4_json_path.read_text(encoding="utf-8") == m4_before
+
+
+class TestM15AdversarialRegressionSuite:
+    """Adversarial regression suite covering workspace catalog recipes, true [-5, +18] deg boundaries,
+    multi-wheel ball-nose/chamfer & 5F unequal 42-deg helix, 4-axis WS replay swivel persistence/reset,
+    multi-wheel backward scrub, DTO completeness, and StepKind=5 PVT/Bench-SIL barriers."""
+
+    def test_workspace_catalog_recipes_true_boundary_rakes_and_dto_completeness(self) -> None:
+        from pathlib import Path
+
+        from machine_sim.cam.fluting_from_solid_synthesizer import (
+            FlutingFromSolidParams,
+            synthesize_fluting_from_solid_cam,
+        )
+        from machine_sim.cam.smc606_sil_runner import run_smc606_closed_loop_sil
+        from machine_sim.certification.workspace_catalog import (
+            load_workspace_tool_recipes,
+            load_workspace_wheel_recipes,
+        )
+
+        studio_root = Path(__file__).resolve().parents[2]
+        m4 = MachineManifest.model_validate_json(
+            (studio_root / "machines/mr_ae20_4axis_grinder/machine.json").read_text(encoding="utf-8")
+        )
+        m5 = MachineManifest.model_validate_json(
+            (studio_root / "machines/custom_5axis_xyzbc_grinder/machine.json").read_text(encoding="utf-8")
+        )
+        tools = {t.recipe_id: t for t in load_workspace_tool_recipes()}
+        wheels = {w.recipe_id: w for w in load_workspace_wheel_recipes()}
+
+        tool_4mm = GrinderToolRecipe(
+            recipe_id="m15_adv_4mm_3f",
+            name="4mm 3F -5deg",
+            diameter_mm=4.0,
+            shank_diameter_mm=4.0,
+            num_flutes=3,
+            flute_length_mm=10.0,
+            overall_length_mm=50.0,
+            stickout_mm=18.0,
+            helix_angle_deg=30.0,
+        )
+        tool_20mm = GrinderToolRecipe(
+            recipe_id="m15_adv_20mm_4f",
+            name="20mm 4F 1A1_150",
+            diameter_mm=20.0,
+            shank_diameter_mm=20.0,
+            num_flutes=4,
+            flute_length_mm=30.0,
+            overall_length_mm=100.0,
+            stickout_mm=45.0,
+            helix_angle_deg=35.0,
+        )
+
+        matrix = [
+            (m5, tools["12mm_4flute_long"], wheels["1A1_Diamond_125x15_D150"], 10.0, 0.5),
+            (m4, tools["12mm_4flute_long"], wheels["12V9_Dish_Diamond_125x10_D150"], 10.0, 0.5),
+            (m5, tools["6mm_2flute"], wheels["12V9_Dish_Diamond_125x10_D150"], 18.0, 0.4),
+            (m4, tools["6mm_2flute"], wheels["12V9_Dish_Diamond_125x10_D150"], 18.0, 0.4),
+            (m5, tool_4mm, wheels["12V9_Dish_Diamond_125x10_D150"], -5.0, 0.3),
+            (m5, tool_20mm, wheels["1A1_CBN_150x20_B150"], 12.0, 0.8),
+        ]
+        for idx, (mf, t_rec, w_rec, rk_deg, ct_deg) in enumerate(matrix):
+            res = synthesize_fluting_from_solid_cam(
+                mf,
+                t_rec,
+                fluting_wheel_recipe=w_rec,
+                params=FlutingFromSolidParams(
+                    cycle_mode="fluting_from_solid",
+                    target_radial_rake_deg=rk_deg,
+                    core_taper_deg=ct_deg,
+                    rough_passes=0,
+                    finish_passes=1,
+                    spark_out_passes=0,
+                    include_setter_probe=(idx == 0),
+                ),
+            )
+            rep = res.certification_report
+            assert rep.verdict == "PASS", f"{t_rec.recipe_id}@{mf.machine_id}: {rep.failure_reasons}"
+            assert rep.targets.target_core_taper_deg is not None
+            assert rep.core_taper_error_deg is not None
+            assert rep.core_taper_pass is True
+            assert "Radial Rake" in res.markdown_report
+            assert "Gullet" in res.markdown_report
+            for sl in rep.radial_slice_results:
+                assert sl.total_chip_space_area_mm2 > 0.2
+                for fl in sl.flute_results:
+                    assert fl.measured_radial_rake_deg == pytest.approx(rk_deg, abs=1.55)
+                    assert len(fl.rake_profile_2d) >= 2
+                    assert fl.adjacent_flank_gouged is False
+
+            if idx == 0:
+                sil_rep = run_smc606_closed_loop_sil(
+                    res.smc606_plan,
+                    res.effective_manifest,
+                    tool_recipe=rep.tool_recipe,
+                    wheel_recipe=w_rec,
+                    targets=rep.targets,
+                    host="127.0.0.1",
+                    allow_live_hardware=False,
+                    machine_dir=studio_root / f"machines/{mf.machine_id}",
+                )
+                assert sil_rep.sil_pass is True, sil_rep.failure_reasons
+                assert sil_rep.core_taper_pass is True
+
+    def test_multiwheel_ball_nose_chamfer_5flute_edge_and_4axis_guard(self) -> None:
+        from pathlib import Path
+
+        from machine_sim.cam.fluting_from_solid_synthesizer import (
+            FlutingFromSolidParams,
+            synthesize_fluting_from_solid_cam,
+        )
+        from machine_sim.certification.workspace_catalog import (
+            load_workspace_tool_recipes,
+            load_workspace_wheel_recipes,
+        )
+
+        studio_root = Path(__file__).resolve().parents[2]
+        m4 = MachineManifest.model_validate_json(
+            (studio_root / "machines/mr_ae20_4axis_grinder/machine.json").read_text(encoding="utf-8")
+        )
+        m5 = MachineManifest.model_validate_json(
+            (studio_root / "machines/custom_5axis_xyzbc_grinder/machine.json").read_text(encoding="utf-8")
+        )
+        tools = {t.recipe_id: t for t in load_workspace_tool_recipes()}
+        wheels = {w.recipe_id: w for w in load_workspace_wheel_recipes()}
+
+        # 1. 4-axis machine lacks motorized rotary B for single-setup multi-wheel complete tool -> explicit ValueError
+        with pytest.raises(ValueError, match="motorized rotary B"):
+            synthesize_fluting_from_solid_cam(
+                m4,
+                tools["10mm_4flute_standard"],
+                fluting_wheel_recipe=wheels["12V9_Dish_Diamond_125x10_D150"],
+                relief_wheel_recipe=wheels["11V9_Cup_Diamond_100x8_D220"],
+                params=FlutingFromSolidParams(
+                    cycle_mode="complete_tool_multiwheel",
+                    end_geometry_mode="flat_end",
+                    rough_passes=0,
+                    finish_passes=1,
+                    spark_out_passes=0,
+                ),
+            )
+
+        # 2. 5-axis complete_tool_multiwheel + corner_chamfer (10mm 4F, T1=12V9 -> T2=11V9)
+        res_ch = synthesize_fluting_from_solid_cam(
+            m5,
+            tools["10mm_4flute_standard"],
+            fluting_wheel_recipe=wheels["12V9_Dish_Diamond_125x10_D150"],
+            relief_wheel_recipe=wheels["11V9_Cup_Diamond_100x8_D220"],
+            params=FlutingFromSolidParams(
+                cycle_mode="complete_tool_multiwheel",
+                end_geometry_mode="corner_chamfer",
+                chamfer_width_mm=0.5,
+                target_radial_rake_deg=8.0,
+                core_taper_deg=0.5,
+                rough_passes=0,
+                finish_passes=1,
+                spark_out_passes=0,
+                include_setter_probe=False,
+            ),
+        )
+        assert res_ch.certification_report.verdict == "PASS", res_ch.certification_report.failure_reasons
+        assert res_ch.certification_report.tool_change_count >= 1
+
+        # 3. 5-axis complete_tool_multiwheel + ball_nose (10mm 4F, T1=12V9 -> T2=11V9)
+        res_bn10 = synthesize_fluting_from_solid_cam(
+            m5,
+            tools["10mm_4flute_standard"],
+            fluting_wheel_recipe=wheels["12V9_Dish_Diamond_125x10_D150"],
+            relief_wheel_recipe=wheels["11V9_Cup_Diamond_100x8_D220"],
+            params=FlutingFromSolidParams(
+                cycle_mode="complete_tool_multiwheel",
+                end_geometry_mode="ball_nose",
+                target_radial_rake_deg=10.0,
+                core_taper_deg=0.6,
+                rough_passes=0,
+                finish_passes=1,
+                spark_out_passes=0,
+                include_setter_probe=False,
+            ),
+        )
+        rep_bn10 = res_bn10.certification_report
+        assert rep_bn10.verdict == "PASS", rep_bn10.failure_reasons
+        z_sl_10 = [s.z_slice_mm for s in rep_bn10.radial_slice_results]
+        assert max(z_sl_10) - min(z_sl_10) >= 0.8
+        assert rep_bn10.core_taper_pass is True
+
+        # 4. Prior author's Untested Edge Case #1: 12mm 5F unequal [0, 68, 142, 214, 288], helix=42, rake=-5, ball_nose
+        t_12_5f = GrinderToolRecipe(
+            recipe_id="m15_12mm_5f_unequal_42_bn",
+            name="12mm 5F Unequal 42deg Ball",
+            diameter_mm=12.0,
+            shank_diameter_mm=12.0,
+            num_flutes=5,
+            flute_length_mm=22.0,
+            overall_length_mm=75.0,
+            stickout_mm=32.0,
+            helix_angle_deg=42.0,
+            flute_c_angles_deg=[0.0, 68.0, 142.0, 214.0, 288.0],
+        )
+        res_5f = synthesize_fluting_from_solid_cam(
+            m5,
+            t_12_5f,
+            fluting_wheel_recipe=wheels["12V9_Dish_Diamond_125x10_D150"],
+            relief_wheel_recipe=wheels["11V9_Cup_Diamond_100x8_D220"],
+            params=FlutingFromSolidParams(
+                cycle_mode="complete_tool_multiwheel",
+                end_geometry_mode="ball_nose",
+                target_radial_rake_deg=-5.0,
+                core_taper_deg=0.5,
+                rough_passes=0,
+                finish_passes=1,
+                spark_out_passes=0,
+                include_setter_probe=False,
+            ),
+        )
+        assert res_5f.certification_report.verdict == "PASS", res_5f.certification_report.failure_reasons
+
+    def test_pvt_missing_stepkind5_guard_and_bench_sil_wheel_swap_barrier(self) -> None:
+        from pathlib import Path
+
+        from machine_sim.cam.fluting_from_solid_synthesizer import (
+            FlutingFromSolidParams,
+            synthesize_fluting_from_solid_cam,
+        )
+        from machine_sim.cam.smc600_bench_sil import run_smc600_pvt_bench_sil
+        from machine_sim.cam.smc600_pvt_post import compile_smc600_pvt_package
+        from machine_sim.certification.workspace_catalog import (
+            load_workspace_tool_recipes,
+            load_workspace_wheel_recipes,
+        )
+
+        studio_root = Path(__file__).resolve().parents[2]
+        m5 = MachineManifest.model_validate_json(
+            (studio_root / "machines/custom_5axis_xyzbc_grinder/machine.json").read_text(encoding="utf-8")
+        )
+        tools = {t.recipe_id: t for t in load_workspace_tool_recipes()}
+        wheels = {w.recipe_id: w for w in load_workspace_wheel_recipes()}
+
+        res = synthesize_fluting_from_solid_cam(
+            m5,
+            tools["10mm_4flute_standard"],
+            fluting_wheel_recipe=wheels["12V9_Dish_Diamond_125x10_D150"],
+            relief_wheel_recipe=wheels["11V9_Cup_Diamond_100x8_D220"],
+            params=FlutingFromSolidParams(
+                cycle_mode="complete_tool_multiwheel",
+                end_geometry_mode="flat_end",
+                target_radial_rake_deg=10.0,
+                rough_passes=0,
+                finish_passes=1,
+                spark_out_passes=0,
+                include_setter_probe=False,
+            ),
+        )
+        assert res.certification_report.verdict == "PASS"
+
+        # Tamper plan by stripping the explicit `phase="tool_change"` segment while keeping T1->T2 pocket transition
+        stripped_segs = [
+            s.model_copy(update={"segment_index": i})
+            for i, s in enumerate(s for s in res.smc606_plan.segments if s.phase != "tool_change")
+        ]
+        tampered_plan = res.smc606_plan.model_copy(
+            update={"segments": stripped_segs, "total_segments": len(stripped_segs)}
+        )
+        with pytest.raises(ValueError, match="StepKind=5|tool_change"):
+            compile_smc600_pvt_package(
+                tampered_plan,
+                res.certification_report,
+                allow_live_hardware=False,
+            )
+
+        # Valid multi-wheel package executes StepKind=5 (`mode_reg0=5`) barrier over 127.0.0.1 loopback in P02
+        pkg = compile_smc600_pvt_package(
+            res.smc606_plan,
+            res.certification_report,
+            allow_live_hardware=False,
+        )
+        bench = run_smc600_pvt_bench_sil(
+            pkg,
+            plan=res.smc606_plan,
+            manifest=res.effective_manifest,
+            tool_recipe=res.certification_report.tool_recipe,
+            wheel_recipe=wheels["12V9_Dish_Diamond_125x10_D150"],
+            host="127.0.0.1",
+            allow_live_hardware=False,
+            machine_dir=studio_root / "machines/custom_5axis_xyzbc_grinder",
+        )
+        assert bench.qualification_status == "SIL_SIMULATED_PASS"
+        p02 = next(c for c in bench.cases if c.id == "P02")
+        assert int(p02.metrics.get("executed_tool_changes", 0)) >= 1
+
+    def test_4axis_ws_replay_swivel_persistence_reset_and_multiwheel_backward_scrub(self) -> None:
+        import json as _json
+        import numpy as _np
+        from fastapi.testclient import TestClient
+
+        from machine_sim.server.app import create_app
+
+        def _recv_ws_json(ws_conn: object, expected_type: str) -> dict:
+            for _ in range(32):
+                raw_ev = ws_conn.receive()  # type: ignore[attr-defined]
+                if "text" in raw_ev and raw_ev["text"] is not None:
+                    parsed = _json.loads(raw_ev["text"])
+                    if parsed.get("type") == expected_type:
+                        return parsed
+            raise AssertionError(f"Missing WS message '{expected_type}'")
+
+        app = create_app()
+        with TestClient(app) as client:
+            # Capture native unswiveled -8 deg wheel rotation on mr_ae20_4axis_grinder
+            with client.websocket_connect("/ws/sim?machine_id=mr_ae20_4axis_grinder") as ws0:
+                init0 = _recv_ws_json(ws0, "sim_state")
+                native_wheel_mat = _np.asarray(init0["link_matrices"]["grinding_wheel"]).reshape(4, 4, order="F")
+
+            # Run 4-axis M15 synthesis BEFORE opening new WS session (tests GcodeProgramManager swivel persistence!)
+            r_m15 = client.post(
+                "/api/machines/mr_ae20_4axis_grinder/cam/synthesize-fluting-from-solid",
+                json={
+                    "tool_recipe": {
+                        "recipe_id": "m15_ws_4ax_8mm",
+                        "name": "8mm 3F WS",
+                        "diameter_mm": 8.0,
+                        "shank_diameter_mm": 8.0,
+                        "num_flutes": 3,
+                        "flute_length_mm": 15.0,
+                        "overall_length_mm": 65.0,
+                        "stickout_mm": 25.0,
+                        "helix_angle_deg": 30.0,
+                        "flute_c_angles_deg": [0.0, 120.0, 240.0],
+                    },
+                    "wheel_recipe_id": "12V9_Dish_Diamond_125x10_D150",
+                    "cycle_mode": "fluting_from_solid",
+                    "target_radial_rake_deg": 10.0,
+                    "core_diameter_start_mm": 4.6,
+                    "core_diameter_end_mm": 5.0,
+                    "rough_passes": 0,
+                    "finish_passes": 1,
+                    "spark_out_passes": 0,
+                    "include_setter_probe": False,
+                    "include_pvt_package": False,
+                    "sync_to_session": True,
+                    "allow_live_hardware": False,
+                },
+            )
+            assert r_m15.status_code == 200, r_m15.text
+            b_m15 = r_m15.json()
+            cert_rem_vol = float(b_m15["subtractive_summary"]["removed_volume_mm3"])
+            rs0 = b_m15["radial_slice_results"][0]
+            rf0 = rs0["flute_results"][0]
+
+            with client.websocket_connect("/ws/sim?machine_id=mr_ae20_4axis_grinder") as ws4:
+                init4 = _recv_ws_json(ws4, "sim_state")
+                tot4 = int(init4["total_frames"])
+                # Step to `tot4 - 2` (forces full live replay from cp[-1] rather than terminal shortcut!)
+                ws4.send_json({"cmd": "step_frame", "frame_index": tot4 - 2})
+                st_replay = _recv_ws_json(ws4, "sim_state")
+                assert float(st_replay["stock_removed_volume_mm3"]) == pytest.approx(cert_rem_vol, rel=0.05)
+
+                ws4.send_json(
+                    {
+                        "cmd": "inspect_metrology",
+                        "query": {
+                            "slice_mode": "flute_gullet",
+                            "z_slice_mm": rs0["z_slice_mm"],
+                            "flute_angle_deg": rf0["slice_azimuth_deg"],
+                            "nominal_diameter_mm": 8.0,
+                        },
+                    }
+                )
+                met_replay = _recv_ws_json(ws4, "metrology_report")["report"]
+                assert met_replay["measured_radial_rake_deg"] == pytest.approx(10.0, abs=1.5)
+                assert met_replay["core_diameter_mm"] == pytest.approx(
+                    float(rs0["measured_core_diameter_mm"]), abs=0.15
+                )
+
+                # Now run M11 End-Face synthesis while ws4 stays connected -> swivel override MUST clear!
+                r_m11 = client.post(
+                    "/api/machines/mr_ae20_4axis_grinder/cam/synthesize-endface",
+                    json={
+                        "tool_recipe_id": "10mm_4flute_standard",
+                        "rough_passes": 0,
+                        "finish_passes": 1,
+                        "spark_out_passes": 0,
+                        "include_setter_probe": False,
+                        "sync_to_session": True,
+                        "allow_live_hardware": False,
+                    },
+                )
+                assert r_m11.status_code == 200, r_m11.text
+                _ = _recv_ws_json(ws4, "sim_state")
+                ws4.send_json({"cmd": "home"})
+                st_home_after = _recv_ws_json(ws4, "sim_state")
+                after_wheel_mat = _np.asarray(st_home_after["link_matrices"]["grinding_wheel"]).reshape(
+                    4, 4, order="F"
+                )
+                rot_diff = float(_np.linalg.norm(native_wheel_mat[:3, :3] - after_wheel_mat[:3, :3]))
+                assert rot_diff < 1e-5
+
+            # Multi-wheel backward scrub across cp[-1] on 5-axis keeps T1 active and wheel manifold synced
+            r_mw5 = client.post(
+                "/api/machines/custom_5axis_xyzbc_grinder/cam/synthesize-fluting-from-solid",
+                json={
+                    "tool_recipe_id": "10mm_4flute_standard",
+                    "wheel_recipe_id": "12V9_Dish_Diamond_125x10_D150",
+                    "relief_wheel_recipe_id": "11V9_Cup_Diamond_100x8_D220",
+                    "cycle_mode": "complete_tool_multiwheel",
+                    "end_geometry_mode": "flat_end",
+                    "target_radial_rake_deg": 10.0,
+                    "rough_passes": 0,
+                    "finish_passes": 1,
+                    "spark_out_passes": 0,
+                    "include_setter_probe": False,
+                    "include_pvt_package": False,
+                    "sync_to_session": True,
+                    "allow_live_hardware": False,
+                },
+            )
+            assert r_mw5.status_code == 200
+            mw_body = r_mw5.json()
+            mw_tot = int(mw_body["compile_result"]["total_frames"])
+            # Find last T1 frame before T2 M6
+            msteps = mw_body["compile_result"]["msteps_doc"]["steps"]
+            tc_step_idx = next(
+                i
+                for i, stp in enumerate(msteps)
+                if any(a.get("type") == "load_tool" and a.get("pocket_id") == "T2" for a in stp.get("actions", []))
+            )
+            with client.websocket_connect("/ws/sim?machine_id=custom_5axis_xyzbc_grinder") as ws5:
+                _ = _recv_ws_json(ws5, "sim_state")
+                ws5.send_json({"cmd": "step_frame", "frame_index": 2})
+                f2 = _recv_ws_json(ws5, "sim_state")
+                assert f2["active_pocket"] == "T1"
+                # Backward scrub 2 -> 1 restores cp[-1] and replays with T1 (NOT T2!)
+                ws5.send_json({"cmd": "step_frame", "frame_index": 1})
+                f1 = _recv_ws_json(ws5, "sim_state")
+                assert f1["active_pocket"] == "T1"
+                # Step into T1 cutting region after backward scrub and verify T1 cutting matches non-scrubbed volume
+                t1_probe_idx = max(3, min(mw_tot - 3, tc_step_idx - 1))
+                ws5.send_json({"cmd": "step_frame", "frame_index": t1_probe_idx})
+                f_t1_after_scrub = _recv_ws_json(ws5, "sim_state")
+                assert f_t1_after_scrub["active_pocket"] == "T1"
+                assert float(f_t1_after_scrub["stock_removed_volume_mm3"]) > 5.0
+
 
 

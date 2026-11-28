@@ -745,6 +745,23 @@ def compile_smc600_pvt_package(
     step_rows: List[Dict[str, object]] = []
     pvt_tables: List[Smc600PvtKnotTable] = []
     tool_change_count = 0
+    z_swap_floor = max(45.0, float(plan.segments[0].start_axes.get("Z", 60.0)) - 5.0)
+    last_motion_pocket: Optional[str] = None
+    tool_change_barrier_armed = False
+
+    def _audit_motion_pocket(seg_item: Smc606MotionSegment) -> None:
+        nonlocal last_motion_pocket, tool_change_barrier_armed
+        pkt_cur = (seg_item.active_pocket or "").strip().upper() or None
+        if pkt_cur is None:
+            return
+        if last_motion_pocket is not None and pkt_cur != last_motion_pocket:
+            if not tool_change_barrier_armed:
+                raise ValueError(
+                    f"Unsafe multi-wheel pocket transition {last_motion_pocket} -> {pkt_cur} "
+                    "without an intervening retracted StepKind=5 (phase='tool_change') barrier."
+                )
+        last_motion_pocket = pkt_cur
+        tool_change_barrier_armed = False
 
     seg_cursor = 0
     total_segs = len(plan.segments)
@@ -755,7 +772,15 @@ def compile_smc600_pvt_package(
                 raise ValueError(
                     "Unsafe tool_change segment: spindle_on must be False before M6 wheel swap."
                 )
+            z_tc = float(seg.start_axes.get("Z", 0.0))
+            b_tc = float(seg.start_axes.get("B", 0.0)) if family == "SMC606-BAS" else 0.0
+            if z_tc < z_swap_floor - 1e-3 or abs(b_tc) > 1e-3:
+                raise ValueError(
+                    f"Unsafe StepKind=5 tool_change station (Z={z_tc:.3f}, B={b_tc:.3f}): "
+                    f"axes must retract to Z >= {z_swap_floor:.1f} mm and B == 0 deg before M6."
+                )
             tool_change_count += 1
+            tool_change_barrier_armed = True
             step_rows.append(
                 {
                     "kind": 5,
@@ -792,6 +817,8 @@ def compile_smc600_pvt_package(
         if seg.phase == "home" or (not has_motion):
             seg_cursor += 1
             continue
+
+        _audit_motion_pocket(seg)
 
         if seg.motion_domain == "xyz_b_c_swept" and (not seg.arm_probe):
             end_cursor = seg_cursor

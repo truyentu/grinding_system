@@ -1345,6 +1345,8 @@ class GcodeProgramManager:
         self._lock = threading.Lock()
         self._programs: Dict[str, Tuple[MachineStepsDocument, List[FrameRecord], str]] = {}
         self._terminal_checkpoints: Dict[str, Dict[str, Any]] = {}
+        self._manifest_overrides: Dict[str, MachineManifest] = {}
+        self._initial_tools: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
 
     def set_program(
         self,
@@ -1354,6 +1356,9 @@ class GcodeProgramManager:
         program_name: str,
         *,
         terminal_checkpoint: Optional[Dict[str, Any]] = None,
+        manifest_override: Optional[MachineManifest] = None,
+        initial_pocket: Optional[str] = None,
+        initial_tool_id: Optional[str] = None,
     ) -> None:
         with self._lock:
             self._programs[machine_id] = (doc, list(frames), program_name)
@@ -1361,10 +1366,26 @@ class GcodeProgramManager:
                 self._terminal_checkpoints[machine_id] = terminal_checkpoint
             else:
                 self._terminal_checkpoints.pop(machine_id, None)
+            if manifest_override is not None:
+                self._manifest_overrides[machine_id] = manifest_override
+            else:
+                self._manifest_overrides.pop(machine_id, None)
+            if initial_pocket is not None or initial_tool_id is not None:
+                self._initial_tools[machine_id] = (initial_pocket, initial_tool_id)
+            else:
+                self._initial_tools.pop(machine_id, None)
 
     def get_terminal_checkpoint(self, machine_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
             return self._terminal_checkpoints.get(machine_id)
+
+    def get_manifest_override(self, machine_id: str) -> Optional[MachineManifest]:
+        with self._lock:
+            return self._manifest_overrides.get(machine_id)
+
+    def get_initial_tool(self, machine_id: str) -> Tuple[Optional[str], Optional[str]]:
+        with self._lock:
+            return self._initial_tools.get(machine_id, (None, None))
 
     def get_program(
         self, machine_id: str
@@ -1380,6 +1401,8 @@ class GcodeProgramManager:
         with self._lock:
             self._programs.pop(machine_id, None)
             self._terminal_checkpoints.pop(machine_id, None)
+            self._manifest_overrides.pop(machine_id, None)
+            self._initial_tools.pop(machine_id, None)
 
     def reload_from_dir(
         self,
@@ -1629,11 +1652,38 @@ class SimSession:
                 self.tooling_manager is not None
                 and self.tooling_manager.get_mounted_tool_id(bundle.machine_id) is not None
             )
-            session_manifest = (
-                bundle.manifest
-                if has_mounted_bundle_tool
-                else (bundle.base_manifest or bundle.manifest)
+            prog_manifest_override = (
+                self.program_manager.get_manifest_override(bundle.machine_id)
+                if self.program_manager is not None
+                else None
             )
+            prog_init_pocket, prog_init_tool_id = (
+                self.program_manager.get_initial_tool(bundle.machine_id)
+                if self.program_manager is not None
+                else (None, None)
+            )
+            session_manifest = (
+                prog_manifest_override
+                if prog_manifest_override is not None
+                else (
+                    bundle.manifest
+                    if has_mounted_bundle_tool
+                    else (bundle.base_manifest or bundle.manifest)
+                )
+            )
+            if prog_manifest_override is not None and has_mounted_bundle_tool:
+                # Preserve mounted wheel geometry revision on top of swiveled kinematics
+                mounted_wheel_geom = next(
+                    (lk.geometry for lk in bundle.manifest.links if lk.id == "grinding_wheel"),
+                    None,
+                )
+                if mounted_wheel_geom is not None:
+                    m_dump = session_manifest.model_dump()
+                    for lk_d in m_dump["links"]:
+                        if lk_d["id"] == "grinding_wheel":
+                            lk_d["geometry"] = mounted_wheel_geom.model_dump()
+                            break
+                    session_manifest = MachineManifest.model_validate(m_dump)
             session_solids = dict(
                 bundle.solids
                 if has_mounted_bundle_tool
@@ -1690,12 +1740,27 @@ class SimSession:
                     and bundle.workpiece_solid is not None
                     and target_tool_link in session_solids
                 ):
+                    init_wheel_solid = session_solids[target_tool_link]
                     wheel_link_spec = next(
                         (lk.geometry for lk in session_manifest.links if lk.id == target_tool_link),
                         None,
                     )
+                    if (
+                        prog_init_tool_id is not None
+                        and self.tooling_manager is not None
+                    ):
+                        _lnk, init_t1_solid, init_t1_geom = (
+                            self.tooling_manager.mount_playback_tool_for_session(
+                                bundle.machine_id,
+                                tool_id=prog_init_tool_id,
+                            )
+                        )
+                        if init_t1_solid is not None:
+                            init_wheel_solid = init_t1_solid
+                        if init_t1_geom is not None:
+                            wheel_link_spec = init_t1_geom
                     plugin = GrindingSubtractivePlugin(
-                        wheel_manifold=session_solids[target_tool_link].manifold,
+                        wheel_manifold=init_wheel_solid.manifold,
                         wheel_spec=wheel_link_spec,
                     )
                     stock_params: Dict[str, Any] = {"workpiece_solid": bundle.workpiece_solid}
@@ -1765,14 +1830,20 @@ class SimSession:
                 mounted_tid = self.tooling_manager.get_mounted_tool_id(bundle.machine_id)
                 if mounted_tid is not None:
                     self.active_tool_id = mounted_tid
-                    self._initial_active_pocket = tooling_cfg.active_pocket
-                    self._initial_active_tool_id = mounted_tid
+                    self._initial_active_pocket = (
+                        prog_init_pocket
+                        if prog_init_pocket is not None
+                        else tooling_cfg.active_pocket
+                    )
+                    self._initial_active_tool_id = (
+                        prog_init_tool_id if prog_init_tool_id is not None else mounted_tid
+                    )
                 else:
-                    self._initial_active_pocket = None
-                    self._initial_active_tool_id = None
+                    self._initial_active_pocket = prog_init_pocket
+                    self._initial_active_tool_id = prog_init_tool_id
             else:
-                self._initial_active_pocket = None
-                self._initial_active_tool_id = None
+                self._initial_active_pocket = prog_init_pocket
+                self._initial_active_tool_id = prog_init_tool_id
             self._is_m6_machine = is_m6
             self._frame_process_io = frame_process_io
             self._last_m6_frame_index = None
@@ -1928,6 +1999,26 @@ class SimSession:
             self._synced_stock_obj_id = None
             self._sync_cut_stock_to_engines_unlocked()
 
+            prog_override = (
+                self.program_manager.get_manifest_override(self.bundle.machine_id)
+                if self.program_manager is not None
+                else None
+            )
+            if prog_override is None and self._manifest is not None and self._manifest != self.bundle.manifest:
+                self._manifest = self.bundle.manifest
+                self.solver = KinematicTreeSolver(self._manifest)
+                self.collision = CollisionEngine(self._manifest, self._solids)
+                self.sensors = VirtualSensorEngine(self._manifest, self.solver, self._solids)
+                if self.bundle.workpiece_solid is not None:
+                    self.collision.set_dynamic_solid(
+                        WORKPIECE_ID, self.bundle.workpiece_solid, mount_name="workpiece"
+                    )
+                    self.sensors.set_dynamic_solid(
+                        WORKPIECE_ID, self.bundle.workpiece_solid, mount_name="workpiece"
+                    )
+                self._synced_stock_obj_id = None
+                self._sync_cut_stock_to_engines_unlocked()
+
             active_manifest = self._active_manifest_unlocked()
             start_axes = (
                 dict(initial_axes)
@@ -1998,10 +2089,20 @@ class SimSession:
 
             if manifest_override is not None:
                 self._manifest = manifest_override
-            if initial_pocket is not None:
-                self._initial_active_pocket = initial_pocket
-            if initial_tool_id is not None:
-                self._initial_active_tool_id = initial_tool_id
+            else:
+                self._manifest = self.bundle.manifest
+                self.solver = KinematicTreeSolver(self._manifest)
+                self.collision = CollisionEngine(self._manifest, self._solids)
+                self.sensors = VirtualSensorEngine(self._manifest, self.solver, self._solids)
+                if self.bundle.workpiece_solid is not None:
+                    self.collision.set_dynamic_solid(
+                        WORKPIECE_ID, self.bundle.workpiece_solid, mount_name="workpiece"
+                    )
+                    self.sensors.set_dynamic_solid(
+                        WORKPIECE_ID, self.bundle.workpiece_solid, mount_name="workpiece"
+                    )
+            self._initial_active_pocket = initial_pocket
+            self._initial_active_tool_id = initial_tool_id
 
             if wheel_def is not None:
                 wheel_solid = build_tool_link_solid(wheel_def)
@@ -2035,9 +2136,25 @@ class SimSession:
                 None,
             )
 
+            init_cp_wheel_solid = active_wheel_solid
+            init_cp_wheel_geom = active_wheel_geom
+            if (
+                initial_tool_id is not None
+                and self.tooling_manager is not None
+                and (wheel_def is None or initial_tool_id != wheel_def.tool_id)
+            ):
+                _lnk_i, s_t1, g_t1 = self.tooling_manager.mount_playback_tool_for_session(
+                    self.bundle.machine_id,
+                    tool_id=initial_tool_id,
+                )
+                if s_t1 is not None:
+                    init_cp_wheel_solid = s_t1
+                if g_t1 is not None:
+                    init_cp_wheel_geom = g_t1
+
             session_plugin = GrindingSubtractivePlugin(
-                wheel_manifold=active_wheel_solid.manifold,
-                wheel_spec=active_wheel_geom,
+                wheel_manifold=init_cp_wheel_solid.manifold,
+                wheel_spec=init_cp_wheel_geom,
             )
             session_plugin.initialize_workpiece(
                 {
@@ -2707,7 +2824,12 @@ class SimSession:
             target_tool_id = self._initial_active_tool_id
 
         if target_tool_id is not None and self.tooling_manager is not None:
-            if self.active_tool_id != target_tool_id:
+            plugin_wheel_desynced = (
+                isinstance(self.plugin, GrindingSubtractivePlugin)
+                and "grinding_wheel" in self._solids
+                and self.plugin._wheel_manifold is not self._solids["grinding_wheel"].manifold
+            )
+            if self.active_tool_id != target_tool_id or plugin_wheel_desynced:
                 link_id, new_solid, tool_geom = self.tooling_manager.mount_playback_tool_for_session(
                     self.bundle.machine_id,
                     tool_id=target_tool_id,
@@ -6264,12 +6386,18 @@ def create_app(
                     "last_plugin_frame_index": last_idx_f,
                 }
 
+            eff_manifest_override = eff_manifest if eff_manifest != base_manifest else None
+            init_pkt_val = "T1" if w_def_t1 is not None else None
+            init_tid_val = w_def_t1.tool_id if w_def_t1 is not None else None
             program_manager.set_program(
                 bundle.machine_id,
                 compile_res.msteps_doc,
                 syn_res.frames,
                 resolved_prog_name,
                 terminal_checkpoint=term_cp,
+                manifest_override=eff_manifest_override,
+                initial_pocket=init_pkt_val,
+                initial_tool_id=init_tid_val,
             )
 
             fallback_probe: Optional[ProbeTriggerEvent] = None

@@ -266,9 +266,22 @@ def _calibrate_nose_facet_laws(
     d2_tip = float(d1_tip + target_land_mm * math.tan(math.radians(target_primary_deg)))
 
     is_lh_ball = r_flat <= 1e-4 and helix_deg < -1e-4
-    gam_prim_end = 6.0 if r_flat > 1e-4 else (11.5 if is_lh_ball else 8.0)
-    gam_sec_end = 6.0 if r_flat > 1e-4 else (17.5 if is_lh_ball else 14.0)
-    gam_gash_end = 15.0 if r_flat > 1e-4 else (22.0 if is_lh_ball else 16.0)
+    is_tight_pitch_ball = r_flat <= 1e-4 and min_pitch_deg < 76.0
+    gam_prim_end = (
+        6.0
+        if r_flat > 1e-4
+        else (11.5 if is_lh_ball else (14.5 if is_tight_pitch_ball else 8.0))
+    )
+    gam_sec_end = (
+        6.0
+        if r_flat > 1e-4
+        else (17.5 if is_lh_ball else (22.0 if is_tight_pitch_ball else 14.0))
+    )
+    gam_gash_end = (
+        15.0
+        if r_flat > 1e-4
+        else (22.0 if is_lh_ball else (29.0 if is_tight_pitch_ball else 16.0))
+    )
     gam_gash_start = 78.0 if is_lh_ball else 90.0
 
     z_cal_start = max(z_hel_start, z_center - min(4.0, max(2.0, 0.6 * (z_center - z_hel_start))))
@@ -314,11 +327,15 @@ def _calibrate_nose_facet_laws(
         else:
             u_g = max(target_land_mm + 0.40, 1.75 * target_land_mm)
             a_g = min(27.0, max(21.0, s_tgt + 5.0))
-        safe_chord_coef = 0.50 if (d_eff <= 6.5 or is_lh_ball) else 0.46
+        safe_chord_coef = (
+            0.30
+            if is_tight_pitch_ball
+            else (0.50 if (d_eff <= 6.5 or is_lh_ball) else 0.46)
+        )
         max_safe_u = safe_chord_coef * r_tool * math.sin(
             math.radians(min(90.0, min_pitch_deg))
         )
-        u_g = min(max(target_land_mm + 0.32, max_safe_u), u_g)
+        u_g = min(max(target_land_mm + (0.22 if is_tight_pitch_ball else 0.32), max_safe_u), u_g)
         ref_a2_od = max(s_tgt, a2_od) if d_eff <= 6.5 else a2_od
         ref_a2_tip = max(s_tgt, a2_t_val) if d_eff <= 6.5 else a2_t_val
         d_g_od = d2_od + (u_g - target_land_mm) * math.tan(math.radians(ref_a2_od))
@@ -461,6 +478,8 @@ def _calibrate_nose_facet_laws(
                     if law.facet_kind in ("secondary", "gash") and u_cur > 1e-6:
                         if is_lh_ball:
                             cap_frac = 0.28 if law.facet_kind == "secondary" else 0.38
+                        elif is_tight_pitch_ball:
+                            cap_frac = 0.22 if law.facet_kind == "secondary" else 0.28
                         else:
                             cap_frac = 0.36 if law.facet_kind == "secondary" else 0.52
                         max_u_cap = cap_frac * rv * math.radians(min_pitch_deg)

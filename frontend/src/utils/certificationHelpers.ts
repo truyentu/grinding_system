@@ -286,6 +286,7 @@ export function fluteGulletResultToMetrologyReport(
 
   const openCore = Boolean(flute.open_core_defect);
   const hookOvercut = Boolean(flute.rake_hook_overcut);
+  const adjGouged = Boolean(flute.adjacent_flank_gouged);
   const combinedReasons = Array.from(
     new Set([
       ...(flute.undercut_reasons ?? []),
@@ -308,11 +309,13 @@ export function fluteGulletResultToMetrologyReport(
       radialSlice.total_chip_space_area_mm2 ?? null,
     open_core_defect: openCore,
     rake_hook_overcut: hookOvercut,
+    adjacent_flank_gouged: adjGouged,
     rake_profile_2d: flute.rake_profile_2d ?? [],
     od_primary_clearance_deg: flute.measured_od_primary_deg,
     od_secondary_clearance_deg: flute.measured_od_secondary_deg,
     od_land_width_mm: flute.measured_od_land_width_mm,
-    overcut_detected: Boolean(flute.overcut_detected) || openCore || hookOvercut,
+    overcut_detected:
+      Boolean(flute.overcut_detected) || openCore || hookOvercut || adjGouged,
     overcut_reasons: flute.overcut_reasons ?? [],
     primary_clearance_deg: flute.measured_od_primary_deg,
     secondary_clearance_deg: flute.measured_od_secondary_deg,
@@ -321,7 +324,8 @@ export function fluteGulletResultToMetrologyReport(
       Boolean(flute.undercut_detected) ||
       Boolean(flute.overcut_detected) ||
       openCore ||
-      hookOvercut,
+      hookOvercut ||
+      adjGouged,
     undercut_reasons: combinedReasons,
     removed_volume_mm3: subtractive.removed_volume_mm3,
     remaining_volume_mm3: subtractive.remaining_volume_mm3,
@@ -715,6 +719,25 @@ export function normalizeFlutingFromSolidInputs(
       : 1.5;
   }
 
+  let chamfer_width_mm: number | undefined = undefined;
+  let chamfer_angle_deg: number | undefined = undefined;
+  if (end_geometry_mode === "corner_chamfer") {
+    const parsedCw =
+      raw.chamferWidthRaw !== undefined
+        ? Number.parseFloat(raw.chamferWidthRaw)
+        : 0.75;
+    chamfer_width_mm = Number.isFinite(parsedCw)
+      ? Math.round(Math.max(0.15, Math.min(3.5, parsedCw)) * 1000) / 1000
+      : 0.75;
+    const parsedCa =
+      raw.chamferAngleRaw !== undefined
+        ? Number.parseFloat(raw.chamferAngleRaw)
+        : 45.0;
+    chamfer_angle_deg = Number.isFinite(parsedCa)
+      ? Math.round(Math.max(15.0, Math.min(75.0, parsedCa)) * 100) / 100
+      : 45.0;
+  }
+
   let helix_angle_deg: number | null = null;
   if (raw.helixAngleRaw !== undefined && raw.helixAngleRaw.trim() !== "") {
     const parsedHelix = Number.parseFloat(raw.helixAngleRaw);
@@ -734,6 +757,8 @@ export function normalizeFlutingFromSolidInputs(
     core_diameter_end_mm,
     core_taper_deg,
     corner_radius_mm,
+    ...(chamfer_width_mm !== undefined ? { chamfer_width_mm } : {}),
+    ...(chamfer_angle_deg !== undefined ? { chamfer_angle_deg } : {}),
     relief_wheel_recipe_id:
       cycle_mode === "complete_tool_multiwheel" && reliefWheelTrimmed.length > 0
         ? reliefWheelTrimmed

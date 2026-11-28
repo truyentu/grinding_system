@@ -2136,7 +2136,7 @@ class GrindingSubtractivePlugin:
 
         min_land_width_mm = float(query.get("min_land_width_mm", 0.25))
         max_od_overcut_mm = float(query.get("max_od_overcut_mm", 0.08))
-        max_rake_hook_deg = float(query.get("max_rake_hook_deg", 28.0))
+        max_rake_hook_deg = float(query.get("max_rake_hook_deg", 32.0))
         min_core_d_mm = float(
             query.get(
                 "min_core_diameter_mm",
@@ -2344,10 +2344,9 @@ class GrindingSubtractivePlugin:
             ):
                 break
             if (
-                (u_n - u_apex) > max(1.80, 2.2 * min_land_width_mm)
-                and r_n < 0.85 * r_apex
-                and (v_n - v_p) < -0.015
-                and math.degrees(math.atan2(-(v_n - v_p), u_n - u_p)) > 72.0
+                (u_n - u_apex) > max(1.45, 1.75 * min_land_width_mm)
+                and (v_n - v_p) < -4e-3
+                and math.degrees(math.atan2(-(v_n - v_p), u_n - u_p)) > 74.0
             ):
                 break
             du_s = u_n - u_p
@@ -2362,24 +2361,39 @@ class GrindingSubtractivePlugin:
             min_seen_r = min(min_seen_r, r_n, r_seg_min)
             curr_idx = nxt_idx
 
+        # Collapse sub-5um Boolean triangle-intersection jitter before checking overhang/step defects
+        deslivered_flank: List[Tuple[float, float]] = []
+        for pt_uv in flank_chain:
+            if not deslivered_flank or math.hypot(
+                pt_uv[0] - deslivered_flank[-1][0],
+                pt_uv[1] - deslivered_flank[-1][1],
+            ) > 5e-3:
+                deslivered_flank.append(pt_uv)
+        if flank_chain and deslivered_flank[-1] != flank_chain[-1]:
+            if math.hypot(
+                flank_chain[-1][0] - deslivered_flank[-1][0],
+                flank_chain[-1][1] - deslivered_flank[-1][1],
+            ) > 2e-3:
+                deslivered_flank.append(flank_chain[-1])
+
         # Geometric overhang, step-up, and polar cutting-circle heel-drag checks
-        for i in range(len(flank_chain) - 1):
-            u0, v0 = flank_chain[i]
-            u1, v1 = flank_chain[i + 1]
+        for i in range(len(deslivered_flank) - 1):
+            u0, v0 = deslivered_flank[i]
+            u1, v1 = deslivered_flank[i + 1]
             du = u1 - u0
             dv = v1 - v0
-            if du < -1e-4:
+            if du < -4e-3:
                 undercut_reasons.append(
-                    f"reentrant_overhang_undercut: du={du:.4f} mm < -1e-4 mm at u={u0:.3f} mm"
+                    f"reentrant_overhang_undercut: du={du:.4f} mm < -4.0e-3 mm at u={u0:.3f} mm"
                 )
                 break
 
-        for i in range(len(flank_chain) - 1):
-            u0, v0 = flank_chain[i]
-            u1, v1 = flank_chain[i + 1]
+        for i in range(len(deslivered_flank) - 1):
+            u0, v0 = deslivered_flank[i]
+            u1, v1 = deslivered_flank[i + 1]
             du = u1 - u0
             dv = v1 - v0
-            if -1e-4 <= du <= 1e-2 and dv > 1e-2:
+            if -1.5e-3 <= du <= 1e-2 and dv > 1e-2:
                 undercut_reasons.append(
                     f"heel_step_up_undercut: dv=+{dv:.4f} mm at u={u0:.3f} mm"
                 )

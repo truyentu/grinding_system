@@ -856,6 +856,8 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
           targetRadialRakeRaw: radialRakeInput,
           coreTaperDegRaw: coreTaperInput,
           cornerRadiusRaw: cornerRadiusInput,
+          chamferWidthRaw: chamferWidthInput,
+          chamferAngleRaw: chamferAngleInput,
           reliefWheelRecipeIdRaw: reliefWheelRecipeId,
           roughPassesRaw: roughPassesInput,
           finishPassesRaw: finishPassesInput,
@@ -920,6 +922,12 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
             target_radial_rake_deg: fluteTech.target_radial_rake_deg,
             core_taper_deg: fluteTech.core_taper_deg,
             corner_radius_mm: fluteTech.corner_radius_mm,
+            ...(typeof fluteTech.chamfer_width_mm === "number"
+              ? { chamfer_width_mm: fluteTech.chamfer_width_mm }
+              : {}),
+            ...(typeof fluteTech.chamfer_angle_deg === "number"
+              ? { chamfer_angle_deg: fluteTech.chamfer_angle_deg }
+              : {}),
             relief_wheel_recipe_id: fluteTech.relief_wheel_recipe_id ?? null,
             allow_4axis_manual_swivel_setup: true,
             include_pvt_package: true,
@@ -1750,7 +1758,7 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
                         Fluting-from-Solid + Core Taper (M15 · Rake/Gullet PVT)
                       </option>
                       <option value="complete_tool_multiwheel">
-                        Complete Tool from Solid: Multi-Wheel T1/T2 M6 (M15 · PVT)
+                        5-Axis Complete Tool from Solid: Multi-Wheel T1/T2 M6 (M15 · XYZ+B+C PVT)
                       </option>
                     </select>
                   </label>
@@ -1871,7 +1879,9 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
                     </div>
                   )}
 
-                  {camSynthesisMode === "corner_radius" && (
+                  {(camSynthesisMode === "corner_radius" ||
+                    (camSynthesisMode === "complete_tool_multiwheel" &&
+                      endGeometryMode === "corner_radius")) && (
                     <label
                       style={{
                         display: "flex",
@@ -1896,7 +1906,9 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
                     </label>
                   )}
 
-                  {camSynthesisMode === "corner_chamfer" && (
+                  {(camSynthesisMode === "corner_chamfer" ||
+                    (camSynthesisMode === "complete_tool_multiwheel" &&
+                      endGeometryMode === "corner_chamfer")) && (
                     <div
                       style={{
                         display: "grid",

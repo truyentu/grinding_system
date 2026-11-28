@@ -441,6 +441,8 @@ class TrajectoryPlayer:
         self._last_plugin_frame_index = cp.get("last_plugin_frame_index")
         if 0 <= checkpoint_index < len(self.frames) and self.tool_swap_callback is not None:
             self.tool_swap_callback(self.frames[checkpoint_index])
+        elif checkpoint_index < 0 and self.frames and self.tool_swap_callback is not None:
+            self.tool_swap_callback(self.frames[0])
         self._sync_plugin_stock_to_engines_if_needed()
 
     def _rewind_latches_after(self, index: int) -> None:
@@ -657,6 +659,8 @@ class TrajectoryPlayer:
             return self._evaluate_single_step(index, run_plugin=run_plugin)
 
         if -1 not in self._plugin_checkpoints:
+            if self.frames and self.tool_swap_callback is not None:
+                self.tool_swap_callback(self.frames[0])
             self._save_checkpoint(-1)
 
         expected_next = 0 if self._last_plugin_frame_index is None else (self._last_plugin_frame_index + 1)

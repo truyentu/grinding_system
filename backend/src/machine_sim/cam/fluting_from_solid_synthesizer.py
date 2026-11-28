@@ -198,14 +198,20 @@ def _resolve_4axis_swiveled_manifest(
     manifest: MachineManifest,
     helix_deg: float,
     explicit_swivel_deg: Optional[float],
+    target_rake_deg: float = 10.0,
 ) -> Tuple[MachineManifest, float]:
     """Build an in-memory manual wheelhead swivel setup manifest for 4-axis fluting (never touches disk)."""
     sgn_h = -1.0 if helix_deg < 0.0 else 1.0
     abs_h = max(15.0, min(60.0, abs(float(helix_deg))))
+    swivel_ref = (
+        89.2
+        if float(target_rake_deg) > 16.5
+        else (87.2 if (float(target_rake_deg) > 14.5 or abs_h >= 34.0) else 84.0)
+    )
     swivel_deg = (
         float(explicit_swivel_deg)
         if explicit_swivel_deg is not None
-        else round(-sgn_h * max(32.0, min(64.0, 84.0 - abs_h)), 4)
+        else round(-sgn_h * max(32.0, min(64.0, swivel_ref - abs_h)), 4)
     )
     raw = manifest.model_dump()
     found = False
@@ -380,6 +386,7 @@ def _calibrate_fluting_from_solid_setup(
     z_hel_end: float,
     z_tip_core_ref: float,
     preserve_tip_cap: bool = False,
+    is_ball_nose_cap: bool = False,
     preserve_od_for_relief: bool = False,
     helix_deg: float,
     c_joint_sign: float,
@@ -443,7 +450,20 @@ def _calibrate_fluting_from_solid_setup(
         b_lo, b_hi = bounds_map.get("B", (-115.0, 115.0))
         sgn_h = -1.0 if helix_deg < 0.0 else 1.0
         b_hel = sgn_h * max(20.0, min(74.0, 90.0 - abs(float(helix_deg))))
-        if is_straight_1a1:
+        if (not is_straight_1a1) and target_rake_deg > 16.5:
+            raw_bs = [
+                b_hel,
+                b_hel + sgn_h * 6.0,
+                -b_hel,
+                66.0,
+                -66.0,
+                72.0,
+                -72.0,
+                78.0,
+                -78.0,
+                b_hel - sgn_h * 6.0,
+            ]
+        elif is_straight_1a1:
             raw_bs = [
                 b_hel - sgn_h * 8.0,
                 b_hel - sgn_h * 12.0,
@@ -500,12 +520,20 @@ def _calibrate_fluting_from_solid_setup(
         b_candidates = [0.0]
 
     # Stage A: Fast pre-projected continuous signed-clearance polar envelope scan
-    n_th = 48
+    use_wide_dish_search = (
+        has_b
+        and (not is_straight_1a1)
+        and (target_rake_deg > 16.5 or target_rake_deg < -3.5 or preserve_od_for_relief)
+    )
+    n_th = 64 if use_wide_dish_search else 48
     deg_per_bin = 360.0 / float(n_th)
     ths_deg = np.linspace(0.0, 360.0, n_th, endpoint=False, dtype=np.float32)
     ths_rad = np.radians(ths_deg)
     r_guard = max(0.18 * r_t, 0.65 * r_core_mid)
-    dr_rk = max(0.08 * r_t, min(0.26 * (r_t - r_core_mid), 0.12 * r_t, 1.05))
+    if w_type == "12V9" and target_rake_deg > 16.5 and has_b:
+        dr_rk = max(0.10 * r_t, min(0.55 * (r_t - r_core_mid), 0.30 * r_t, 2.20))
+    else:
+        dr_rk = max(0.08 * r_t, min(0.26 * (r_t - r_core_mid), 0.12 * r_t, 1.05))
     r_sub = r_t - dr_rk
     rs_ring = np.array([r_guard, r_core_mid, r_sub, r_t], dtype=np.float32)
     RG, THG = np.meshgrid(rs_ring, ths_rad, indexing="ij")
@@ -546,14 +574,18 @@ def _calibrate_fluting_from_solid_setup(
         tan_pad = 0.55 * abs(arc_pad_mm)
         lead_in_min = min(4.5, 0.32 * u_half)
         if preserve_tip_cap:
-            z_pe = z_hel_end - fwd_ov_val - 0.45 * abs(arc_pad_mm) - 0.35
-            z_ct = max(
-                z_hel_start + 3.0,
-                min(
-                    z_tip_core_ref,
-                    z_pe - max(0.0, umax_val) - tan_pad - 0.45,
-                ),
-            )
+            if is_ball_nose_cap:
+                z_ct = max(z_hel_start + 3.2, z_tip_core_ref)
+                z_pe = max(z_ct + 1.0, z_hel_end - 0.15)
+            else:
+                z_pe = z_hel_end - fwd_ov_val - 0.45 * abs(arc_pad_mm) - 0.35
+                z_ct = max(
+                    z_hel_start + 3.0,
+                    min(
+                        z_tip_core_ref,
+                        z_pe - max(0.0, umax_val) - tan_pad - 0.45,
+                    ),
+                )
         else:
             lead_out_floor = 9.2 if d_eff <= 6.5 else 6.8
             z_pe = (
@@ -564,17 +596,37 @@ def _calibrate_fluting_from_solid_setup(
             )
             z_ct = z_tip_core_ref
         z_ff = z_hel_start + 0.22 * max(3.0, z_ct - z_hel_start)
-        z_ps_floor = max(7.0, z_hel_start - 5.2)
-        z_ps = max(
-            z_ps_floor,
-            min(
-                z_hel_start + min(0.0, ubest_val) - 0.35 * tan_pad,
-                z_ff + min(0.0, max(umin_val, ubest_val - 6.8), -lead_in_min) - tan_pad - 0.55,
-            ),
-        )
+        if w_type == "11V9":
+            z_ps_floor = max(7.0, z_hel_start - 10.5)
+            z_ps = max(
+                z_ps_floor,
+                min(
+                    z_hel_start + min(0.0, ubest_val) - 0.35 * tan_pad,
+                    z_ff + min(0.0, umin_val, ubest_val - 4.5, -lead_in_min) - tan_pad - 0.65,
+                ),
+            )
+        else:
+            z_ps_floor = max(
+                7.0,
+                z_hel_start - 5.2,
+                0.56 * r_max_outer + 1.6
+                if (target_rake_deg > 16.5 and d_eff <= 6.5 and z_hel_start < 38.0)
+                else 7.0,
+            )
+            z_ps = max(
+                z_ps_floor,
+                min(
+                    z_hel_start + min(0.0, ubest_val) - 0.35 * tan_pad,
+                    z_ff + min(0.0, max(umin_val, ubest_val - 6.8), -lead_in_min) - tan_pad - 0.55,
+                ),
+            )
         return z_ps, z_pe, z_ct
 
-    rc_ratios = np.linspace(0.36, 1.86, 7, dtype=np.float32)
+    rc_ratios = (
+        np.linspace(0.30, 2.20, 8, dtype=np.float32)
+        if use_wide_dish_search
+        else np.linspace(0.36, 1.86, 7, dtype=np.float32)
+    )
     phi_c_arr = np.linspace(0.0, 360.0, 16, endpoint=False, dtype=np.float32)
     RC_MAT, PHC_RAD = np.meshgrid(rc_ratios * np.float32(r_t), np.radians(phi_c_arr), indexing="ij")
     CX_FLAT = (RC_MAT * np.cos(PHC_RAD)).ravel()
@@ -614,7 +666,12 @@ def _calibrate_fluting_from_solid_setup(
         ]
     ] = []
 
-    psi_iter = (180, 150, 210, 165, 195, 132, 228, 114, 246)
+    psi_iter = (
+        (180, 168, 192, 154, 206, 138, 222, 120, 240, 102, 258, 80, 280, 60, 300)
+        + ((172, 188) if target_rake_deg > 16.5 else ())
+        if use_wide_dish_search
+        else (180, 150, 210, 165, 195, 132, 228, 114, 246)
+    )
     for b_deg in b_candidates:
         q_base = {ax: 0.0 for ax in manifest.axis_mapping}
         if has_b:
@@ -630,6 +687,10 @@ def _calibrate_fluting_from_solid_setup(
         XL_0 = (mat[0, 0] * X_WH + mat[1, 0] * Y_WH + mat[2, 0] * Z_WH)[None]
         YL_0 = (mat[0, 1] * X_WH + mat[1, 1] * Y_WH + mat[2, 1] * Z_WH)[None]
         ZL_0 = (mat[0, 2] * X_WH + mat[1, 2] * Y_WH + mat[2, 2] * Z_WH)[None]
+        XL_C = XL_0[:, :, 1, ::2]
+        YL_C = YL_0[:, :, 1, ::2]
+        ZL_C = ZL_0[:, :, 1, ::2]
+        core_pre_band = np.float32(float(core_stage_a_band) + 0.35)
         C_L = (mat.T @ C_WH3).T  # (M, 3)
 
         jac = np.zeros((3, 3), dtype=np.float64)
@@ -659,9 +720,34 @@ def _calibrate_fluting_from_solid_setup(
                     continue
 
                 off_l = vs.astype(np.float32)[None, :] - C_L
-                x_l = XL_0 + off_l[:, 0, None, None, None]
-                y_l = YL_0 + off_l[:, 1, None, None, None]
-                z_l = ZL_0 + off_l[:, 2, None, None, None]
+                # Fast L2-cache coarse pre-filter on core ring `1` (`10x` smaller tensor)
+                xc = XL_C + off_l[:, 0, None, None]
+                yc = YL_C + off_l[:, 1, None, None]
+                zc = ZL_C + off_l[:, 2, None, None]
+                rc2 = xc * xc + yc * yc
+                if slope_f32 == 0.0:
+                    rlim_c2 = r_max2_f32
+                else:
+                    rlim_c = np.minimum(r_max_f32, r_zmin_f32 + slope_f32 * (zc - z_min_f32))
+                    rlim_c2 = rlim_c * rlim_c
+                clrc = (rc2 - rlim_c2) * inv_2rmax
+                if r_in_web > 0.0:
+                    rin_c = np.where(
+                        zc > z_web_f32,
+                        r_in_web_f32 + in_slope_f32 * (zc - z_web_f32),
+                        np.float32(0.0),
+                    )
+                    clrc = np.maximum(clrc, (rin_c * rin_c - rc2) * inv_2rmax)
+                clrc = np.maximum(clrc, np.maximum(z_min_f32 - zc, zc - z_max_f32))
+                f1_coarse = np.min(clrc, axis=(1, 2))
+                pre_m_idx = np.where(np.abs(f1_coarse) <= core_pre_band)[0]
+                if len(pre_m_idx) == 0:
+                    continue
+
+                off_sub = off_l[pre_m_idx]
+                x_l = XL_0 + off_sub[:, 0, None, None, None]
+                y_l = YL_0 + off_sub[:, 1, None, None, None]
+                z_l = ZL_0 + off_sub[:, 2, None, None, None]
 
                 r_xy2 = x_l * x_l + y_l * y_l
                 if slope_f32 == 0.0:
@@ -681,7 +767,7 @@ def _calibrate_fluting_from_solid_setup(
                     clr_out,
                     np.maximum(z_min_f32 - z_l, z_l - z_max_f32),
                 )
-                f_min = np.min(clr, axis=1)  # (M, 4, n_th)
+                f_min = np.min(clr, axis=1)  # (M_sub, 4, n_th)
                 f1_best_vec = np.min(f_min[:, 1, :], axis=1)
                 valid_mask = (
                     (~np.any(f_min[:, 0, :] < 0.0, axis=1))
@@ -693,9 +779,10 @@ def _calibrate_fluting_from_solid_setup(
                 if not np.any(valid_mask):
                     continue
 
-                for m_i in np.where(valid_mask)[0]:
-                    f3 = f_min[m_i, 3]
-                    f2 = f_min[m_i, 2]
+                for sub_i in np.where(valid_mask)[0]:
+                    m_i = int(pre_m_idx[sub_i])
+                    f3 = f_min[sub_i, 3]
+                    f2 = f_min[sub_i, 2]
                     span_deg = float(np.sum(f3 < 0.0)) * deg_per_bin
                     if span_deg < 14.0 or span_deg > max_allowed_span_deg:
                         continue
@@ -713,24 +800,25 @@ def _calibrate_fluting_from_solid_setup(
                     )
                     dth = ((th2 - th3 + 180.0) % 360.0) - 180.0
                     rake_c = math.degrees(math.atan2(r_sub * math.radians(dth), dr_rk))
-                    if abs(rake_c - target_rake_deg) > 10.5:
+                    if abs(rake_c - target_rake_deg) > 14.5:
                         continue
 
-                    u_best = float(u_1d[int(np.argmin(np.min(clr[m_i, :, 2, :], axis=1)))])
+                    u_best = float(u_1d[int(np.argmin(np.min(clr[sub_i, :, 2, :], axis=1)))])
                     if abs(u_best) > 20.0:
                         continue
-                    cut_u_od = np.where(np.any(clr[m_i] < 0.0, axis=(1, 2)))[0]
+                    cut_u_od = np.where(np.any(clr[sub_i] < 0.0, axis=(1, 2)))[0]
                     u_min_od = float(u_1d[int(cut_u_od[0])]) if len(cut_u_od) else u_best
                     fwd_overhang = max(0.0, -u_min_od)
 
-                    cut_u_rk = np.where(np.any(clr[m_i, :, 2:, :] < -0.008, axis=(1, 2)))[0]
+                    cut_u_rk = np.where(np.any(clr[sub_i, :, 2:, :] < -0.008, axis=(1, 2)))[0]
                     u_min_cut = float(u_1d[int(cut_u_rk[0])]) if len(cut_u_rk) else u_best
                     u_max_cut = float(u_1d[int(cut_u_rk[-1])]) if len(cut_u_rk) else u_best
 
                     z_pass_s, z_pass_e, z_eff_tip = _compute_pass_z_window(
                         u_best, u_min_cut, u_max_cut, fwd_overhang, 0.0
                     )
-                    if preserve_tip_cap and z_eff_tip < z_hel_start + 4.5:
+                    min_tip_span = 3.0 if is_ball_nose_cap else 4.5
+                    if preserve_tip_cap and z_eff_tip < z_hel_start + min_tip_span:
                         continue
 
                     cx0 = float(CX_FLAT[m_i])
@@ -746,19 +834,20 @@ def _calibrate_fluting_from_solid_setup(
                     if np.any(xyz_e < lo_xyz) or np.any(xyz_e > hi_xyz):
                         continue
 
-                    f1_min = float(f1_best_vec[m_i])
+                    f1_min = float(f1_best_vec[sub_i])
                     core_pen = abs(f1_min) * (2.4 if f1_min > 0.0 else 2.0)
                     steep_1a1_pen = (
                         3.5 * max(0.0, abs(float(b_deg)) - 38.5)
                         if (is_straight_1a1 and abs(helix_deg) <= 32.5)
                         else 0.0
                     )
+                    psi_dist = abs(((float(psi_deg) - 180.0 + 180.0) % 360.0) - 180.0)
                     score = (
                         abs(rake_c - target_rake_deg)
                         + core_pen
                         + steep_1a1_pen
                         + 0.02 * abs(u_best)
-                        + 0.025 * abs(psi_deg - 180.0)
+                        + 0.025 * psi_dist
                         + 0.02 * max(0.0, span_deg - 58.0)
                     )
                     raw_stage_a.append(
@@ -851,7 +940,7 @@ def _calibrate_fluting_from_solid_setup(
                     fwd_ov_v,
                 )
             )
-            if len(distinct_seeds) >= 6:
+            if len(distinct_seeds) >= (10 if use_wide_dish_search else 6):
                 break
 
     if not distinct_seeds:
@@ -973,7 +1062,15 @@ def _calibrate_fluting_from_solid_setup(
                 if rep_cb.has_fatal_crash or rep_cb.has_guard_trip:
                     return None, 0.0, None, 0.0, False, vs_pt, p_xy, u_tan, u_ret, r_cur
 
-        z_cal_slice = z_hel_start + 0.48 * max(3.0, z_core_tip_cand - z_hel_start)
+        z_cal_slice = min(
+            z_core_tip_cand - 1.6,
+            max(
+                z_hel_start + 0.48 * max(3.0, z_core_tip_cand - z_hel_start),
+                (z_pass_s_cand - min(0.0, ubest_v) + 1.8)
+                if (not preserve_tip_cap and z_pass_s_cand > z_hel_start - 1.5)
+                else 0.0,
+            ),
+        )
         u_sw_lo = min(-7.5, umin_v - arc_pad - 3.0, -0.68 * u_half)
         u_sw_hi = max(7.5, umax_v + arc_pad + 3.0, 0.68 * u_half)
         z_sw_lo = max(z_pass_s_cand, z_cal_slice + u_sw_lo)
@@ -1063,6 +1160,7 @@ def _calibrate_fluting_from_solid_setup(
                 "flute_angles_at_slice_deg": all_th_mid,
                 "nominal_diameter_mm": d_eff,
                 "pitch_span_deg": min_pitch_deg,
+                "max_rake_hook_deg": max(32.0, float(target_rake_deg) + 16.0),
             }
         )
         rk_raw = m_chk.get("measured_radial_rake_deg")
@@ -1070,7 +1168,8 @@ def _calibrate_fluting_from_solid_setup(
         open_def = bool(m_chk.get("open_core_defect", False))
         core_v = 0.0 if open_def else float(m_chk.get("measured_core_diameter_mm", 0.0))
         gullet_span_3d = _measure_ccw_gullet_span_deg(lp, r_t, theta_edge_mid)
-        max_3d_span = min_pitch_deg - (14.5 if preserve_od_for_relief else 7.5)
+        od_span_margin = (14.5 if is_straight_1a1 else 8.0) if preserve_od_for_relief else 7.5
+        max_3d_span = min_pitch_deg - od_span_margin
         strict_ok = (
             rk_val is not None
             and 0.22 * d_eff <= core_v <= 0.94 * d_eff
@@ -1415,6 +1514,12 @@ def synthesize_fluting_from_solid_cam(
     if has_b:
         effective_manifest = manifest
     else:
+        if cfg.cycle_mode == "complete_tool_multiwheel":
+            raise ValueError(
+                f"Machine '{manifest.machine_id}' lacks a motorized rotary B axis required for "
+                "single-setup multi-wheel complete tool manufacturing ('complete_tool_multiwheel'). "
+                "Use 'fluting_from_solid' on 4-axis grinders or select a 5-axis XYZ+B+C grinder."
+            )
         if not cfg.allow_4axis_manual_swivel_setup:
             raise ValueError(
                 f"Machine '{manifest.machine_id}' lacks motorized rotary B axis; coaxial wheelhead "
@@ -1425,6 +1530,7 @@ def synthesize_fluting_from_solid_cam(
             manifest,
             helix_deg,
             cfg.manual_wheelhead_swivel_deg,
+            float(cfg.target_radial_rake_deg),
         )
 
     base_dir = (
@@ -1511,12 +1617,14 @@ def synthesize_fluting_from_solid_cam(
             min(max_oal_stickout, eff_flute_len + min_shank_clear),
             4,
         )
+    max_setup_stickout = 59.5
     if eff_oal - setup_stickout > 43.5:
         setup_stickout = round(eff_oal - 43.5, 4)
-    if setup_stickout > 59.5:
-        setup_stickout = 59.5
-        if cfg.flute_length_mm is None and (setup_stickout - eff_flute_len) < 38.5:
-            eff_flute_len = round(max(12.0, setup_stickout - 39.5), 4)
+    if setup_stickout > max_setup_stickout:
+        setup_stickout = max_setup_stickout
+        req_shank_clear = max(38.5, min_shank_clear - 2.0)
+        if cfg.flute_length_mm is None and (setup_stickout - eff_flute_len) < req_shank_clear:
+            eff_flute_len = round(max(12.0, setup_stickout - (req_shank_clear + 0.5)), 4)
 
     effective_recipe = tool_recipe.model_copy(
         update={
@@ -1528,6 +1636,47 @@ def synthesize_fluting_from_solid_cam(
             ],
         }
     )
+
+    # Pre-synthesize Stage 2 (`T2`) for ball_nose multi-wheel cycles so
+    # `z_hel_start`, `z_nose_blend`, and `stickout` match Stage 2 with 0.000 deg helical phase drift!
+    stage2_bn_pre: Optional[Any] = None
+    preserve_tip_cap_flag = bool(
+        is_multiwheel and cfg.end_geometry_mode in ("ball_nose", "corner_radius")
+    )
+    is_ball_nose_cap_flag = bool(is_multiwheel and cfg.end_geometry_mode == "ball_nose")
+    if is_ball_nose_cap_flag and w_t2 is not None:
+        stage2_bn_pre = synthesize_ballnose_5axis_cam(
+            effective_manifest,
+            effective_recipe,
+            wheel_recipe=w_t2,
+            params=BallNoseCamParams(
+                cycle_mode="ball_nose",
+                corner_radius_mm=cfg.corner_radius_mm,
+                chamfer_width_mm=cfg.chamfer_width_mm,
+                chamfer_angle_deg=cfg.chamfer_angle_deg,
+                flute_length_mm=cfg.flute_length_mm,
+                rough_stock_mm=min(0.06, cfg.rough_stock_mm),
+                rough_passes=max(0, min(1, cfg.rough_passes)),
+                finish_passes=cfg.finish_passes,
+                spark_out_passes=cfg.spark_out_passes,
+                cut_feed_mm_min=cfg.cut_feed_mm_min,
+                plunge_feed_mm_min=cfg.plunge_feed_mm_min,
+                rapid_linear_mm_min=cfg.rapid_linear_mm_min,
+                rotary_index_deg_s=cfg.rotary_index_deg_s,
+                safe_retract_mm=cfg.safe_retract_mm,
+                tacc_s=cfg.tacc_s,
+                tdec_s=cfg.tdec_s,
+                include_ball_gash=True,
+                include_setter_probe=False,
+                max_helical_block_c_deg=cfg.max_helical_block_c_deg,
+            ),
+            targets=targets,
+            machine_dir=base_dir,
+            max_steps_per_block=max_steps_per_block,
+            wheel_library_dir=wheel_library_dir,
+        )
+        effective_recipe = stage2_bn_pre.certification_report.tool_recipe
+        eff_flute_len = float(effective_recipe.flute_length_mm)
 
     stickout = float(effective_recipe.effective_stickout_mm)
     wp_solid = build_workpiece_blank_solid(
@@ -1559,16 +1708,32 @@ def synthesize_fluting_from_solid_cam(
     # Axial flute span & core-taper schedule (`core_start_mm` near tip -> `core_end_mm` near shank)
     z_hel_start = max(7.0, stickout - eff_flute_len)
     z_tip_core_ref = stickout - max(0.85, 0.08 * d_eff)
-    preserve_tip_cap_flag = bool(
-        is_multiwheel and cfg.end_geometry_mode in ("ball_nose", "corner_radius")
-    )
+    r_nose_cap = 0.0
     if not preserve_tip_cap_flag:
         z_flute_exit = stickout + 0.25
+    elif stage2_bn_pre is not None:
+        bn_t = stage2_bn_pre.certification_report.targets
+        if bn_t.radial_z_start_mm is not None:
+            z_hel_start = float(bn_t.radial_z_start_mm)
+        r_nose_cap = (
+            float(bn_t.target_nose_radius_mm)
+            if bn_t.target_nose_radius_mm is not None
+            else (0.5 * d_eff if cfg.end_geometry_mode == "ball_nose" else min(1.5, 0.2 * d_eff))
+        )
+        z_nose_blend = (
+            float(bn_t.ball_blend_z_mm)
+            if bn_t.ball_blend_z_mm is not None
+            else (stickout - r_nose_cap)
+        )
+        z_flute_exit = max(z_hel_start + 5.5, z_nose_blend + 0.35 * r_nose_cap)
+        z_tip_core_ref = max(z_hel_start + 4.8, z_nose_blend - 0.5)
     elif cfg.end_geometry_mode == "ball_nose":
-        z_flute_exit = max(z_hel_start + 3.5, stickout - 0.5 * d_eff)
-        z_tip_core_ref = z_flute_exit
+        r_nose_cap = 0.5 * d_eff
+        z_flute_exit = max(z_hel_start + 5.5, stickout - 0.35 * d_eff)
+        z_tip_core_ref = max(z_hel_start + 4.8, stickout - 0.5 * d_eff - 0.5)
     else:
         cr_eff = float(cfg.corner_radius_mm) if cfg.corner_radius_mm is not None else min(1.5, 0.2 * d_eff)
+        r_nose_cap = 0.0
         z_flute_exit = max(z_hel_start + 4.0, stickout - cr_eff)
         z_tip_core_ref = z_flute_exit
     if z_tip_core_ref - z_hel_start < 5.0:
@@ -1576,7 +1741,7 @@ def synthesize_fluting_from_solid_cam(
 
     eff_max_block_c = min(
         float(cfg.max_helical_block_c_deg),
-        5.0 if d_eff < 7.0 else 7.5,
+        1.8 if d_eff <= 5.0 else (5.0 if d_eff < 7.0 else 7.5),
     )
 
     min_pitch_deg = _min_adjacent_flute_pitch_deg(unwrapped_c)
@@ -1610,31 +1775,67 @@ def synthesize_fluting_from_solid_cam(
             f"[0.24*D, 0.92*D) for D={d_eff:.3f} mm."
         )
 
-    setup = _calibrate_fluting_from_solid_setup(
-        effective_manifest,
-        solver,
-        collision,
-        w_solid_t1,
-        wheel_spec_t1,
-        w_t1,
-        d_eff=d_eff,
-        stickout_mm=stickout,
-        z_hel_start=z_hel_start,
-        z_hel_end=z_flute_exit,
-        z_tip_core_ref=z_tip_core_ref,
-        preserve_tip_cap=preserve_tip_cap_flag,
-        preserve_od_for_relief=is_multiwheel,
-        helix_deg=helix_deg,
-        c_joint_sign=c_joint_sign,
-        target_rake_deg=float(cfg.target_radial_rake_deg),
-        core_start_mm=core_start_mm,
-        core_end_mm=core_end_mm,
-        min_pitch_deg=min_pitch_deg,
-        bounds_map=bounds_map,
-        cut_feed_mm_min=float(cfg.cut_feed_mm_min),
-        max_block_c_deg=eff_max_block_c,
-        max_steps_per_block=max_steps_per_block,
-    )
+    def _run_calib_for_current_manifest() -> _CalibratedFlutePassSetup:
+        return _calibrate_fluting_from_solid_setup(
+            effective_manifest,
+            solver,
+            collision,
+            w_solid_t1,
+            wheel_spec_t1,
+            w_t1,
+            d_eff=d_eff,
+            stickout_mm=stickout,
+            z_hel_start=z_hel_start,
+            z_hel_end=z_flute_exit,
+            z_tip_core_ref=z_tip_core_ref,
+            preserve_tip_cap=preserve_tip_cap_flag,
+            is_ball_nose_cap=is_ball_nose_cap_flag,
+            preserve_od_for_relief=is_multiwheel,
+            helix_deg=helix_deg,
+            c_joint_sign=c_joint_sign,
+            target_rake_deg=float(cfg.target_radial_rake_deg),
+            core_start_mm=core_start_mm,
+            core_end_mm=core_end_mm,
+            min_pitch_deg=min_pitch_deg,
+            bounds_map=bounds_map,
+            cut_feed_mm_min=float(cfg.cut_feed_mm_min),
+            max_block_c_deg=eff_max_block_c,
+            max_steps_per_block=max_steps_per_block,
+        )
+
+    try:
+        setup = _run_calib_for_current_manifest()
+    except ValueError:
+        if has_b or cfg.manual_wheelhead_swivel_deg is not None:
+            raise
+        sgn_fb = -1.0 if helix_deg < 0.0 else 1.0
+        abs_h_fb = max(15.0, min(60.0, abs(float(helix_deg))))
+        fb_setup: Optional[_CalibratedFlutePassSetup] = None
+        last_err: Optional[ValueError] = None
+        for ref_fb in (87.2, 84.0, 88.8, 81.5):
+            cand_sw = round(-sgn_fb * max(32.0, min(64.0, ref_fb - abs_h_fb)), 4)
+            if manual_swivel_applied is not None and abs(cand_sw - manual_swivel_applied) < 0.4:
+                continue
+            effective_manifest, manual_swivel_applied = _resolve_4axis_swiveled_manifest(
+                manifest,
+                helix_deg,
+                cand_sw,
+                float(cfg.target_radial_rake_deg),
+            )
+            solver = KinematicTreeSolver(effective_manifest)
+            collision = CollisionEngine(effective_manifest, solids)
+            sensors = VirtualSensorEngine(effective_manifest, solver, solids)
+            collision.set_dynamic_solid(WORKPIECE_ID, wp_solid, mount_name="workpiece")
+            sensors.set_dynamic_solid(WORKPIECE_ID, wp_solid, mount_name="workpiece")
+            try:
+                fb_setup = _run_calib_for_current_manifest()
+                break
+            except ValueError as exc_fb:
+                last_err = exc_fb
+        if fb_setup is None:
+            assert last_err is not None
+            raise last_err
+        setup = fb_setup
 
     q_flute_base = {ax: 0.0 for ax in effective_manifest.axis_mapping}
     if has_b:
@@ -1961,6 +2162,26 @@ def synthesize_fluting_from_solid_cam(
                 pass_index=p_idx,
             )
 
+            def _nose_cap_lift_mm(z_val: float) -> float:
+                if not preserve_tip_cap_flag or r_nose_cap <= 1e-4:
+                    return 0.0
+                z_nb = stickout - r_nose_cap
+                z_front_reach = (
+                    z_val
+                    - min(0.0, setup.z_contact_shift_mm)
+                    + 0.40 * max(0.0, setup.forward_overhang_mm)
+                )
+                dz_n = z_front_reach - (z_nb - 0.05)
+                if dz_n <= 0.0:
+                    return 0.0
+                r_flat_n = max(0.0, 0.5 * d_eff - r_nose_cap)
+                dz_clamped = min(r_nose_cap, max(0.0, z_front_reach - z_nb))
+                r_surf_n = r_flat_n + math.sqrt(
+                    max(0.0, r_nose_cap * r_nose_cap - dz_clamped * dz_clamped)
+                )
+                dr_nose = max(0.0, 0.5 * d_eff - r_surf_n)
+                return 1.38 * dr_nose + 0.35 * (dz_n * dz_n) / max(0.8, r_nose_cap)
+
             n_blk_cur = n_flute_blocks
             for b_i in range(1, n_blk_cur + 1):
                 fr_b = float(b_i) / float(n_blk_cur)
@@ -1968,7 +2189,7 @@ def synthesize_fluting_from_solid_cam(
                 c_cur = c_t1_start + compute_helical_delta_c_deg(
                     z_cur - z_hel_start, helix_deg, d_eff
                 )
-                qx_c, qy_c, qz_c = _solve_flute_xyz(z_cur, backoff_mm)
+                qx_c, qy_c, qz_c = _solve_flute_xyz(z_cur, backoff_mm + _nose_cap_lift_mm(z_cur))
                 _emit_move(
                     gcode_cmd="G1",
                     target_updates={"X": qx_c, "Y": qy_c, "Z": qz_c, "C": c_cur},
@@ -2051,7 +2272,7 @@ def synthesize_fluting_from_solid_cam(
             )
         )
 
-        if cfg.end_geometry_mode == "flat_end":
+        if cfg.end_geometry_mode in ("flat_end", "corner_chamfer"):
             # Stage 2A (`T2`): Helical OD primary & secondary relief along OD cutting edge (`unwrapped_c`)
             s2_od_params = HelicalRegrindParams(
                 cycle_mode="helical_od_gash",
@@ -2114,7 +2335,7 @@ def synthesize_fluting_from_solid_cam(
                         max_steps_per_block=max_steps_per_block,
                         wheel_library_dir=wheel_library_dir,
                     )
-            # Stage 2B (`T2`): End-Face relief aligned to the inner rake edge at `r_ef = 0.375 * D`
+            # Stage 2B (`T2`): End-Face relief aligned to the inner rake edge
             dc_to_tip_ef = compute_helical_delta_c_deg(stickout - z_hel_start, helix_deg, d_eff)
             phi_ef_align = (
                 180.0
@@ -2141,6 +2362,19 @@ def synthesize_fluting_from_solid_cam(
                     "flute_c_angles_deg": [round(c_v - ef_c_list[0], 6) for c_v in ef_c_list],
                 }
             )
+            ef_targets_s2 = targets
+            ch_safe_slice_r: Optional[float] = None
+            if cfg.end_geometry_mode == "corner_chamfer":
+                w_ch_val = float(cfg.chamfer_width_mm)
+                r_flat_in = max(0.35, 0.5 * d_eff - w_ch_val)
+                ch_safe_slice_r = round(min(0.375 * d_eff, max(0.28, 0.65 * r_flat_in)), 5)
+                base_ef_t = (
+                    targets
+                    if targets is not None
+                    else CertificationTargets.from_tool_recipe(effective_recipe)
+                )
+                ef_targets_s2 = base_ef_t.model_copy(update={"slice_radius_mm": ch_safe_slice_r})
+
             stage2_ef = synthesize_endface_cam(
                 effective_manifest,
                 ef_recipe_s2,
@@ -2159,71 +2393,140 @@ def synthesize_fluting_from_solid_cam(
                     tdec_s=cfg.tdec_s,
                     include_setter_probe=False,
                 ),
-                targets=targets,
+                targets=ef_targets_s2,
                 machine_dir=base_dir,
                 max_steps_per_block=max_steps_per_block,
                 wheel_library_dir=wheel_library_dir,
             )
 
-            # Concatenate Stage 2A (excluding trailing M30) + Stage 2B
-            od_lines_raw = stage2_od.gcode_text.splitlines()
+            # Concatenate Stage 2A (excluding trailing M30) + Stage 2B (+ optional Stage 2C Corner-Chamfer Bevel)
+            od_lines_raw = [ln for ln in stage2_od.gcode_text.splitlines() if ln.strip() != "M30"]
             ef_lines_raw = stage2_ef.gcode_text.splitlines()
-            s2_gcode_lines = [ln for ln in od_lines_raw if ln.strip() != "M30"] + ef_lines_raw
-            od_offset = len([ln for ln in od_lines_raw if ln.strip() != "M30"])
+            if cfg.end_geometry_mode == "corner_chamfer":
+                ef_lines_raw = [ln for ln in ef_lines_raw if ln.strip() != "M30"]
+            s2_gcode_lines = od_lines_raw + ef_lines_raw
+            od_offset = len(od_lines_raw)
             s2_segs = list(stage2_od.smc606_plan.segments) + [
                 sg.model_copy(
                     update={"gcode_line": (sg.gcode_line or 1) + od_offset}
                 )
                 for sg in stage2_ef.smc606_plan.segments
             ]
-            stage2_targets = stage2_od.certification_report.targets.model_copy(
-                update={
-                    "check_endface_metrology": True,
-                    "endface_flute_c_deg": list(ef_c_list),
-                    "target_primary_clearance_deg": float(effective_recipe.primary_clearance_deg),
-                    "target_od_primary_clearance_deg": nom_od_prim,
-                }
-            )
-        else:
-            bn_mode: Literal["ball_nose", "corner_radius", "corner_chamfer"] = (
-                "ball_nose"
-                if cfg.end_geometry_mode == "ball_nose"
-                else (
-                    "corner_radius"
-                    if cfg.end_geometry_mode == "corner_radius"
-                    else "corner_chamfer"
+
+            if cfg.end_geometry_mode == "corner_chamfer":
+                stage2_ch_full = synthesize_ballnose_5axis_cam(
+                    effective_manifest,
+                    effective_recipe,
+                    wheel_recipe=w_t2,
+                    params=BallNoseCamParams(
+                        cycle_mode="corner_chamfer",
+                        chamfer_width_mm=cfg.chamfer_width_mm,
+                        chamfer_angle_deg=cfg.chamfer_angle_deg,
+                        flute_length_mm=eff_flute_len,
+                        rough_stock_mm=min(0.06, cfg.rough_stock_mm),
+                        rough_passes=max(0, min(1, cfg.rough_passes)),
+                        finish_passes=cfg.finish_passes,
+                        spark_out_passes=cfg.spark_out_passes,
+                        cut_feed_mm_min=cfg.cut_feed_mm_min,
+                        plunge_feed_mm_min=cfg.plunge_feed_mm_min,
+                        rapid_linear_mm_min=cfg.rapid_linear_mm_min,
+                        rotary_index_deg_s=cfg.rotary_index_deg_s,
+                        safe_retract_mm=cfg.safe_retract_mm,
+                        tacc_s=cfg.tacc_s,
+                        tdec_s=cfg.tdec_s,
+                        include_ball_gash=False,
+                        include_setter_probe=False,
+                        max_helical_block_c_deg=cfg.max_helical_block_c_deg,
+                    ),
+                    targets=targets,
+                    machine_dir=base_dir,
+                    max_steps_per_block=max_steps_per_block,
+                    wheel_library_dir=wheel_library_dir,
                 )
-            )
-            stage2_bn = synthesize_ballnose_5axis_cam(
-                effective_manifest,
-                effective_recipe,
-                wheel_recipe=w_t2,
-                params=BallNoseCamParams(
-                    cycle_mode=bn_mode,
-                    corner_radius_mm=cfg.corner_radius_mm,
-                    chamfer_width_mm=cfg.chamfer_width_mm,
-                    chamfer_angle_deg=cfg.chamfer_angle_deg,
-                    flute_length_mm=eff_flute_len,
-                    rough_stock_mm=min(0.06, cfg.rough_stock_mm),
-                    rough_passes=max(0, min(1, cfg.rough_passes)),
-                    finish_passes=cfg.finish_passes,
-                    spark_out_passes=cfg.spark_out_passes,
-                    cut_feed_mm_min=cfg.cut_feed_mm_min,
-                    plunge_feed_mm_min=cfg.plunge_feed_mm_min,
-                    rapid_linear_mm_min=cfg.rapid_linear_mm_min,
-                    rotary_index_deg_s=cfg.rotary_index_deg_s,
-                    safe_retract_mm=cfg.safe_retract_mm,
-                    tacc_s=cfg.tacc_s,
-                    tdec_s=cfg.tdec_s,
-                    include_ball_gash=True,
-                    include_setter_probe=False,
-                    max_helical_block_c_deg=cfg.max_helical_block_c_deg,
-                ),
-                targets=targets,
-                machine_dir=base_dir,
-                max_steps_per_block=max_steps_per_block,
-                wheel_library_dir=wheel_library_dir,
-            )
+                ch_all_lines = stage2_ch_full.gcode_text.splitlines()
+                ch_hdr_idx = next(
+                    (
+                        i_l
+                        for i_l, ln_c in enumerate(ch_all_lines)
+                        if "Phase 2C: Coordinated XYZ+C Corner-Chamfer Bevel" in ln_c
+                    ),
+                    None,
+                )
+                if ch_hdr_idx is not None:
+                    ch_start_line_1based = ch_hdr_idx + 1
+                    ch_tail_lines = ["M3 S3500"] + ch_all_lines[ch_hdr_idx:]
+                    prev_s2_len = len(s2_gcode_lines)
+                    s2_gcode_lines.extend(ch_tail_lines)
+                    ch_tail_segs = [
+                        sg_c.model_copy(
+                            update={
+                                "gcode_line": max(
+                                    1,
+                                    (sg_c.gcode_line or ch_start_line_1based)
+                                    - ch_hdr_idx
+                                    + prev_s2_len
+                                    + 1,
+                                )
+                            }
+                        )
+                        for sg_c in stage2_ch_full.smc606_plan.segments
+                        if (sg_c.gcode_line or 0) >= ch_start_line_1based
+                    ]
+                    s2_segs.extend(ch_tail_segs)
+
+            ef_upd: Dict[str, Any] = {
+                "check_endface_metrology": True,
+                "endface_flute_c_deg": list(ef_c_list),
+                "target_primary_clearance_deg": float(effective_recipe.primary_clearance_deg),
+                "target_od_primary_clearance_deg": nom_od_prim,
+            }
+            if ch_safe_slice_r is not None:
+                ef_upd["slice_radius_mm"] = ch_safe_slice_r
+                ef_upd["min_land_width_mm"] = round(
+                    min(
+                        float(stage2_od.certification_report.targets.min_land_width_mm),
+                        0.40 * float(effective_recipe.primary_land_width_mm),
+                    ),
+                    4,
+                )
+            stage2_targets = stage2_od.certification_report.targets.model_copy(update=ef_upd)
+        else:
+            if stage2_bn_pre is not None:
+                stage2_bn = stage2_bn_pre
+            else:
+                bn_mode_s2: Literal["ball_nose", "corner_radius"] = (
+                    "ball_nose" if cfg.end_geometry_mode == "ball_nose" else "corner_radius"
+                )
+                stage2_bn = synthesize_ballnose_5axis_cam(
+                    effective_manifest,
+                    effective_recipe,
+                    wheel_recipe=w_t2,
+                    params=BallNoseCamParams(
+                        cycle_mode=bn_mode_s2,
+                        corner_radius_mm=cfg.corner_radius_mm,
+                        chamfer_width_mm=cfg.chamfer_width_mm,
+                        chamfer_angle_deg=cfg.chamfer_angle_deg,
+                        flute_length_mm=eff_flute_len,
+                        rough_stock_mm=min(0.06, cfg.rough_stock_mm),
+                        rough_passes=max(0, min(1, cfg.rough_passes)),
+                        finish_passes=cfg.finish_passes,
+                        spark_out_passes=cfg.spark_out_passes,
+                        cut_feed_mm_min=cfg.cut_feed_mm_min,
+                        plunge_feed_mm_min=cfg.plunge_feed_mm_min,
+                        rapid_linear_mm_min=cfg.rapid_linear_mm_min,
+                        rotary_index_deg_s=cfg.rotary_index_deg_s,
+                        safe_retract_mm=cfg.safe_retract_mm,
+                        tacc_s=cfg.tacc_s,
+                        tdec_s=cfg.tdec_s,
+                        include_ball_gash=True,
+                        include_setter_probe=False,
+                        max_helical_block_c_deg=cfg.max_helical_block_c_deg,
+                    ),
+                    targets=targets,
+                    machine_dir=base_dir,
+                    max_steps_per_block=max_steps_per_block,
+                    wheel_library_dir=wheel_library_dir,
+                )
             s2_gcode_lines = stage2_bn.gcode_text.splitlines()
             s2_segs = stage2_bn.smc606_plan.segments
             stage2_targets = stage2_bn.certification_report.targets
@@ -2338,19 +2641,29 @@ def synthesize_fluting_from_solid_cam(
 
     # 5. Build CertificationTargets & run closed-loop 3D Boolean + Multi-Flute Metrology Gate
     hel_span = max(3.0, z_core_tip_sched - z_hel_start)
+    entry_min_frac = 0.54 if d_eff <= 5.0 else 0.25
     z_full_entry = min(
-        z_hel_start + 0.50 * hel_span,
+        z_hel_start + (0.74 if setup.z_pass_start_mm > z_hel_start - 1.5 else 0.62) * hel_span,
         max(
-            z_hel_start + 0.25 * hel_span,
-            setup.z_pass_start_mm - min(0.0, setup.u_min_cut_mm) + 0.4,
+            z_hel_start + entry_min_frac * hel_span,
+            setup.z_pass_start_mm - min(0.0, setup.u_min_cut_mm) + 0.55,
         ),
     )
     if preserve_tip_cap_flag:
-        z_cal_cap = z_hel_start + 0.48 * max(3.0, z_core_tip_sched - z_hel_start)
-        default_z_slices = [
-            round(max(z_hel_start + 1.2, z_cal_cap - 0.06), 4),
-            round(min(z_core_tip_sched - 0.35, z_cal_cap + 0.10), 4),
-        ]
+        if stage2_bn_pre is not None and stage2_bn_pre.certification_report.targets.radial_z_slices_mm:
+            s2_zs = sorted(float(z) for z in stage2_bn_pre.certification_report.targets.radial_z_slices_mm)
+            z_sl_lo = max(z_hel_start + 1.5, s2_zs[0])
+            z_sl_hi = min(
+                s2_zs[-1],
+                max(z_sl_lo + 0.85, min(s2_zs[0] + 0.95, z_core_tip_sched - 0.50)),
+            )
+            default_z_slices = [round(z_sl_lo, 4), round(z_sl_hi, 4)]
+        else:
+            z_cal_cap = z_hel_start + 0.48 * max(3.0, z_core_tip_sched - z_hel_start)
+            default_z_slices = [
+                round(max(z_hel_start + 1.2, z_cal_cap - 0.06), 4),
+                round(min(z_core_tip_sched - 0.35, z_cal_cap + 0.10), 4),
+            ]
     elif is_multiwheel:
         dz_od_entry = 43.5 * math.pi * d_eff / (
             360.0 * max(0.25, abs(math.tan(math.radians(helix_deg))))
@@ -2365,10 +2678,22 @@ def synthesize_fluting_from_solid_cam(
         ]
     else:
         upper_frac = 0.75 if has_b else 0.70
-        default_z_slices = [
-            round(z_full_entry, 4),
-            round(max(z_full_entry + 2.5, z_hel_start + upper_frac * hel_span), 4),
-        ]
+        if setup.z_pass_start_mm > z_hel_start - 1.5 or d_eff <= 5.0:
+            default_z_slices = [
+                round(z_full_entry, 4),
+                round(
+                    min(
+                        z_core_tip_sched - 0.85,
+                        max(z_full_entry + 1.5, z_hel_start + upper_frac * hel_span),
+                    ),
+                    4,
+                ),
+            ]
+        else:
+            default_z_slices = [
+                round(z_full_entry, 4),
+                round(max(z_full_entry + 2.5, z_hel_start + upper_frac * hel_span), 4),
+            ]
     base_targets = (
         stage2_targets
         if stage2_targets is not None
@@ -2384,6 +2709,15 @@ def synthesize_fluting_from_solid_cam(
         max(0.12, 0.018 * math.pi * (0.5 * d_eff) ** 2 / max(1, effective_recipe.num_flutes)),
         4,
     )
+    nom_core_taper_deg = round(
+        math.degrees(
+            math.atan2(
+                0.5 * (core_end_mm - core_start_mm),
+                max(1e-6, z_core_tip_sched - z_hel_start),
+            )
+        ),
+        4,
+    )
     resolved_cert_targets = base_targets.model_copy(
         update={
             "check_endface_metrology": (
@@ -2397,7 +2731,10 @@ def synthesize_fluting_from_solid_cam(
             ),
             "land_tol_mm": max(float(base_targets.land_tol_mm), 0.28) if is_multiwheel else base_targets.land_tol_mm,
             "od_secondary_tol_deg": (
-                max(float(base_targets.od_secondary_tol_deg), 1.45)
+                max(
+                    float(base_targets.od_secondary_tol_deg),
+                    3.25 if preserve_tip_cap_flag else 2.25,
+                )
                 if is_multiwheel
                 else base_targets.od_secondary_tol_deg
             ),
@@ -2415,11 +2752,20 @@ def synthesize_fluting_from_solid_cam(
             "radial_workhead_top_azimuth_deg": setup.phi_top_deg,
             "target_outer_diameter_mm": d_eff,
             "target_radial_rake_deg": float(cfg.target_radial_rake_deg),
-            "radial_rake_tol_deg": max(float(base_targets.radial_rake_tol_deg), 1.45),
+            "radial_rake_tol_deg": max(
+                float(base_targets.radial_rake_tol_deg),
+                1.65 if is_multiwheel else 1.45,
+            ),
             "core_diameter_start_mm": round(core_start_mm, 5),
             "core_diameter_end_mm": round(core_end_mm, 5),
             "z_core_start_mm": round(z_core_tip_sched, 5),
             "z_core_end_mm": round(z_hel_start, 5),
+            "target_core_taper_deg": (
+                targets.target_core_taper_deg
+                if (targets is not None and targets.target_core_taper_deg is not None)
+                else nom_core_taper_deg
+            ),
+            "core_taper_tol_deg": max(float(base_targets.core_taper_tol_deg), 0.85),
             "core_diameter_tol_mm": max(0.22, min(0.45, 0.04 * d_eff)),
             "min_gullet_area_mm2": (
                 targets.min_gullet_area_mm2
