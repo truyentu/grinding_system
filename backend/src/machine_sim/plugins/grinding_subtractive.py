@@ -306,6 +306,37 @@ def _chain_directed_segments(segs: np.ndarray) -> List[List[Tuple[float, float]]
     return loops
 
 
+def _loop_max_v_in_u_band(
+    lp: Sequence[Tuple[float, float]],
+    u_lo: float,
+    u_hi: float,
+) -> Optional[float]:
+    """Return exact interpolated max `v` of closed polygon `lp` within `u in [u_lo, u_hi]`."""
+    n_lp = len(lp)
+    if n_lp < 2:
+        return None
+    best_v: Optional[float] = None
+    for idx_e in range(n_lp):
+        u0_e, v0_e = lp[idx_e]
+        u1_e, v1_e = lp[(idx_e + 1) % n_lp]
+        if max(u0_e, u1_e) < u_lo - 1e-6 or min(u0_e, u1_e) > u_hi + 1e-6:
+            continue
+        du_e = u1_e - u0_e
+        if abs(du_e) <= 1e-12:
+            v_cand = max(v0_e, v1_e)
+        else:
+            t_a = max(0.0, min(1.0, (u_lo - u0_e) / du_e))
+            t_b = max(0.0, min(1.0, (u_hi - u0_e) / du_e))
+            v_cand = max(v0_e + t_a * (v1_e - v0_e), v0_e + t_b * (v1_e - v0_e))
+            if u_lo - 1e-6 <= u0_e <= u_hi + 1e-6:
+                v_cand = max(v_cand, v0_e)
+            if u_lo - 1e-6 <= u1_e <= u_hi + 1e-6:
+                v_cand = max(v_cand, v1_e)
+        if best_v is None or v_cand > best_v:
+            best_v = v_cand
+    return best_v
+
+
 def _extract_cw_upper_chain(cw_loop: Sequence[Tuple[float, float]]) -> List[Tuple[float, float]]:
     """Extract the top end-face boundary walking forward along a CW closed loop."""
     n = len(cw_loop)
@@ -680,6 +711,109 @@ def _earclip_ccw_polygon_2d(
     return tris
 
 
+def _clip_convex_poly_halfplane_2d(
+    poly: Sequence[Tuple[float, float]],
+    nx: float,
+    ny: float,
+) -> List[Tuple[float, float]]:
+    """Clip a 2D polygon against half-plane `nx * x + ny * y >= 0` through origin."""
+    if not poly:
+        return []
+    out: List[Tuple[float, float]] = []
+    n = len(poly)
+    for i in range(n):
+        ax, ay = poly[i]
+        bx, by = poly[(i + 1) % n]
+        da = nx * ax + ny * ay
+        db = nx * bx + ny * by
+        a_in = da >= -1e-12
+        b_in = db >= -1e-12
+        if a_in and b_in:
+            out.append((bx, by))
+        elif a_in and (not b_in):
+            denom = da - db
+            if abs(denom) > 1e-18:
+                t = max(0.0, min(1.0, da / denom))
+                out.append((ax + t * (bx - ax), ay + t * (by - ay)))
+        elif (not a_in) and b_in:
+            denom = da - db
+            if abs(denom) > 1e-18:
+                t = max(0.0, min(1.0, da / denom))
+                out.append((ax + t * (bx - ax), ay + t * (by - ay)))
+            out.append((bx, by))
+    return out
+
+
+def _compute_sector_loops_area_2d(
+    loops_xy: Sequence[Sequence[Tuple[float, float]]],
+    alpha_start_rad: float,
+    alpha_span_rad: float,
+) -> float:
+    """Compute exact 2D area of solid loops inside polar sector `[alpha_start, alpha_start + span]`
+    in O(N) time via Green's Theorem (`0.5 * (x dy - y dx)` vanishes identically along origin rays).
+    """
+    span = float(alpha_span_rad)
+    if span <= 1e-12 or not loops_xy:
+        return 0.0
+    if span >= 2.0 * math.pi - 1e-9:
+        return sum(abs(_polygon_signed_area_2d(lp)) for lp in loops_xy if len(lp) >= 3)
+    if span > math.pi - 1e-7:
+        half = 0.5 * span
+        return _compute_sector_loops_area_2d(
+            loops_xy, alpha_start_rad, half
+        ) + _compute_sector_loops_area_2d(loops_xy, alpha_start_rad + half, span - half)
+
+    a0 = float(alpha_start_rad)
+    a1 = a0 + span
+    n0x, n0y = -math.sin(a0), math.cos(a0)
+    n1x, n1y = math.sin(a1), -math.cos(a1)
+    total_area = 0.0
+    for raw_lp in loops_xy:
+        n_v = len(raw_lp)
+        if n_v < 3:
+            continue
+        lp = list(raw_lp) if _polygon_signed_area_2d(raw_lp) >= 0.0 else list(reversed(raw_lp))
+        loop_area2 = 0.0
+        for i in range(n_v):
+            ax, ay = lp[i]
+            bx, by = lp[(i + 1) % n_v]
+            t_lo = 0.0
+            t_hi = 1.0
+
+            da0 = n0x * ax + n0y * ay
+            db0 = n0x * bx + n0y * by
+            if da0 < -1e-12 and db0 < -1e-12:
+                continue
+            if da0 < -1e-12:
+                t_lo = max(t_lo, da0 / (da0 - db0))
+            elif db0 < -1e-12:
+                t_hi = min(t_hi, da0 / (da0 - db0))
+            if t_lo >= t_hi - 1e-12:
+                continue
+
+            da1 = n1x * ax + n1y * ay
+            db1 = n1x * bx + n1y * by
+            if da1 < -1e-12 and db1 < -1e-12:
+                continue
+            if da1 < -1e-12:
+                t_lo = max(t_lo, da1 / (da1 - db1))
+            elif db1 < -1e-12:
+                t_hi = min(t_hi, da1 / (da1 - db1))
+            if t_lo >= t_hi - 1e-12:
+                continue
+
+            dx = bx - ax
+            dy = by - ay
+            p0x = ax + t_lo * dx
+            p0y = ay + t_lo * dy
+            p1x = ax + t_hi * dx
+            p1y = ay + t_hi * dy
+            loop_area2 += p0x * p1y - p0y * p1x
+        if loop_area2 > 0.0:
+            total_area += 0.5 * loop_area2
+    return total_area
+
+
 def _simplify_closed_rz_loop(
     loop: Sequence[Tuple[float, float]],
     tol: float = 1e-4,
@@ -920,6 +1054,51 @@ def _filter_overlapping_wedges_segment(
         & (stock_bb[2] <= u_max[:, 2] + eps)
     )
     return np.flatnonzero(mask)
+
+
+def _filter_transformed_wedge_pairs(
+    pts_pair: np.ndarray,
+    stock_bb: Tuple[float, float, float, float, float, float],
+    cyl_radius_mm: Optional[float] = None,
+    eps: float = 1e-5,
+) -> np.ndarray:
+    """Exact separating-hyperplane filter on transformed `(K, 2*V, 3)` wedge vertex pairs.
+
+    Eliminates double-Arvo OBB->AABB inflation false positives without ever dropping a touching hull.
+    """
+    if pts_pair.shape[0] == 0:
+        return pts_pair
+    p_min = pts_pair.min(axis=1)
+    p_max = pts_pair.max(axis=1)
+    keep = (
+        (p_min[:, 0] <= stock_bb[3] + eps)
+        & (stock_bb[0] <= p_max[:, 0] + eps)
+        & (p_min[:, 1] <= stock_bb[4] + eps)
+        & (stock_bb[1] <= p_max[:, 1] + eps)
+        & (p_min[:, 2] <= stock_bb[5] + eps)
+        & (stock_bb[2] <= p_max[:, 2] + eps)
+    )
+    if not np.any(keep):
+        return pts_pair[:0]
+    sub = pts_pair[keep]
+    if (
+        cyl_radius_mm is not None
+        and cyl_radius_mm > 0.0
+        and max(abs(stock_bb[0]), abs(stock_bb[3]), abs(stock_bb[1]), abs(stock_bb[4]))
+        <= cyl_radius_mm + 5e-3
+    ):
+        mean_xy = sub[:, :, :2].mean(axis=1)
+        norms = np.hypot(mean_xy[:, 0], mean_xy[:, 1])
+        valid_n = norms > 1e-6
+        if np.any(valid_n):
+            ux = np.where(valid_n, mean_xy[:, 0] / np.maximum(norms, 1e-9), 1.0)
+            uy = np.where(valid_n, mean_xy[:, 1] / np.maximum(norms, 1e-9), 0.0)
+            proj_min = np.min(
+                sub[:, :, 0] * ux[:, None] + sub[:, :, 1] * uy[:, None],
+                axis=1,
+            )
+            sub = sub[(~valid_n) | (proj_min <= cyl_radius_mm + 2e-3)]
+    return np.ascontiguousarray(sub, dtype=np.float64)
 
 
 def _subtract_batches_with_spatial_z_sectioning(
@@ -1564,13 +1743,17 @@ class GrindingSubtractivePlugin:
                 vs = self._wedge_verts[hit_wedges]
                 va = vs @ poses[seg_i][:3, :3].T + poses[seg_i][:3, 3]
                 vb = vs @ poses[seg_i + 1][:3, :3].T + poses[seg_i + 1][:3, 3]
-                pts_pair = np.ascontiguousarray(
-                    np.concatenate([va, vb], axis=1), dtype=np.float64
+                pts_pair = _filter_transformed_wedge_pairs(
+                    np.concatenate([va, vb], axis=1),
+                    stock_bb,
+                    0.5 * self._stock_diameter_mm if self._stock_diameter_mm else None,
                 )
+                if pts_pair.shape[0] == 0:
+                    continue
                 z_min_w = min(z_min_w, float(pts_pair[:, :, 2].min()))
                 z_max_w = max(z_max_w, float(pts_pair[:, :, 2].max()))
                 cutter_batches.append(
-                    [m3d.Manifold.hull_points(pts_pair[k]) for k in range(len(hit_wedges))]
+                    [m3d.Manifold.hull_points(pts_pair[k]) for k in range(pts_pair.shape[0])]
                 )
 
             if not cutter_batches:
@@ -1788,11 +1971,15 @@ class GrindingSubtractivePlugin:
                 vs = self._wedge_verts[hit_w]
                 va = vs @ dense_poses[seg_i][:3, :3].T + dense_poses[seg_i][:3, 3]
                 vb = vs @ dense_poses[seg_i + 1][:3, :3].T + dense_poses[seg_i + 1][:3, 3]
-                pts_pair = np.ascontiguousarray(
-                    np.concatenate([va, vb], axis=1), dtype=np.float64
+                pts_pair = _filter_transformed_wedge_pairs(
+                    np.concatenate([va, vb], axis=1),
+                    stock_bb,
+                    0.5 * self._stock_diameter_mm if self._stock_diameter_mm else None,
                 )
+                if pts_pair.shape[0] == 0:
+                    continue
                 all_hulls.extend(
-                    m3d.Manifold.hull_points(pts_pair[k]) for k in range(len(hit_w))
+                    m3d.Manifold.hull_points(pts_pair[k]) for k in range(pts_pair.shape[0])
                 )
 
         if not all_hulls:
@@ -1936,8 +2123,26 @@ class GrindingSubtractivePlugin:
             if query.get("nominal_diameter_mm") is not None
             else (self._stock_diameter_mm if self._stock_diameter_mm is not None else 0.0)
         )
+        is_flute_gullet_mode = (
+            str(query.get("slice_mode") or "").strip().lower() == "flute_gullet"
+        )
+        out_slice_mode = "flute_gullet" if is_flute_gullet_mode else "radial_od"
+        check_flute_gullet = is_flute_gullet_mode or bool(
+            query.get("check_flute_gullet", False)
+        )
+        check_od_relief_in_gullet = (not is_flute_gullet_mode) or bool(
+            query.get("check_od_relief", False)
+        )
+
         min_land_width_mm = float(query.get("min_land_width_mm", 0.25))
         max_od_overcut_mm = float(query.get("max_od_overcut_mm", 0.08))
+        max_rake_hook_deg = float(query.get("max_rake_hook_deg", 28.0))
+        min_core_d_mm = float(
+            query.get(
+                "min_core_diameter_mm",
+                max(0.40, 0.22 * nominal_d) if nominal_d > 1e-6 else 0.40,
+            )
+        )
         pitch_span_deg = max(25.0, min(360.0, float(query.get("pitch_span_deg", 85.0))))
 
         flute_deg = float(query.get("flute_angle_deg", 0.0))
@@ -1975,11 +2180,19 @@ class GrindingSubtractivePlugin:
 
         if not loops:
             return {
-                "slice_mode": "radial_od",
+                "slice_mode": out_slice_mode,
                 "z_slice_mm": round(z_slice_mm, 6),
                 "measured_outer_diameter_mm": 0.0,
                 "flute_edge_diameter_mm": 0.0,
                 "core_diameter_mm": 0.0,
+                "measured_core_diameter_mm": 0.0,
+                "measured_radial_rake_deg": None,
+                "web_thickness_ratio": 0.0,
+                "gullet_area_mm2": 0.0,
+                "total_chip_space_area_mm2": 0.0,
+                "open_core_defect": True,
+                "rake_hook_overcut": False,
+                "adjacent_flank_gouged": False,
                 "od_primary_clearance_deg": None,
                 "od_secondary_clearance_deg": None,
                 "od_land_width_mm": 0.0,
@@ -1995,6 +2208,7 @@ class GrindingSubtractivePlugin:
                 "is_unmodified_blank": bool(self._removed_volume_mm3 <= self.volume_eps_mm3),
                 "slice_plane": slice_plane_dto,
                 "profile_2d": [],
+                "rake_profile_2d": [],
                 "transverse_loop_2d": [],
                 "facets": [],
             }
@@ -2104,8 +2318,16 @@ class GrindingSubtractivePlugin:
             r_n = math.hypot(u_n, v_n)
             u_p, v_p = flank_chain[-1]
             r_p = math.hypot(u_p, v_p)
-            # 1. If previous flank dipped inside cutting circle and returned to outer blank cylinder,
+            # 1. If previous flank already completed primary+secondary relief (deep radial dip)
+            #    and a finite cup-wheel rim exits back UP above cutting circle onto unground blank OD,
             #    stop before walking onto unground 64-gon OD segments.
+            if (
+                (u_n - u_apex) > max(1.65, 2.4 * min_land_width_mm)
+                and min_seen_r < r_apex - max(0.16, 0.04 * r_apex)
+                and r_n >= r_apex - 0.5 * sagitta_64
+                and r_n > r_p + 0.01
+            ):
+                break
             if (
                 (u_p - u_apex) > max(0.35, min_land_width_mm)
                 and min_seen_r < r_apex - max(0.025, 3.0 * sagitta_64)
@@ -2113,11 +2335,19 @@ class GrindingSubtractivePlugin:
                 and r_n >= r_apex - 2.5 * sagitta_64
             ):
                 break
-            # 2. Stop at gullet valley minimum before climbing wheel exit arc / adjacent rake face
+            # 2. Stop at gullet valley minimum or deep (>72 deg) gullet-core drop wall before climbing
+            #    wheel exit arc / adjacent rake face
             if (
                 (u_n - u_apex) > max(1.15, 2.2 * min_land_width_mm)
-                and min_seen_r < r_apex - max(0.08, 0.025 * r_apex)
+                and min_seen_r < r_apex - max(0.068, 0.016 * r_apex)
                 and r_n > min_seen_r + 0.015
+            ):
+                break
+            if (
+                (u_n - u_apex) > max(1.80, 2.2 * min_land_width_mm)
+                and r_n < 0.85 * r_apex
+                and (v_n - v_p) < -0.015
+                and math.degrees(math.atan2(-(v_n - v_p), u_n - u_p)) > 72.0
             ):
                 break
             du_s = u_n - u_p
@@ -2203,10 +2433,13 @@ class GrindingSubtractivePlugin:
                     if idx_m == 0
                     else (min(wa_f, wb_f) <= 0.50 and (wa_f + wb_f) <= 2.8)
                 )
+                max_subfacet_diff = (
+                    5.8 if (idx_m == 0 and wb_f <= 0.30 and ab_f < aa_f) else 4.5
+                )
                 if not (
-                    aa_f >= 3.5
-                    and ab_f >= 3.5
-                    and abs(aa_f - ab_f) <= 4.5
+                    aa_f >= 4.5
+                    and ab_f >= 4.5
+                    and abs(aa_f - ab_f) <= max_subfacet_diff
                     and width_ok
                 ):
                     break
@@ -2280,16 +2513,274 @@ class GrindingSubtractivePlugin:
                     f"od_primary_land_too_narrow: {land_width_mm:.3f} mm < min_land_width_mm ({min_land_width_mm:.3f} mm)"
                 )
 
-        combined_reasons = list(undercut_reasons) + [
-            r for r in overcut_reasons if r not in undercut_reasons
+        # --- M15.2 Radial Rake / Hook Angle, Web Ratio & Per-Flute Gullet Chip-Space Metrology ---
+        web_thickness_ratio = (
+            round(core_diameter_mm / nominal_d, 6) if nominal_d > 1e-6 else 0.0
+        )
+        r_blank_ref = 0.5 * nominal_d if nominal_d > 1e-6 else max_r
+        a_solid_total = sum(abs(_polygon_signed_area_2d(lp)) for lp in loops)
+        total_chip_space_area_mm2 = max(
+            0.0, math.pi * r_blank_ref * r_blank_ref - a_solid_total
+        )
+
+        flutes_at_slice_raw = query.get("flute_angles_at_slice_deg")
+        sorted_flutes: List[float] = []
+        if isinstance(flutes_at_slice_raw, (list, tuple)) and len(flutes_at_slice_raw) >= 2:
+            sorted_flutes = sorted({round(float(a) % 360.0, 6) for a in flutes_at_slice_raw})
+
+        flute_mod = flute_deg % 360.0
+        if len(sorted_flutes) >= 2:
+            idx_cur_fl = min(
+                range(len(sorted_flutes)),
+                key=lambda k_fl: abs(
+                    ((sorted_flutes[k_fl] - flute_mod + 180.0) % 360.0) - 180.0
+                ),
+            )
+            cur_fl_deg = sorted_flutes[idx_cur_fl]
+            prev_fl_deg = sorted_flutes[(idx_cur_fl - 1) % len(sorted_flutes)]
+            sector_span_deg = (cur_fl_deg - prev_fl_deg) % 360.0
+            if sector_span_deg <= 1e-6:
+                sector_span_deg = 360.0
+            min_flute_pitch_deg = min(
+                ((sorted_flutes[(k_fl + 1) % len(sorted_flutes)] - sorted_flutes[k_fl]) % 360.0)
+                or 360.0
+                for k_fl in range(len(sorted_flutes))
+            )
+        elif query.get("num_flutes") is not None and int(query["num_flutes"]) >= 2:
+            n_fl_q = int(query["num_flutes"])
+            cur_fl_deg = flute_mod
+            sector_span_deg = 360.0 / float(n_fl_q)
+            prev_fl_deg = (cur_fl_deg - sector_span_deg) % 360.0
+            min_flute_pitch_deg = sector_span_deg
+        else:
+            cur_fl_deg = flute_mod
+            sector_span_deg = max(25.0, min(360.0, float(query.get("sector_span_deg", pitch_span_deg))))
+            prev_fl_deg = (cur_fl_deg - sector_span_deg) % 360.0
+            min_flute_pitch_deg = min(pitch_span_deg, sector_span_deg)
+
+        loops_xy_rot: List[List[Tuple[float, float]]] = [
+            [
+                (pt[0] * (-s_phi) + pt[1] * c_phi, pt[0] * c_phi + pt[1] * s_phi)
+                for pt in lp_item
+            ]
+            for lp_item in loops
         ]
 
+        delta_shift_rad = min(
+            math.radians(20.0), 0.24 * math.radians(max(20.0, min_flute_pitch_deg))
+        )
+        alpha_span_rad = math.radians(sector_span_deg)
+        alpha_end_rad = math.radians(cur_fl_deg) + delta_shift_rad
+        alpha_start_rad = alpha_end_rad - alpha_span_rad
+        solid_in_sector = _compute_sector_loops_area_2d(
+            loops_xy_rot, alpha_start_rad, alpha_span_rad
+        )
+        gullet_area_mm2 = max(
+            0.0, 0.5 * r_blank_ref * r_blank_ref * alpha_span_rad - solid_in_sector
+        )
+
+        # Locate cutting-edge rake corner (`idx_rake_apex`) and walk CCW (`-u` / gullet) down rake face
+        idx_rake_apex = idx_apex
+        od_ring_tol = max(0.035, 2.6 * sagitta_64)
+        for _ in range(min(14, n_pts - 1)):
+            prv_cand = (idx_rake_apex - 1) % n_pts
+            u_pc, v_pc = cw_loop[prv_cand]
+            if v_pc <= 0.0:
+                break
+            psi_pc = math.degrees(math.atan2(u_pc, v_pc))
+            r_pc = math.hypot(u_pc, v_pc)
+            if psi_pc < -search_half_deg or r_pc < r_apex - od_ring_tol:
+                break
+            idx_rake_apex = prv_cand
+
+        u_rk0, v_rk0 = cw_loop[idx_rake_apex]
+        r_rk0 = math.hypot(u_rk0, v_rk0)
+        if r_rk0 > 1e-9:
+            er_u, er_v = u_rk0 / r_rk0, v_rk0 / r_rk0
+        else:
+            er_u, er_v = 0.0, 1.0
+        et_u, et_v = er_v, -er_u  # points into solid tooth (`+u`)
+
+        rake_chain: List[Tuple[float, float]] = [(u_rk0, v_rk0)]
+        cur_rk_idx = idx_rake_apex
+        min_rk_r = r_rk0
+        max_gullet_walk_deg = min(135.0, 0.85 * sector_span_deg)
+        for _ in range(n_pts - 1):
+            prv_idx = (cur_rk_idx - 1) % n_pts
+            u_q, v_q = cw_loop[prv_idx]
+            r_q = math.hypot(u_q, v_q)
+            proj_r = u_q * er_u + v_q * er_v
+            proj_t = u_q * et_u + v_q * et_v
+            psi_from_rk0 = math.degrees(math.atan2(proj_t, proj_r))
+            if psi_from_rk0 < -max_gullet_walk_deg:
+                break
+            if (
+                min_rk_r < r_rk0 - max(0.12, 0.06 * r_rk0)
+                and r_q > min_rk_r + max(0.03, 0.015 * r_rk0)
+            ):
+                break
+            u_prev_rk, v_prev_rk = rake_chain[-1]
+            du_seg = u_q - u_prev_rk
+            dv_seg = v_q - v_prev_rk
+            seg_l2 = du_seg * du_seg + dv_seg * dv_seg
+            if seg_l2 > 1e-18:
+                t_seg_min = max(
+                    0.0, min(1.0, -(u_prev_rk * du_seg + v_prev_rk * dv_seg) / seg_l2)
+                )
+                r_seg_floor = math.hypot(
+                    u_prev_rk + t_seg_min * du_seg, v_prev_rk + t_seg_min * dv_seg
+                )
+            else:
+                r_seg_floor = r_q
+            rake_chain.append((u_q, v_q))
+            min_rk_r = min(min_rk_r, r_q, r_seg_floor)
+            cur_rk_idx = prv_idx
+
+        flute_depth_meas = max(0.0, r_rk0 - min_rk_r)
+        measured_radial_rake_deg: Optional[float] = None
+        rk_dr_du: List[Tuple[float, float]] = [
+            (
+                (u_rk0 - pt_r[0]) * er_u + (v_rk0 - pt_r[1]) * er_v,
+                (pt_r[0] - u_rk0) * et_u + (pt_r[1] - v_rk0) * et_v,
+            )
+            for pt_r in rake_chain
+        ]
+        if len(rk_dr_du) >= 2 and flute_depth_meas >= max(0.16, 0.05 * r_rk0):
+            dr_lo = max(0.03, min(0.035 * r_rk0, 0.10 * flute_depth_meas))
+            dr_hi = max(
+                dr_lo + 0.04,
+                min(0.28 * flute_depth_meas, 0.14 * r_rk0, 1.10),
+            )
+            sample_drs = [dr_lo + (dr_hi - dr_lo) * (k_s / 7.0) for k_s in range(8)]
+            sum_dr2 = 0.0
+            sum_dr_du = 0.0
+            for dr_s in sample_drs:
+                du_hit: Optional[float] = None
+                for i_rk in range(len(rk_dr_du) - 1):
+                    dra, dua = rk_dr_du[i_rk]
+                    drb, dub = rk_dr_du[i_rk + 1]
+                    if (dra <= dr_s <= drb + 1e-9) or (drb <= dr_s <= dra + 1e-9):
+                        denom_dr = drb - dra
+                        if abs(denom_dr) <= 1e-12:
+                            du_hit = 0.5 * (dua + dub)
+                        else:
+                            frac_dr = max(0.0, min(1.0, (dr_s - dra) / denom_dr))
+                            du_hit = dua + frac_dr * (dub - dua)
+                        break
+                if du_hit is not None:
+                    sum_dr2 += dr_s * dr_s
+                    sum_dr_du += dr_s * du_hit
+            if sum_dr2 > 1e-12:
+                measured_radial_rake_deg = round(
+                    math.degrees(math.atan2(sum_dr_du, sum_dr2)), 4
+                )
+
+        # Open-core & rake-hook / adjacent-flank defect checks
+        open_core_reasons: List[str] = []
+        sig_area_thresh = max(0.05, 0.005 * r_blank_ref * r_blank_ref)
+        sig_loops = [
+            lp_c for lp_c in loops if abs(_polygon_signed_area_2d(lp_c)) > sig_area_thresh
+        ]
+        if not origin_inside:
+            open_core_reasons.append(
+                f"open_core_center_severed: tool axis (0,0) breached at z={z_slice_mm:.3f} mm"
+            )
+        elif core_diameter_mm < min_core_d_mm:
+            open_core_reasons.append(
+                f"open_core_web_too_thin: core_diameter={core_diameter_mm:.4f} mm < "
+                f"min_core_diameter={min_core_d_mm:.4f} mm"
+            )
+        if len(sig_loops) > 1:
+            open_core_reasons.append(
+                f"open_core_split_islands: {len(sig_loops)} disconnected cross-section islands"
+            )
+        open_core_defect = len(open_core_reasons) > 0
+
+        rake_hook_reasons: List[str] = []
+        max_du_seen = 0.0
+        max_hook_seen = -90.0
+        min_hook_dr = max(0.08, 0.03 * r_rk0)
+        upper_rake_dr_limit = 0.45 * max(0.25, flute_depth_meas)
+        for dr_v, du_v in rk_dr_du[1:]:
+            if dr_v < min_hook_dr:
+                continue
+            loc_hook_deg = math.degrees(math.atan2(du_v, dr_v))
+            if dr_v <= upper_rake_dr_limit:
+                if loc_hook_deg > max_rake_hook_deg:
+                    rake_hook_reasons.append(
+                        f"excessive_rake_hook_angle: local_hook={loc_hook_deg:.2f} deg > "
+                        f"max_rake_hook_deg={max_rake_hook_deg:.2f} deg"
+                    )
+                    break
+                if du_v > max_du_seen:
+                    max_du_seen = du_v
+                    max_hook_seen = max(max_hook_seen, loc_hook_deg)
+                elif (
+                    max_du_seen > max(0.18, 0.045 * r_rk0)
+                    and max_hook_seen > max(26.0, max_rake_hook_deg)
+                    and du_v < max_du_seen - max(0.12, 0.03 * r_rk0)
+                ):
+                    rake_hook_reasons.append(
+                        f"concave_rake_hook_pocket_undercut: peak_du={max_du_seen:.3f} mm reversed to {du_v:.3f} mm"
+                    )
+                    break
+
+        adjacent_flank_gouged = False
+        if len(sorted_flutes) >= 2 and nominal_d > 1e-6:
+            prev_rel_deg = -sector_span_deg
+            prev_cands = [
+                pt_c
+                for pt_c in cw_loop
+                if abs(
+                    ((math.degrees(math.atan2(pt_c[0], pt_c[1])) - prev_rel_deg + 180.0) % 360.0)
+                    - 180.0
+                )
+                <= min(16.0, 0.25 * sector_span_deg)
+            ]
+            if prev_cands:
+                r_prev_max = max(math.hypot(pt_c[0], pt_c[1]) for pt_c in prev_cands)
+                if (0.5 * nominal_d - r_prev_max) > (0.5 * max_od_overcut_mm + 0.02):
+                    adjacent_flank_gouged = True
+                    rake_hook_reasons.append(
+                        f"adjacent_flute_edge_gouged: preceding_edge_r={r_prev_max:.4f} mm < "
+                        f"nominal_r={0.5 * nominal_d:.4f} mm"
+                    )
+        rake_hook_overcut = len(rake_hook_reasons) > 0
+
+        if check_flute_gullet:
+            for r_oc in (*open_core_reasons, *rake_hook_reasons):
+                if r_oc not in overcut_reasons:
+                    overcut_reasons.append(r_oc)
+
+        effective_undercut_reasons = (
+            list(undercut_reasons) if check_od_relief_in_gullet else []
+        )
+        combined_reasons = list(effective_undercut_reasons) + [
+            r for r in overcut_reasons if r not in effective_undercut_reasons
+        ]
+        rake_profile_2d = _simplify_collinear_profile(rake_chain, tol_mm=1e-4)
+        out_profile_2d = (
+            _simplify_collinear_profile(
+                list(reversed(rake_chain[1:])) + flank_chain, tol_mm=1e-4
+            )
+            if is_flute_gullet_mode
+            else profile_2d
+        )
+
         return {
-            "slice_mode": "radial_od",
+            "slice_mode": out_slice_mode,
             "z_slice_mm": round(z_slice_mm, 6),
             "measured_outer_diameter_mm": round(measured_od_mm, 5),
             "flute_edge_diameter_mm": round(flute_edge_od_mm, 5),
             "core_diameter_mm": round(core_diameter_mm, 5),
+            "measured_core_diameter_mm": round(core_diameter_mm, 5),
+            "measured_radial_rake_deg": measured_radial_rake_deg,
+            "web_thickness_ratio": web_thickness_ratio,
+            "gullet_area_mm2": round(gullet_area_mm2, 5),
+            "total_chip_space_area_mm2": round(total_chip_space_area_mm2, 5),
+            "open_core_defect": open_core_defect,
+            "rake_hook_overcut": rake_hook_overcut,
+            "adjacent_flank_gouged": adjacent_flank_gouged,
             "od_primary_clearance_deg": primary_deg,
             "od_secondary_clearance_deg": secondary_deg,
             "od_land_width_mm": round(float(land_width_mm), 5),
@@ -2304,7 +2795,8 @@ class GrindingSubtractivePlugin:
             "remaining_volume_mm3": round(float(self._remaining_volume_mm3), 6),
             "is_unmodified_blank": bool(self._removed_volume_mm3 <= self.volume_eps_mm3),
             "slice_plane": slice_plane_dto,
-            "profile_2d": profile_2d,
+            "profile_2d": out_profile_2d,
+            "rake_profile_2d": rake_profile_2d,
             "transverse_loop_2d": transverse_xy,
             "facets": raw_facets,
         }
@@ -3121,6 +3613,8 @@ class GrindingSubtractivePlugin:
         slice_mode_raw = str(query.get("slice_mode") or "").strip().lower()
         if slice_mode_raw == "ball_meridional":
             return self.inspect_ball_nose_metrology(query)
+        if slice_mode_raw == "flute_gullet":
+            return self.inspect_radial_cross_section({**query, "slice_mode": "flute_gullet"})
         if slice_mode_raw == "radial_od" or (
             query.get("z_slice_mm") is not None
             and query.get("plane_origin") is None
@@ -3160,8 +3654,28 @@ class GrindingSubtractivePlugin:
                 "facets": [],
             }
 
-        # Pick the primary cross-section loop with maximum enclosed area and orient CW
-        main_loop = max(loops, key=lambda lp: abs(_polygon_signed_area_2d(lp)))
+        # Pick the tip end-face cross-section loop (when deep helical flutes from solid sever the
+        # r_slice secant plane between the lower shank and upper tip tooth, select the loop with
+        # highest upper surface right on the active primary-land window u >= max(u_min, 0.0)!)
+        if len(loops) == 1:
+            main_loop = loops[0]
+        else:
+            u0_band = max(u_min, 0.0)
+            u_band_lo = u0_band + 0.01
+            u_band_hi = u0_band + max(0.45, min_land_width_mm)
+            scored_loops: List[Tuple[float, float, List[Tuple[float, float]]]] = []
+            for lp in loops:
+                v_band = _loop_max_v_in_u_band(lp, u_band_lo, u_band_hi)
+                if v_band is not None:
+                    scored_loops.append((v_band, abs(_polygon_signed_area_2d(lp)), lp))
+            if scored_loops:
+                best_v_band = max(item[0] for item in scored_loops)
+                top_band_loops = [
+                    item for item in scored_loops if item[0] >= best_v_band - 0.25
+                ]
+                main_loop = max(top_band_loops, key=lambda item: item[1])[2]
+            else:
+                main_loop = max(loops, key=lambda lp: abs(_polygon_signed_area_2d(lp)))
         if _polygon_signed_area_2d(main_loop) > 0.0:
             cw_loop = list(reversed(main_loop))
         else:

@@ -62,6 +62,7 @@ class Smc600PvtKnotTable(BaseModel):
     flute_index: Optional[int] = None
     facet_kind: Optional[str] = None
     pass_index: Optional[int] = None
+    active_pocket: Optional[str] = None
     axes: List[str]
     axis_indices: List[int]
     knot_count: int
@@ -89,6 +90,8 @@ class Smc600PvtKinematicAudit(BaseModel):
     pulse_limits_ok: bool
     max_overshoot: float
     max_helical_sync_error_deg: float
+    tool_change_count: int = 0
+    tool_change_retract_safe: bool = True
     peak_axis_velocity: Dict[str, float] = Field(default_factory=dict)
     peak_axis_accel: Dict[str, float] = Field(default_factory=dict)
     peak_axis_pulse_hz: Dict[str, float] = Field(default_factory=dict)
@@ -112,6 +115,8 @@ class Smc600PvtJsonDocument(BaseModel):
     unwrapped_flute_c_deg: List[float]
     total_pvt_tables: int
     total_pvt_knots: int
+    tool_change_count: int = 0
+    tool_change_retract_safe: bool = True
     kinematic_audit: Smc600PvtKinematicAudit
     pvt_tables: List[Smc600PvtKnotTable]
 
@@ -148,6 +153,8 @@ class Smc600PvtCompiledPackage(BaseModel):
             "feed_metric_invariant": bool(self.kinematic_audit.feed_metric_invariant),
             "max_overshoot": float(self.kinematic_audit.max_overshoot),
             "max_helical_sync_error_deg": float(self.kinematic_audit.max_helical_sync_error_deg),
+            "tool_change_count": int(self.kinematic_audit.tool_change_count),
+            "tool_change_retract_safe": bool(self.kinematic_audit.tool_change_retract_safe),
             "basic_sha256": self.basic_sha256,
             "pvt_json_sha256": self.pvt_json_sha256,
         }
@@ -194,6 +201,7 @@ def _are_collinear_helical_segments(
         or seg_a.flute_index != seg_b.flute_index
         or seg_a.facet_kind != seg_b.facet_kind
         or seg_a.pass_index != seg_b.pass_index
+        or seg_a.active_pocket != seg_b.active_pocket
         or seg_a.spindle_on != seg_b.spindle_on
         or seg_a.is_rapid != seg_b.is_rapid
         or seg_a.arm_probe != seg_b.arm_probe
@@ -286,6 +294,7 @@ def _build_pvt_table_for_helical_stroke(
         flute_index=first_seg.flute_index,
         facet_kind=first_seg.facet_kind,
         pass_index=first_seg.pass_index,
+        active_pocket=first_seg.active_pocket,
         axes=axes_order,
         axis_indices=[AXIS_INDEX_MAP[ax] for ax in axes_order],
         knot_count=len(knot_t),
@@ -310,6 +319,7 @@ def _are_contiguous_swept_5axis_segments(
         and seg_a.flute_index == seg_b.flute_index
         and seg_a.facet_kind == seg_b.facet_kind
         and seg_a.pass_index == seg_b.pass_index
+        and seg_a.active_pocket == seg_b.active_pocket
         and seg_a.spindle_on == seg_b.spindle_on
         and seg_a.is_rapid == seg_b.is_rapid
         and (not seg_a.arm_probe)
@@ -467,6 +477,7 @@ def _build_pvt_table_for_swept_5axis_stroke(
         flute_index=first_seg.flute_index,
         facet_kind=first_seg.facet_kind,
         pass_index=first_seg.pass_index,
+        active_pocket=first_seg.active_pocket,
         axes=axes_order,
         axis_indices=[AXIS_INDEX_MAP[ax] for ax in axes_order],
         knot_count=len(knot_t),
@@ -700,6 +711,11 @@ def compile_smc600_pvt_package(
             "SMC600 PVT post-processor requires certification_report.verdict == 'PASS' "
             "and smc604_606_release_authorized == True."
         )
+    if not bool(getattr(certification_report, "tool_change_retract_safe", True)):
+        raise ValueError(
+            "SMC600 PVT post-processor requires tool_change_retract_safe == True "
+            "for multi-wheel cycles."
+        )
 
     if plan.machine_id != certification_report.machine_id:
         raise ValueError(
@@ -725,13 +741,41 @@ def compile_smc600_pvt_package(
     #   2 = pure C/B rotary index (`SMCPmoveUnit`)
     #   3 = single-shot IN20+DSTP setter probe
     #   4 = coordinated `XYZ+C` time-explicit `PVT` stroke (`SMCPvtTableUnit` + `SMCPvtMove`)
+    #   5 = safe multi-wheel swap barrier (`M5` + safe station `SMCCheckDone` interlock before `M6`)
     step_rows: List[Dict[str, object]] = []
     pvt_tables: List[Smc600PvtKnotTable] = []
+    tool_change_count = 0
 
     seg_cursor = 0
     total_segs = len(plan.segments)
     while seg_cursor < total_segs:
         seg = plan.segments[seg_cursor]
+        if seg.phase == "tool_change":
+            if seg.spindle_on:
+                raise ValueError(
+                    "Unsafe tool_change segment: spindle_on must be False before M6 wheel swap."
+                )
+            tool_change_count += 1
+            step_rows.append(
+                {
+                    "kind": 5,
+                    "phase": "tool_change",
+                    "domain": "stationary",
+                    "dx": 0.0,
+                    "dy": 0.0,
+                    "dz": 0.0,
+                    "dc": 0.0,
+                    "db": 0.0,
+                    "feed": 1.0,
+                    "tacc": 0.05,
+                    "tdec": 0.05,
+                    "timeout": 30.0,
+                    "pvt_idx": -1,
+                }
+            )
+            seg_cursor += 1
+            continue
+
         dx = round(float(seg.delta_axes.get("X", 0.0)), 6)
         dy = round(float(seg.delta_axes.get("Y", 0.0)), 6)
         dz = round(float(seg.delta_axes.get("Z", 0.0)), 6)
@@ -849,7 +893,15 @@ def compile_smc600_pvt_package(
         )
         seg_cursor += 1
 
-    kinematic_audit = verify_pvt_table_kinematics(pvt_tables, plan.axis_limits)
+    kinematic_audit = verify_pvt_table_kinematics(pvt_tables, plan.axis_limits).model_copy(
+        update={
+            "tool_change_count": max(
+                int(tool_change_count),
+                int(getattr(certification_report, "tool_change_count", 0)),
+            ),
+            "tool_change_retract_safe": True,
+        }
+    )
     if not kinematic_audit.audit_pass:
         raise ValueError(
             "SMC600 PVT kinematic audit failed: " + "; ".join(kinematic_audit.violations)
@@ -1375,6 +1427,20 @@ def compile_smc600_pvt_package(
             "        modbus_reg(208)=1",
             "        modbus_ieee(50)=LatchPos",
             "        modbus_ieee(52)=StoppedPos",
+            "    ElseIf StepKind(StepIdx)=5 Then",
+            f"        For Axis=0 To {max_axis_idx}",
+            "            AxisDone=SMCCheckDone(Axis)",
+            "            If AxisDone<>1 Then",
+            "                AppResult=1006",
+            "                Goto CycleFault",
+            "            EndIf",
+            "        Next Axis",
+            "        GroupDone=SMCCheckDoneMulticoor(Crd)",
+            "        If GroupDone<>1 Then",
+            "            AppResult=1006",
+            "            Goto CycleFault",
+            "        EndIf",
+            "        modbus_reg(204)=1",
             "    EndIf",
             "    PublishHmiTelemetry()",
             "Next StepIdx",
@@ -1440,6 +1506,8 @@ def compile_smc600_pvt_package(
         unwrapped_flute_c_deg=list(plan.unwrapped_flute_c_deg),
         total_pvt_tables=len(pvt_tables),
         total_pvt_knots=sum(t.knot_count for t in pvt_tables),
+        tool_change_count=kinematic_audit.tool_change_count,
+        tool_change_retract_safe=kinematic_audit.tool_change_retract_safe,
         kinematic_audit=kinematic_audit,
         pvt_tables=pvt_tables,
     )

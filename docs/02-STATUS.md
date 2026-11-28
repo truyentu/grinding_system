@@ -1,9 +1,9 @@
 # 02 — Project Status & Environment Baseline
 
-- **Last Updated:** 2026-11-27
-- **Active Milestone:** `M14` — Parametric 5-Axis Ball-Nose & Corner-Radius (`Toroidal`) Swept-Envelope CAM (`XYZ+B+C`), Meridional Profile Metrology & `SMC606` Multi-Axis `PVT` Bench SIL (`ReviewOnly=1`) (`PASSED`)
-- **Current State:** `M14_ALL_GATES_PASSED_5AXIS_BALLNOSE_TOROIDAL_CAM_MERIDIONAL_METROLOGY_AND_PVT_BENCH_SIL_VERIFIED`
-- **Active Milestone Plan:** *(None — `M0` through `M14` completed & verified)*
+- **Last Updated:** 2026-11-28
+- **Active Milestone:** `M15` — Parametric Fluting-from-Solid & Core-Taper Gullet CAM (`1A1`/`11V9`/`12V9` Rake & Chip-Flute), Radial Rake / Core-Taper Metrology & Multi-Wheel Complete Tool Manufacturing (`ReviewOnly=1`) (`PASSED`)
+- **Current State:** `M15_ALL_GATES_PASSED_FLUTING_FROM_SOLID_RAKE_METROLOGY_AND_MULTIWHEEL_CAM_VERIFIED`
+- **Active Milestone Plan:** *(None — `M0` through `M15` completed & verified)*
 - **Completed Milestone Plans:**
   - `docs/plans/M1-CORE-ENGINE-PLAN.md`
   - `docs/plans/M2-STUDIO-AND-GRINDERS-PLAN.md`
@@ -19,7 +19,8 @@
   - `docs/plans/M12-SMC600-BASIC-POST-AND-BENCH-SIL-PLAN.md`
   - `docs/plans/M13-HELICAL-OD-GASH-CAM-AND-PVT-POST-PLAN.md`
   - `docs/plans/M14-BALLNOSE-CORNER-5AXIS-CAM-AND-PVT-BENCH-SIL-PLAN.md`
-- **Next Action:** Synthesize `M15` Parametric Fluting-from-Solid & Core-Taper Gullet CAM (`1V1`/`1A1` Rake Face + Core Diameter Schedule), Rake/Hook Angle & Chip-Space Metrology, and Unified Multi-Wheel Job Orchestration (`ToolChange` / Multi-Wheel Pack) on top of the verified `M10..M14` stack.
+  - `docs/plans/M15-FLUTING-FROM-SOLID-RAKE-METROLOGY-AND-MULTIWHEEL-CAM-PLAN.md`
+- **Next Action:** Synthesize `M16` Closed-Loop Multi-Flute `LTC0/IN20` Helix-Lead / Index & Blank-Runout Probing, Rotary `B/C` Pivot-Offset Kinematic Calibration, and In-Process Wheel-Pack Dress / Truing Compensation (`ReviewOnly=1`) on top of the verified `M10..M15` stack.
 
 ---
 
@@ -43,6 +44,7 @@
 | **M12** | `SMC604/606-BAS` Stand-Alone BASIC (`ReviewOnly=1`) Post-Processor, HMI Protocol v1 Simulator & `F01..C01` SIL Bench Qualification | `PASSED` *(Verified)* | `verify_gate.ps1 -Milestone All -CheckGitCleanOutsideStudio` (`386/386`, `164/164 pytest`, `65/65` FE tests, `npm run build` 0 errors, `1,014` PE SDK symbols verified, `9/9` SIL bench cases `SIL_SIMULATED_PASS`, `2,483` outside-studio files intact) |
 | **M13** | Parametric Helical Peripheral OD Relief & End-Gash CAM (`XYZ+C`), Transverse Radial 2D Metrology & `SMC604/606` Time-Explicit `PVT` (`ReviewOnly=1`) Post-Processor | `PASSED` *(Verified)* | `verify_gate.ps1 -Milestone All -CheckGitCleanOutsideStudio` (`400/400`, `169/169 pytest`, `71/71` FE tests, `npm run build` 0 errors, 4-axis/5-axis `Ø4–20 mm` `β=25°..45°` + left-hand helix, equal & unequal flutes + `Complete Regrind` + `127.0.0.1` SIL + `SMCPvtTableUnit`/`SMCPvtMove` `overshoot=0` & `1,014` SDK arities verified, `2,483` outside-studio files intact) |
 | **M14** | Parametric 5-Axis Ball-Nose & Corner-Radius (`Toroidal`) Swept-Envelope CAM (`XYZ+B+C`), Meridional Profile Metrology & `SMC606` Multi-Axis `PVT` Bench SIL (`ReviewOnly=1`) | `PASSED` *(Verified)* | `verify_gate.ps1 -Milestone All -CheckGitCleanOutsideStudio` (`415/415`, `180/180 pytest`, `76/76` FE tests, `npm run build` 0 errors, 5-axis `XYZ+B+C` `Ø4–20 mm` `R_ball=2..10 mm` & `R_corner=0.5..4.0 mm` + left-hand helix + 4-axis parametric `corner_chamfer`, equal & unequal flutes + `C1` nose-to-helix join + `127.0.0.1` 4/5-axis `PVT` Bench SIL `SIL_SIMULATED_PASS` & `1,014` SDK arities verified, `2,483` outside-studio files intact) |
+| **M15** | Parametric Fluting-from-Solid & Core-Taper Gullet CAM (`1A1`/`11V9`/`12V9` Rake & Chip-Flute), Radial Rake / Core-Taper Metrology & Multi-Wheel Complete Tool Manufacturing (`ReviewOnly=1`) | `PASSED` *(Verified)* | `verify_gate.ps1 -Milestone All -CheckGitCleanOutsideStudio` (`430/430`, `196/196 pytest`, `80/80` FE tests, `npm run build` 0 errors, 4-axis/5-axis `Ø4–20 mm` `target_radial_rake_deg=-5°..+18°` + axial core taper + right/left-hand helix + equal & unequal flutes + `complete_tool_multiwheel` `T1->T2 M6` + `StepKind=5` safe swap `PVT` post & `127.0.0.1` SIL/Bench SIL `SIL_SIMULATED_PASS` + `1,014` SDK arities verified, `2,483` outside-studio files intact) |
 
 ---
 

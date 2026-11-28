@@ -172,6 +172,7 @@ def run_smc606_closed_loop_sil(
     *,
     tool_recipe: GrinderToolRecipe,
     wheel_recipe: Optional[GrinderWheelRecipe] = None,
+    wheel_pockets: Optional[Mapping[str, GrinderWheelRecipe]] = None,
     targets: Optional[CertificationTargets] = None,
     host: str = "127.0.0.1",
     allow_live_hardware: bool = False,
@@ -195,12 +196,20 @@ def run_smc606_closed_loop_sil(
     machines_parent = resolved_m_dir.parent if resolved_m_dir.is_dir() else DEFAULT_MACHINES_DIR
 
     store = MachineAssetStore(machines_parent)
+    load_mid = manifest.machine_id
     if not store.has_machine(manifest.machine_id):
         store.register_manifest(manifest, persist=False, machine_dir_override=resolved_m_dir)
+    elif store.get_bundle(manifest.machine_id).manifest.model_dump() != manifest.model_dump():
+        load_mid = f"{manifest.machine_id}__sil_setup"
+        store.register_manifest(
+            manifest.model_copy(update={"machine_id": load_mid}),
+            persist=False,
+            machine_dir_override=resolved_m_dir,
+        )
 
     session = SimSession(store)
     session._plc_headless_sil_mode = True  # type: ignore[attr-defined]
-    session.load_machine(manifest.machine_id)
+    session.load_machine(load_mid)
 
     wp_solid = build_workpiece_blank_solid(
         diameter_mm=tool_recipe.effective_diameter_mm,
@@ -210,9 +219,25 @@ def run_smc606_closed_loop_sil(
     assert session.bundle is not None
     session.bundle.workpiece_solid = wp_solid
 
+    pocket_wheel_assets: Dict[str, Tuple[Any, Any, Any]] = {}
+    if wheel_pockets:
+        for raw_pkt, w_rec in wheel_pockets.items():
+            pkt_k = str(raw_pkt).strip().upper()
+            if not pkt_k.startswith("T"):
+                pkt_k = f"T{pkt_k}"
+            w_def_k = wheel_recipe_to_tool_definition(w_rec)
+            pocket_wheel_assets[pkt_k] = (
+                w_def_k,
+                build_tool_link_solid(w_def_k),
+                tool_to_geometry_spec(w_def_k),
+            )
+    initial_wheel_rec = wheel_recipe or (
+        wheel_pockets.get("T1") if wheel_pockets and "T1" in wheel_pockets else None
+    )
+
     with session._session_lock:
-        if wheel_recipe is not None:
-            w_def = wheel_recipe_to_tool_definition(wheel_recipe)
+        if initial_wheel_rec is not None:
+            w_def = wheel_recipe_to_tool_definition(initial_wheel_rec)
             w_solid = build_tool_link_solid(w_def)
             w_geom = tool_to_geometry_spec(w_def)
             session._sync_tool_solid_unlocked(
@@ -299,16 +324,44 @@ def run_smc606_closed_loop_sil(
         sync_engine.sync_once()
         total_scans += 1
 
+        active_sil_pocket: Optional[str] = "T1" if "T1" in pocket_wheel_assets else None
+        unsafe_sil_tool_change = False
+
         for seg in plan.segments:
+            seg_pkt = str(seg.active_pocket).strip().upper() if seg.active_pocket else None
+            if seg_pkt and seg_pkt in pocket_wheel_assets and seg_pkt != active_sil_pocket:
+                if seg.spindle_on:
+                    unsafe_sil_tool_change = True
+                w_def_s, w_sol_s, w_geo_s = pocket_wheel_assets[seg_pkt]
+                with session._session_lock:
+                    if session._flush_plc_sil_stroke_unlocked():
+                        session._sync_cut_stock_to_engines_unlocked()
+                    session._sync_tool_solid_unlocked(
+                        "grinding_wheel",
+                        w_sol_s,
+                        tool_id=w_def_s.tool_id,
+                        wheel_geom_override=w_geo_s,
+                    )
+                    if isinstance(session.plugin, GrindingSubtractivePlugin):
+                        session.plugin.set_wheel_manifold(w_sol_s.manifold, wheel_spec=w_geo_s)
+                active_sil_pocket = seg_pkt
+
+            is_multiwheel_plan = len(pocket_wheel_assets) >= 2
             if seg.phase == "probe_search_ltc0":
                 n_sub = max(4, int(steps_per_probe_segment))
             elif seg.is_rapid:
-                n_sub = 1 if seg.motion_domain == "stationary" else max(1, int(steps_per_rapid_segment))
+                n_sub = (
+                    1
+                    if (seg.motion_domain == "stationary" or is_multiwheel_plan)
+                    else max(1, int(steps_per_rapid_segment))
+                )
             else:
+                rot_step_deg = 2.5 if is_multiwheel_plan else 2.0
+                base_cut_sub = 1 if is_multiwheel_plan else int(steps_per_cut_segment)
                 n_sub = max(
                     1,
-                    int(steps_per_cut_segment),
-                    int(math.ceil(float(seg.rotary_span_deg) / 2.0)),
+                    base_cut_sub,
+                    int(math.ceil(float(seg.rotary_span_deg) / rot_step_deg)),
                 )
 
             seg_origin = dict(curr_actual_axes)
@@ -396,6 +449,7 @@ def run_smc606_closed_loop_sil(
                     saw_retract_after_latch = True
                     if not coils_now["IN20_Probe"]:
                         probe_released = True
+        session.flush_plc_sil_stroke()
     finally:
         if sync_engine is not None:
             sync_engine.stop()
@@ -524,7 +578,7 @@ def run_smc606_closed_loop_sil(
             )
 
     radial_slice_results: List[RadialSliceCertificationSummary] = []
-    if resolved_targets.check_radial_metrology:
+    if resolved_targets.check_radial_metrology or resolved_targets.check_flute_gullet_metrology:
         radial_slice_results = evaluate_radial_slices_for_plugin(
             post_plugin,
             manifest,
@@ -560,7 +614,7 @@ def run_smc606_closed_loop_sil(
             len(radial_slice_results) > 0
             and all(rs.slice_pass for rs in radial_slice_results)
         )
-        if resolved_targets.check_radial_metrology
+        if (resolved_targets.check_radial_metrology or resolved_targets.check_flute_gullet_metrology)
         else True
     )
     all_ball_ok = (
@@ -573,6 +627,8 @@ def run_smc606_closed_loop_sil(
     )
 
     failure_reasons: List[str] = []
+    if unsafe_sil_tool_change:
+        failure_reasons.append("SIL multi-wheel swap executed while spindle_on=True.")
     if probe_expected and (not probe_latched):
         failure_reasons.append("IN20 setter probe failed to latch during probe_search_ltc0.")
     if probe_expected and (not probe_released):

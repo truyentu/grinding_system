@@ -61,6 +61,9 @@ from machine_sim.cam import (
     BallNoseCamParams,
     BallNoseCycleMode,
     EndfaceCamParams,
+    EndGeometryMode,
+    FlutingCycleMode,
+    FlutingFromSolidParams,
     HelicalCycleMode,
     HelicalRegrindParams,
     Smc606MotionPlan,
@@ -73,6 +76,7 @@ from machine_sim.cam import (
     run_smc606_closed_loop_sil,
     synthesize_ballnose_5axis_cam,
     synthesize_endface_cam,
+    synthesize_fluting_from_solid_cam,
     synthesize_helical_regrind_cam,
 )
 from machine_sim.cam.smc600_basic_post import LatchFamily
@@ -460,6 +464,50 @@ class GrinderBallNoseSynthesizeRequest(BaseModel):
     finish_passes: int = Field(default=1, ge=1, le=15)
     spark_out_passes: int = Field(default=1, ge=0, le=10)
     cut_feed_mm_min: float = Field(default=240.0, gt=1.0, le=10000.0)
+    plunge_feed_mm_min: Optional[float] = Field(default=None, gt=1.0, le=5000.0)
+    safe_retract_mm: float = Field(default=14.0, ge=2.0, le=80.0)
+    include_setter_probe: bool = True
+    targets: Optional[Dict[str, Any]] = None
+    max_steps_per_block: int = Field(default=4, ge=1, le=200)
+    sync_to_session: bool = True
+    run_sil_verification: bool = False
+    include_pvt_package: bool = True
+    latch_family: LatchFamily = "channel_20170308"
+    allow_live_hardware: bool = False
+
+
+class GrinderFlutingFromSolidSynthesizeRequest(BaseModel):
+    """Request body for `POST /api/machines/{machine_id}/cam/synthesize-fluting-from-solid` (M15.3)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    program_name: Optional[str] = None
+    tool_recipe_id: Optional[str] = "10mm_4flute_standard"
+    tool_recipe: Optional[Dict[str, Any]] = None
+    flute_c_angles_deg: Optional[List[float]] = None
+    c0_datum_deg: Optional[float] = None
+    helix_angle_deg: Optional[float] = Field(default=None, gt=-85.0, lt=85.0)
+    wheel_recipe_id: Optional[str] = None
+    relief_wheel_recipe_id: Optional[str] = None
+    wheel_wear_mm: Optional[float] = Field(default=None, ge=0.0, le=20.0)
+    relief_wheel_wear_mm: Optional[float] = Field(default=None, ge=0.0, le=20.0)
+    cycle_mode: FlutingCycleMode = "fluting_from_solid"
+    end_geometry_mode: EndGeometryMode = "flat_end"
+    target_radial_rake_deg: float = Field(default=10.0, ge=-5.0, le=18.0)
+    core_diameter_start_mm: Optional[float] = Field(default=None, gt=0.8, le=19.0)
+    core_diameter_end_mm: Optional[float] = Field(default=None, gt=0.8, le=19.0)
+    core_taper_deg: Optional[float] = Field(default=None, ge=-8.0, le=12.0)
+    corner_radius_mm: Optional[float] = None
+    chamfer_width_mm: float = Field(default=0.75, ge=0.15, le=3.5)
+    chamfer_angle_deg: float = Field(default=45.0, ge=15.0, le=75.0)
+    flute_length_mm: Optional[float] = Field(default=None, gt=2.0, le=80.0)
+    allow_4axis_manual_swivel_setup: bool = True
+    manual_wheelhead_swivel_deg: Optional[float] = Field(default=None, ge=-80.0, le=80.0)
+    rough_stock_mm: float = Field(default=0.12, ge=0.0, le=2.5)
+    rough_passes: int = Field(default=1, ge=0, le=25)
+    finish_passes: int = Field(default=1, ge=1, le=15)
+    spark_out_passes: int = Field(default=1, ge=0, le=10)
+    cut_feed_mm_min: float = Field(default=220.0, gt=1.0, le=10000.0)
     plunge_feed_mm_min: Optional[float] = Field(default=None, gt=1.0, le=5000.0)
     safe_retract_mm: float = Field(default=14.0, ge=2.0, le=80.0)
     include_setter_probe: bool = True
@@ -1421,6 +1469,7 @@ class SimSession:
         self._plc_in20_latched: bool = False
         self._plc_setter_overtravel_broken: bool = False
         self._plc_last_latch: Optional[ProbeTriggerEvent] = None
+        self._plc_sil_stroke_poses: List[np.ndarray] = []
         self._session_lock = threading.Lock()
         # UI visibility preferences ONLY — NEVER passed to CollisionEngine!
         self.visibility_state: Dict[str, Any] = {"frameDisplayMode": "XRAY_GHOST"}
@@ -1461,6 +1510,32 @@ class SimSession:
     @property
     def active_mesh_token(self) -> Tuple[int, Optional[int]]:
         return (self._effective_mesh_epoch(), self.active_mesh_version)
+
+    def _flush_plc_sil_stroke_unlocked(self) -> bool:
+        """Flush buffered headless-SIL cutting poses in a single BVH `step_process_sequence` pass."""
+        if not self._plc_sil_stroke_poses:
+            return False
+        poses = list(self._plc_sil_stroke_poses)
+        self._plc_sil_stroke_poses.clear()
+        if isinstance(self.plugin, GrindingSubtractivePlugin) and len(poses) >= 2:
+            out = self.plugin.step_process_sequence(
+                poses,
+                {
+                    "spindle_on": True,
+                    "is_rapid": False,
+                    "defer_mesh_data": True,
+                    "label": "PLC Live Sync",
+                },
+            )
+            return bool(out.modified)
+        return False
+
+    def flush_plc_sil_stroke(self) -> bool:
+        with self._session_lock:
+            mod = self._flush_plc_sil_stroke_unlocked()
+            if mod:
+                self._sync_cut_stock_to_engines_unlocked()
+            return mod
 
     def _sync_cut_stock_to_engines_unlocked(self) -> None:
         """DEF-06: Keep CollisionEngine & VirtualSensorEngine synced with cut workpiece stock."""
@@ -1791,6 +1866,7 @@ class SimSession:
         if isinstance(self.plugin, GrindingSubtractivePlugin) and link_id == (
             target_tool_link or "grinding_wheel"
         ):
+            self._flush_plc_sil_stroke_unlocked()
             wheel_geom = wheel_geom_override or next(
                 (lk.geometry for lk in active_manifest.links if lk.id == link_id),
                 None,
@@ -1910,11 +1986,22 @@ class SimSession:
         verdict: str,
         initial_axes: Optional[Dict[str, float]] = None,
         fallback_latch: Optional[ProbeTriggerEvent] = None,
+        manifest_override: Optional[MachineManifest] = None,
+        initial_pocket: Optional[str] = None,
+        initial_tool_id: Optional[str] = None,
+        active_pocket: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], bytes]:
         """Synchronize completed M10 CAM certification trajectory & post-grind 3D stock into session."""
         with self._session_lock:
             assert self.bundle is not None and self.solver is not None
             assert self.collision is not None and self.sensors is not None
+
+            if manifest_override is not None:
+                self._manifest = manifest_override
+            if initial_pocket is not None:
+                self._initial_active_pocket = initial_pocket
+            if initial_tool_id is not None:
+                self._initial_active_tool_id = initial_tool_id
 
             if wheel_def is not None:
                 wheel_solid = build_tool_link_solid(wheel_def)
@@ -1922,6 +2009,7 @@ class SimSession:
                 self._sync_tool_solid_unlocked(
                     "grinding_wheel",
                     wheel_solid,
+                    pocket_id=active_pocket,
                     tool_id=wheel_def.tool_id,
                     wheel_geom_override=wheel_geom,
                 )
@@ -2400,7 +2488,10 @@ class SimSession:
                     feedback[f"EL_N:{ax}"] = el_n[ax]
                 return frame, mesh_bytes, feedback
 
+            headless_sil = bool(getattr(self, "_plc_headless_sil_mode", False))
             if arm_probe or not self.spindle_on or self.is_rapid:
+                if headless_sil:
+                    self._flush_plc_sil_stroke_unlocked()
                 self._sync_cut_stock_to_engines_unlocked()
             kin_state = self.solver.solve(self.axes, enforce_limits=False)
             sensor_ids = {s.id for s in active_manifest.virtual_sensors}
@@ -2430,9 +2521,6 @@ class SimSession:
                     self._plc_setter_overtravel_broken = bool(ev.overtravel_exceeded)
 
             armed_for_collision = set(sensor_ids) if arm_probe else set()
-            headless_sil = bool(getattr(self, "_plc_headless_sil_mode", False))
-            if headless_sil and ((not self.spindle_on) or self.is_rapid or arm_probe):
-                self._sync_cut_stock_to_engines_unlocked()
             report = self.collision.check(
                 kin_state,
                 ProcessIOState(
@@ -2460,6 +2548,18 @@ class SimSession:
                     modified = bool(out.modified)
                     self._last_plugin_events = list(self.plugin.last_events)
                     self._last_process_overlay = self.plugin.last_overlay
+                elif headless_sil and isinstance(self.plugin, GrindingSubtractivePlugin):
+                    if self.spindle_on and (not self.is_rapid) and (not arm_probe):
+                        if float(np.linalg.norm(t_curr[:3, 3] - t_prev[:3, 3])) <= 150.0:
+                            if not self._plc_sil_stroke_poses:
+                                self._plc_sil_stroke_poses = [t_prev.copy(), t_curr.copy()]
+                            else:
+                                self._plc_sil_stroke_poses.append(t_curr.copy())
+                        else:
+                            modified = self._flush_plc_sil_stroke_unlocked()
+                            self._plc_sil_stroke_poses = [t_curr.copy()]
+                    else:
+                        modified = self._flush_plc_sil_stroke_unlocked()
                 else:
                     # Guard against single-tick UI register teleports (>150 mm) freezing CSG batch_boolean
                     sweep_prev = (
@@ -5849,6 +5949,393 @@ def create_app(
             payload["sil_report"] = sil_rep.model_dump()
         return payload
 
+    @app.post("/api/machines/{machine_id}/cam/synthesize-fluting-from-solid")
+    async def post_synthesize_fluting_from_solid_cam(
+        machine_id: str,
+        body: GrinderFlutingFromSolidSynthesizeRequest,
+    ) -> Dict[str, Any]:
+        if body.allow_live_hardware:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Live hardware execution is strictly locked off "
+                    "(allow_live_hardware=False required)."
+                ),
+            )
+        bundle = store.get_bundle(machine_id)
+        base_manifest = bundle.base_manifest or bundle.manifest
+        if base_manifest.machine_category != "grinder" or not any(
+            lk.id == "grinding_wheel" for lk in base_manifest.links
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Machine '{bundle.machine_id}' is not a grinder package",
+            )
+
+        cert_like_req = GrinderCertificationRunRequest(
+            tool_recipe_id=body.tool_recipe_id,
+            tool_recipe=body.tool_recipe,
+            flute_c_angles_deg=body.flute_c_angles_deg,
+            c0_datum_deg=body.c0_datum_deg,
+            wheel_recipe_id=body.wheel_recipe_id,
+            targets=body.targets,
+            datum_mode="raw_wcs",
+            max_steps_per_block=body.max_steps_per_block,
+            sync_to_session=body.sync_to_session,
+            allow_live_hardware=False,
+        )
+        resolved_tool = _resolve_cert_tool_recipe(cert_like_req)
+        if body.helix_angle_deg is not None:
+            resolved_tool = resolved_tool.model_copy(
+                update={"helix_angle_deg": float(body.helix_angle_deg)}
+            )
+
+        if resolved_wheel_lib_dir.is_dir():
+            synced_all = sync_workspace_wheels_to_store(resolved_wheel_lib_dir, tool_library)
+            synced_wheel_tool_ids_set.update(t.tool_id for t in synced_all)
+
+        resolved_flute_wheel = _resolve_cert_wheel_recipe(body.wheel_recipe_id)
+        if resolved_flute_wheel is not None and body.wheel_wear_mm is not None:
+            resolved_flute_wheel = resolved_flute_wheel.model_copy(
+                update={"current_wear_mm": float(body.wheel_wear_mm)}
+            )
+            w_t1_worn_def = wheel_recipe_to_tool_definition(resolved_flute_wheel)
+            tool_library.upsert_tool(w_t1_worn_def)
+            synced_wheel_tool_ids_set.add(w_t1_worn_def.tool_id)
+
+        resolved_relief_wheel = (
+            _resolve_cert_wheel_recipe(body.relief_wheel_recipe_id)
+            if body.relief_wheel_recipe_id
+            else None
+        )
+        if resolved_relief_wheel is not None and body.relief_wheel_wear_mm is not None:
+            resolved_relief_wheel = resolved_relief_wheel.model_copy(
+                update={"current_wear_mm": float(body.relief_wheel_wear_mm)}
+            )
+            w_t2_worn_def = wheel_recipe_to_tool_definition(resolved_relief_wheel)
+            tool_library.upsert_tool(w_t2_worn_def)
+            synced_wheel_tool_ids_set.add(w_t2_worn_def.tool_id)
+
+        try:
+            resolved_targets_opt: Optional[CertificationTargets] = None
+            if body.targets is not None:
+                base_targets = CertificationTargets.from_tool_recipe(resolved_tool).model_dump()
+                for k, v in body.targets.items():
+                    if k == "target_secondary_clearance_deg" or v is not None:
+                        base_targets[k] = v
+                resolved_targets_opt = CertificationTargets.model_validate(base_targets)
+
+            plunge_feed = (
+                float(body.plunge_feed_mm_min)
+                if body.plunge_feed_mm_min is not None
+                else max(25.0, round(0.45 * float(body.cut_feed_mm_min), 3))
+            )
+            fluting_params = FlutingFromSolidParams(
+                cycle_mode=body.cycle_mode,
+                end_geometry_mode=body.end_geometry_mode,
+                target_radial_rake_deg=body.target_radial_rake_deg,
+                core_diameter_start_mm=body.core_diameter_start_mm,
+                core_diameter_end_mm=body.core_diameter_end_mm,
+                core_taper_deg=float(body.core_taper_deg) if body.core_taper_deg is not None else 0.0,
+                corner_radius_mm=body.corner_radius_mm,
+                chamfer_width_mm=body.chamfer_width_mm,
+                chamfer_angle_deg=body.chamfer_angle_deg,
+                flute_length_mm=body.flute_length_mm,
+                allow_4axis_manual_swivel_setup=body.allow_4axis_manual_swivel_setup,
+                manual_wheelhead_swivel_deg=body.manual_wheelhead_swivel_deg,
+                rough_stock_mm=body.rough_stock_mm,
+                rough_passes=body.rough_passes,
+                finish_passes=body.finish_passes,
+                spark_out_passes=body.spark_out_passes,
+                cut_feed_mm_min=body.cut_feed_mm_min,
+                plunge_feed_mm_min=plunge_feed,
+                safe_retract_mm=body.safe_retract_mm,
+                include_setter_probe=body.include_setter_probe,
+            )
+        except (ValidationError, ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        resolved_prog_name = (
+            (body.program_name or "").strip()
+            or f"m15_{body.cycle_mode}_{bundle.machine_id}_{resolved_tool.recipe_id}.nc"
+        )
+
+        def _exec_fluting_synthesize() -> Tuple[
+            Any,
+            Any,
+            LinkSolid,
+            Optional[ToolDefinition],
+            Optional[ToolDefinition],
+            Optional[Any],
+            Optional[Any],
+            Optional[Any],
+            str,
+        ]:
+            syn_res = synthesize_fluting_from_solid_cam(
+                base_manifest,
+                resolved_tool,
+                fluting_wheel_recipe=resolved_flute_wheel,
+                relief_wheel_recipe=resolved_relief_wheel,
+                params=fluting_params,
+                targets=resolved_targets_opt,
+                machine_dir=bundle.machine_dir,
+                program_name=resolved_prog_name,
+                max_steps_per_block=body.max_steps_per_block,
+                output_dir=None,
+                wheel_library_dir=resolved_wheel_lib_dir,
+            )
+            eff_manifest = syn_res.effective_manifest
+            eff_recipe = syn_res.certification_report.tool_recipe
+            wp_solid = build_workpiece_blank_solid(
+                diameter_mm=eff_recipe.effective_diameter_mm,
+                length_mm=eff_recipe.effective_length_mm,
+                stickout_mm=eff_recipe.effective_stickout_mm,
+            )
+            w_t1_rec = syn_res.wheel_pockets.get("T1")
+            w_t2_rec = syn_res.wheel_pockets.get("T2")
+            w_def_t1 = (
+                wheel_recipe_to_tool_definition(w_t1_rec)
+                if w_t1_rec is not None
+                else None
+            )
+            w_def_t2 = (
+                wheel_recipe_to_tool_definition(w_t2_rec)
+                if w_t2_rec is not None
+                else None
+            )
+            if w_def_t1 is not None and not tool_library.has_tool(w_def_t1.tool_id):
+                tool_library.upsert_tool(w_def_t1)
+                synced_wheel_tool_ids_set.add(w_def_t1.tool_id)
+            if w_def_t2 is not None and not tool_library.has_tool(w_def_t2.tool_id):
+                tool_library.upsert_tool(w_def_t2)
+                synced_wheel_tool_ids_set.add(w_def_t2.tool_id)
+
+            tooling_pockets_map: Dict[str, str] = {}
+            wheel_pockets_for_sil: Dict[str, GrinderWheelRecipe] = {}
+            if w_def_t1 is not None and w_t1_rec is not None:
+                tooling_pockets_map["T1"] = w_def_t1.tool_id
+                wheel_pockets_for_sil["T1"] = w_t1_rec
+            if w_def_t2 is not None and w_t2_rec is not None:
+                tooling_pockets_map["T2"] = w_def_t2.tool_id
+                wheel_pockets_for_sil["T2"] = w_t2_rec
+
+            term_def = w_def_t2 if w_def_t2 is not None else w_def_t1
+            active_wheel_solid = (
+                build_tool_link_solid(term_def)
+                if term_def is not None
+                else (bundle.base_solids or bundle.solids).get("grinding_wheel")
+            )
+            compile_res_obj, _ = compile_gcode_to_frames(
+                syn_res.gcode_text,
+                eff_manifest,
+                program_name=resolved_prog_name,
+                touch_off_workpiece_tip=False,
+                max_steps_per_block=body.max_steps_per_block,
+                tooling_pockets=tooling_pockets_map or None,
+                tool_solid=active_wheel_solid,
+                workpiece_solid=wp_solid,
+            )
+            sil_rep = (
+                run_smc606_closed_loop_sil(
+                    syn_res.smc606_plan,
+                    eff_manifest,
+                    tool_recipe=eff_recipe,
+                    wheel_recipe=w_t1_rec,
+                    wheel_pockets=wheel_pockets_for_sil or None,
+                    targets=syn_res.certification_report.targets,
+                    host="127.0.0.1",
+                    allow_live_hardware=False,
+                    machine_dir=bundle.machine_dir,
+                )
+                if body.run_sil_verification
+                else None
+            )
+            pvt_pkg_opt: Optional[Any] = None
+            pvt_bench_opt: Optional[Any] = None
+            pvt_bench_md_str = ""
+            if (
+                body.include_pvt_package
+                and syn_res.certification_report.verdict == "PASS"
+                and syn_res.certification_report.smc604_606_release_authorized
+            ):
+                pvt_pkg_opt = compile_smc600_pvt_package(
+                    syn_res.smc606_plan,
+                    syn_res.certification_report,
+                    latch_family=body.latch_family,
+                    allow_live_hardware=False,
+                )
+                pvt_bench_opt = run_smc600_pvt_bench_sil(
+                    pvt_pkg_opt,
+                    plan=syn_res.smc606_plan,
+                    manifest=eff_manifest,
+                    tool_recipe=eff_recipe,
+                    wheel_recipe=w_t1_rec,
+                    host="127.0.0.1",
+                    allow_live_hardware=False,
+                    machine_dir=bundle.machine_dir,
+                )
+                pvt_bench_md_str = render_smc600_pvt_bench_sil_markdown(pvt_bench_opt)
+            return (
+                syn_res,
+                compile_res_obj,
+                wp_solid,
+                w_def_t1,
+                w_def_t2,
+                sil_rep,
+                pvt_pkg_opt,
+                pvt_bench_opt,
+                pvt_bench_md_str,
+            )
+
+        try:
+            (
+                syn_res,
+                compile_res,
+                wp_solid,
+                w_def_t1,
+                w_def_t2,
+                sil_rep,
+                pvt_pkg_opt,
+                pvt_bench_opt,
+                pvt_bench_md_str,
+            ) = await asyncio.to_thread(_exec_fluting_synthesize)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        report = syn_res.certification_report
+        cert_artifact_cache.put(
+            bundle.machine_id,
+            program_name=resolved_prog_name,
+            json_bytes=report.model_dump_json(indent=2).encode("utf-8"),
+            markdown_bytes=syn_res.markdown_report.encode("utf-8"),
+            stl_bytes=syn_res.stl_bytes,
+            nc_bytes=syn_res.gcode_text.encode("utf-8"),
+            smc606_bytes=syn_res.smc606_plan.model_dump_json(indent=2).encode("utf-8"),
+            pvt_bytes=pvt_pkg_opt.pvt_json_text.encode("utf-8") if pvt_pkg_opt is not None else b"",
+            bas_bytes=pvt_pkg_opt.basic_source.encode("utf-8") if pvt_pkg_opt is not None else b"",
+            bench_sil_json_bytes=(
+                pvt_bench_opt.model_dump_json(indent=2).encode("utf-8")
+                if pvt_bench_opt is not None
+                else b""
+            ),
+            bench_sil_md_bytes=(
+                pvt_bench_md_str.encode("utf-8") if pvt_bench_opt is not None else b""
+            ),
+        )
+
+        if body.sync_to_session:
+            bundle.workpiece_solid = wp_solid
+            bundle.glb_cache.pop(WORKPIECE_ID, None)
+            existing_cfg = tooling_manager.get_config(bundle.machine_id)
+            merged_pockets = dict(existing_cfg.pockets)
+            if w_def_t1 is not None:
+                merged_pockets["T1"] = w_def_t1.tool_id
+            if w_def_t2 is not None:
+                merged_pockets["T2"] = w_def_t2.tool_id
+            terminal_pocket = "T2" if w_def_t2 is not None else ("T1" if w_def_t1 is not None else None)
+            terminal_wheel_def = w_def_t2 if w_def_t2 is not None else w_def_t1
+            if merged_pockets and terminal_pocket is not None:
+                tooling_manager.update_tooling(
+                    bundle.machine_id,
+                    ToolingUpdateRequest(
+                        pockets=merged_pockets,
+                        active_pocket=terminal_pocket,
+                        target_tool_link_id="grinding_wheel",
+                    ),
+                )
+
+            eff_manifest = syn_res.effective_manifest
+            term_cp: Optional[Dict[str, Any]] = None
+            if syn_res.frames:
+                last_idx_f = len(syn_res.frames) - 1
+                last_rec_f = syn_res.frames[last_idx_f]
+                last_kin_f = (
+                    last_rec_f.kin_state
+                    if last_rec_f.kin_state is not None
+                    else KinematicTreeSolver(eff_manifest).solve(
+                        last_rec_f.axes, enforce_limits=False
+                    )
+                )
+                term_cp = {
+                    "plugin": syn_res.plugin.capture_checkpoint(),
+                    "last_work_to_tool": last_kin_f.work_to_tool.copy(),
+                    "last_plugin_frame_index": last_idx_f,
+                }
+
+            program_manager.set_program(
+                bundle.machine_id,
+                compile_res.msteps_doc,
+                syn_res.frames,
+                resolved_prog_name,
+                terminal_checkpoint=term_cp,
+            )
+
+            fallback_probe: Optional[ProbeTriggerEvent] = None
+            if report.datum_summary.probe_events:
+                pe0 = report.datum_summary.probe_events[-1]
+                fallback_probe = ProbeTriggerEvent(
+                    sensor_id=str(pe0.get("sensor_id", "LTC0_TOOL_SETTER")),
+                    plc_input=str(pe0.get("plc_input", "IN20")),
+                    fraction_t=float(pe0.get("fraction_t", 0.5)),
+                    latched_axes={
+                        str(k): float(v)
+                        for k, v in dict(pe0.get("latched_axes", {})).items()
+                    },
+                    overtravel_mm=float(pe0.get("overtravel_mm", 0.0)),
+                    overtravel_exceeded=bool(pe0.get("overtravel_exceeded", False)),
+                    fault_code=pe0.get("fault_code"),
+                    bisection_iterations=int(pe0.get("bisection_iterations", 14)),
+                )
+
+            sessions = session_registry.sessions_for_machine(bundle.machine_id)
+            bcast_frame: Optional[Dict[str, Any]] = None
+            bcast_mesh: Optional[bytes] = None
+            for idx_s, sess in enumerate(sessions):
+                s_frame, s_mesh = await asyncio.to_thread(
+                    sess.sync_certified_run,
+                    frames=syn_res.frames,
+                    cert_plugin=syn_res.plugin,
+                    tool_recipe=report.tool_recipe,
+                    wheel_def=terminal_wheel_def,
+                    workpiece_solid=wp_solid,
+                    program_name=resolved_prog_name,
+                    verdict=report.verdict,
+                    initial_axes=compile_res.msteps_doc.initial_axes or None,
+                    fallback_latch=fallback_probe,
+                    manifest_override=eff_manifest if eff_manifest != base_manifest else None,
+                    initial_pocket="T1" if w_def_t1 is not None else None,
+                    initial_tool_id=w_def_t1.tool_id if w_def_t1 is not None else None,
+                    active_pocket=terminal_pocket,
+                )
+                if idx_s == 0:
+                    bcast_frame = s_frame
+                    bcast_mesh = s_mesh
+
+            if bcast_frame is not None:
+                await sim_subscribers.broadcast(
+                    bundle.machine_id,
+                    bcast_frame,
+                    bcast_mesh,
+                    throttle_mesh=False,
+                )
+
+        payload = report.model_dump()
+        payload["gcode_text"] = syn_res.gcode_text
+        payload["smc606_plan"] = syn_res.smc606_plan.model_dump()
+        payload["synthesis_params"] = syn_res.params.model_dump()
+        payload["compile_result"] = compile_res.model_dump()
+        payload["pvt_package"] = (
+            pvt_pkg_opt.to_summary_dict() if pvt_pkg_opt is not None else None
+        )
+        payload["pvt_bench_sil"] = (
+            pvt_bench_opt.to_summary_dict() if pvt_bench_opt is not None else None
+        )
+        if sil_rep is not None:
+            payload["sil_report"] = sil_rep.model_dump()
+        return payload
+
     @app.post("/api/machines/{machine_id}/cam/export-smc600-package")
     async def post_export_smc600_package(
         machine_id: str,
@@ -6176,8 +6663,17 @@ def create_app(
     @app.websocket("/ws/sim")
     async def ws_sim(ws: WebSocket) -> None:
         await ws.accept()
+        req_mid = (ws.query_params.get("machine_id") or "").strip()
+        init_mid: Optional[str] = None
+        if req_mid:
+            try:
+                _ = store.get_bundle(req_mid)
+                init_mid = req_mid
+            except HTTPException:
+                init_mid = None
         session = SimSession(
             store,
+            initial_machine_id=init_mid,
             tooling_manager=tooling_manager,
             program_manager=program_manager,
         )

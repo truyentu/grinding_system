@@ -125,6 +125,54 @@ class CertificationTargets(BaseModel):
     max_center_gouge_mm: float = Field(default=0.22, gt=0.0)
     max_blend_step_mm: float = Field(default=0.075, gt=0.0)
 
+    # M15.2 Fluting-from-Solid Radial Rake, Core-Taper & Gullet Chip-Space Metrology Targets
+    check_flute_gullet_metrology: bool = False
+    check_od_relief_on_radial_slice: bool = True
+    target_radial_rake_deg: Optional[float] = Field(default=None, ge=-25.0, le=35.0)
+    radial_rake_tol_deg: float = Field(default=1.25, gt=0.0)
+    core_diameter_start_mm: Optional[float] = Field(default=None, gt=0.0)
+    core_diameter_end_mm: Optional[float] = Field(default=None, gt=0.0)
+    z_core_start_mm: Optional[float] = Field(default=None, ge=0.0)
+    z_core_end_mm: Optional[float] = Field(default=None, ge=0.0)
+    target_core_taper_deg: Optional[float] = Field(default=None, ge=-10.0, le=15.0)
+    core_taper_tol_deg: float = Field(default=0.65, gt=0.0)
+    min_gullet_area_mm2: Optional[float] = Field(default=None, gt=0.0)
+    min_web_thickness_ratio: float = Field(default=0.32, gt=0.05, lt=0.98)
+    max_web_thickness_ratio: float = Field(default=0.88, gt=0.10, lt=0.99)
+    max_rake_hook_deg: float = Field(default=28.0, gt=0.0, le=45.0)
+
+    def expected_core_diameter_at_z(
+        self,
+        z_slice_mm: float,
+        *,
+        default_z_start_mm: float = 7.0,
+        default_z_end_mm: float = 28.0,
+    ) -> Optional[float]:
+        """Evaluate expected core diameter at axial slice `z_slice_mm` under linear core-taper schedule."""
+        if self.core_diameter_start_mm is not None and self.core_diameter_end_mm is not None:
+            z_tip = (
+                float(self.z_core_start_mm)
+                if self.z_core_start_mm is not None
+                else float(default_z_end_mm)
+            )
+            z_shk = (
+                float(self.z_core_end_mm)
+                if self.z_core_end_mm is not None
+                else float(default_z_start_mm)
+            )
+            span_z = z_tip - z_shk
+            if abs(span_z) <= 1e-6:
+                return float(self.core_diameter_start_mm)
+            frac = max(0.0, min(1.0, (z_tip - float(z_slice_mm)) / span_z))
+            return round(
+                float(self.core_diameter_start_mm)
+                + frac * (float(self.core_diameter_end_mm) - float(self.core_diameter_start_mm)),
+                5,
+            )
+        if self.target_core_diameter_mm is not None:
+            return float(self.target_core_diameter_mm)
+        return None
+
     @classmethod
     def from_tool_recipe(
         cls,
@@ -216,8 +264,18 @@ class RadialFluteSliceResult(BaseModel):
     od_error_mm: Optional[float] = None
     od_pass: bool
     measured_core_diameter_mm: float
+    expected_core_diameter_mm: Optional[float] = None
     core_error_mm: Optional[float] = None
     core_pass: bool
+    measured_radial_rake_deg: Optional[float] = None
+    radial_rake_error_deg: Optional[float] = None
+    radial_rake_pass: bool = True
+    gullet_area_mm2: float = 0.0
+    gullet_area_pass: bool = True
+    web_thickness_ratio: float = 0.0
+    web_ratio_pass: bool = True
+    open_core_defect: bool = False
+    rake_hook_overcut: bool = False
     measured_od_primary_deg: Optional[float] = None
     od_primary_error_deg: Optional[float] = None
     od_primary_pass: bool
@@ -243,8 +301,14 @@ class RadialSliceCertificationSummary(BaseModel):
     z_slice_mm: float
     measured_outer_diameter_mm: float
     measured_core_diameter_mm: float
+    expected_core_diameter_mm: Optional[float] = None
+    mean_radial_rake_deg: Optional[float] = None
+    mean_gullet_area_mm2: float = 0.0
+    web_thickness_ratio: float = 0.0
     od_pass: bool
     core_pass: bool
+    radial_rake_pass: bool = True
+    gullet_area_pass: bool = True
     flute_results: List[RadialFluteSliceResult] = Field(default_factory=list)
     slice_pass: bool
 
@@ -299,6 +363,12 @@ class GrinderCertificationReport(BaseModel):
     tool_recipe: GrinderToolRecipe
     wheel_recipe_id: Optional[str] = None
     active_wheel_tool_id: Optional[str] = None
+    wheel_pockets_used: Dict[str, str] = Field(default_factory=dict)
+    tool_change_count: int = 0
+    tool_change_retract_safe: bool = True
+    measured_core_taper_deg: Optional[float] = None
+    core_taper_error_deg: Optional[float] = None
+    core_taper_pass: bool = True
     targets: CertificationTargets
     datum_summary: DatumCertificationSummary
     trajectory_safety: TrajectorySafetySummary
@@ -758,7 +828,10 @@ def evaluate_radial_slices_for_plugin(
     resolved_targets: CertificationTargets,
 ) -> List[RadialSliceCertificationSummary]:
     """Evaluate multi-height transverse radial 2D cross-sections (`Z_work = z_slice`) across `1..Z` flutes."""
-    if not resolved_targets.check_radial_metrology:
+    if not (
+        resolved_targets.check_radial_metrology
+        or resolved_targets.check_flute_gullet_metrology
+    ):
         return []
 
     d_eff = float(tool_recipe.effective_diameter_mm)
@@ -796,7 +869,6 @@ def evaluate_radial_slices_for_plugin(
         if resolved_targets.target_outer_diameter_mm is not None
         else d_eff
     )
-    tgt_core = resolved_targets.target_core_diameter_mm
     tgt_prim = (
         float(resolved_targets.target_od_primary_clearance_deg)
         if resolved_targets.target_od_primary_clearance_deg is not None
@@ -821,30 +893,60 @@ def evaluate_radial_slices_for_plugin(
         gaps_p.append(360.0 - rems_p[-1] + rems_p[0])
         min_pitch_deg = max(25.0, min(gaps_p))
 
+    check_gullet = bool(resolved_targets.check_flute_gullet_metrology)
+    check_od_rel = bool(resolved_targets.check_od_relief_on_radial_slice)
+    z_end_default = max(z_start + 2.0, stickout - 1.0)
+
     out_slices: List[RadialSliceCertificationSummary] = []
     for z_sl in z_slices:
         dc_slice = (
             360.0 * (z_sl - z_start) * math.tan(math.radians(helix_deg)) / (math.pi * d_eff)
         )
+        all_thetas_at_slice = [
+            round((phi_top - c_joint_sign * (c_item + dc_slice)) % 360.0, 5)
+            for c_item in c_start_list
+        ]
+        exp_core_z = resolved_targets.expected_core_diameter_at_z(
+            z_sl,
+            default_z_start_mm=z_start,
+            default_z_end_mm=z_end_default,
+        )
+
         fl_list: List[RadialFluteSliceResult] = []
         measured_ods: List[float] = []
         measured_cores: List[float] = []
+        measured_rakes: List[float] = []
+        measured_gullets: List[float] = []
 
         for idx_f, c_s in enumerate(c_start_list, start=1):
             c_at_z = c_s + dc_slice
             theta_deg = round((phi_top - c_joint_sign * c_at_z) % 360.0, 5)
             met = plugin.inspect_radial_cross_section(
                 {
+                    "slice_mode": (
+                        "flute_gullet" if (check_gullet and not check_od_rel) else "radial_od"
+                    ),
+                    "check_flute_gullet": check_gullet,
+                    "check_od_relief": check_od_rel,
                     "z_slice_mm": z_sl,
                     "flute_angle_deg": theta_deg,
+                    "flute_angles_at_slice_deg": all_thetas_at_slice,
                     "nominal_diameter_mm": tgt_od,
                     "min_land_width_mm": resolved_targets.min_od_land_width_mm,
                     "max_od_overcut_mm": resolved_targets.od_tol_mm,
+                    "max_rake_hook_deg": resolved_targets.max_rake_hook_deg,
+                    "min_core_diameter_mm": resolved_targets.min_web_thickness_ratio * tgt_od,
                     "pitch_span_deg": min_pitch_deg,
                 }
             )
             m_od = float(met.get("measured_outer_diameter_mm", 0.0))
             m_core = float(met.get("core_diameter_mm", 0.0))
+            m_rake_raw = met.get("measured_radial_rake_deg")
+            m_rake = float(m_rake_raw) if m_rake_raw is not None else None
+            m_gullet = float(met.get("gullet_area_mm2", 0.0))
+            m_web_ratio = float(met.get("web_thickness_ratio", 0.0))
+            open_core_def = bool(met.get("open_core_defect", False))
+            rake_hook_def = bool(met.get("rake_hook_overcut", False))
             m_p = met.get("od_primary_clearance_deg")
             m_s = met.get("od_secondary_clearance_deg")
             m_l = float(met.get("od_land_width_mm", 0.0))
@@ -855,40 +957,94 @@ def evaluate_radial_slices_for_plugin(
 
             measured_ods.append(m_od)
             measured_cores.append(m_core)
+            if m_rake is not None:
+                measured_rakes.append(m_rake)
+            measured_gullets.append(m_gullet)
 
             od_err = round(m_od - tgt_od, 5)
             od_ok = abs(od_err) <= float(resolved_targets.od_tol_mm)
 
-            if tgt_core is not None:
-                core_err = round(m_core - float(tgt_core), 5)
+            if exp_core_z is not None:
+                core_err = round(m_core - float(exp_core_z), 5)
                 core_ok = abs(core_err) <= float(resolved_targets.core_diameter_tol_mm)
             else:
                 core_err = None
                 core_ok = 0.15 * tgt_od <= m_core <= 0.995 * tgt_od
 
-            p_err = round(float(m_p) - tgt_prim, 4) if m_p is not None else None
-            p_ok = p_err is not None and abs(p_err) <= float(resolved_targets.od_primary_tol_deg)
+            if check_gullet and resolved_targets.target_radial_rake_deg is not None:
+                rake_err = (
+                    round(m_rake - float(resolved_targets.target_radial_rake_deg), 4)
+                    if m_rake is not None
+                    else None
+                )
+                rake_ok = (
+                    rake_err is not None
+                    and abs(rake_err) <= float(resolved_targets.radial_rake_tol_deg)
+                )
+            else:
+                rake_err = (
+                    round(m_rake - float(resolved_targets.target_radial_rake_deg), 4)
+                    if (m_rake is not None and resolved_targets.target_radial_rake_deg is not None)
+                    else None
+                )
+                rake_ok = True
 
-            if tgt_sec is None:
-                s_err = None
+            if check_gullet:
+                min_gul = (
+                    float(resolved_targets.min_gullet_area_mm2)
+                    if resolved_targets.min_gullet_area_mm2 is not None
+                    else max(0.15, 0.015 * math.pi * (0.5 * tgt_od) ** 2 / max(1, len(c_start_list)))
+                )
+                gullet_ok = m_gullet >= min_gul
+                web_ok = (
+                    float(resolved_targets.min_web_thickness_ratio)
+                    <= m_web_ratio
+                    <= float(resolved_targets.max_web_thickness_ratio)
+                )
+            else:
+                gullet_ok = True
+                web_ok = True
+
+            if not check_od_rel:
+                p_err = round(float(m_p) - tgt_prim, 4) if m_p is not None else None
+                p_ok = True
+                s_err = (
+                    round(float(m_s) - float(tgt_sec), 4)
+                    if (m_s is not None and tgt_sec is not None)
+                    else None
+                )
                 s_ok = True
                 l_err = round(m_l - tgt_land, 5)
-                l_ok = m_l >= float(resolved_targets.min_od_land_width_mm)
+                l_ok = True
             else:
-                s_err = round(float(m_s) - float(tgt_sec), 4) if m_s is not None else None
-                s_ok = (
-                    s_err is not None
-                    and abs(s_err) <= float(resolved_targets.od_secondary_tol_deg)
-                )
-                l_err = round(m_l - tgt_land, 5)
-                l_ok = abs(l_err) <= float(resolved_targets.od_land_tol_mm)
+                p_err = round(float(m_p) - tgt_prim, 4) if m_p is not None else None
+                p_ok = p_err is not None and abs(p_err) <= float(resolved_targets.od_primary_tol_deg)
+
+                if tgt_sec is None:
+                    s_err = None
+                    s_ok = True
+                    l_err = round(m_l - tgt_land, 5)
+                    l_ok = m_l >= float(resolved_targets.min_od_land_width_mm)
+                else:
+                    s_err = round(float(m_s) - float(tgt_sec), 4) if m_s is not None else None
+                    s_ok = (
+                        s_err is not None
+                        and abs(s_err) <= float(resolved_targets.od_secondary_tol_deg)
+                    )
+                    l_err = round(m_l - tgt_land, 5)
+                    l_ok = abs(l_err) <= float(resolved_targets.od_land_tol_mm)
 
             fl_ok = bool(
                 od_ok
                 and core_ok
+                and rake_ok
+                and gullet_ok
+                and web_ok
                 and p_ok
                 and s_ok
                 and l_ok
+                and (not open_core_def if check_gullet else True)
+                and (not rake_hook_def if check_gullet else True)
                 and (not undercut)
                 and (not overcut)
             )
@@ -902,8 +1058,18 @@ def evaluate_radial_slices_for_plugin(
                     od_error_mm=od_err,
                     od_pass=od_ok,
                     measured_core_diameter_mm=round(m_core, 5),
+                    expected_core_diameter_mm=exp_core_z,
                     core_error_mm=core_err,
                     core_pass=core_ok,
+                    measured_radial_rake_deg=round(m_rake, 4) if m_rake is not None else None,
+                    radial_rake_error_deg=rake_err,
+                    radial_rake_pass=rake_ok,
+                    gullet_area_mm2=round(m_gullet, 5),
+                    gullet_area_pass=gullet_ok,
+                    web_thickness_ratio=round(m_web_ratio, 5),
+                    web_ratio_pass=web_ok,
+                    open_core_defect=open_core_def,
+                    rake_hook_overcut=rake_hook_def,
                     measured_od_primary_deg=round(float(m_p), 4) if m_p is not None else None,
                     od_primary_error_deg=p_err,
                     od_primary_pass=p_ok,
@@ -926,16 +1092,35 @@ def evaluate_radial_slices_for_plugin(
 
         agg_od = max(measured_ods) if measured_ods else 0.0
         agg_core = min(measured_cores) if measured_cores else 0.0
+        mean_rk = (
+            round(sum(measured_rakes) / float(len(measured_rakes)), 4)
+            if measured_rakes
+            else None
+        )
+        mean_gul = (
+            round(sum(measured_gullets) / float(len(measured_gullets)), 5)
+            if measured_gullets
+            else 0.0
+        )
+        web_rat_agg = round(agg_core / tgt_od, 5) if tgt_od > 1e-6 else 0.0
         sl_od_ok = all(f.od_pass for f in fl_list)
         sl_core_ok = all(f.core_pass for f in fl_list)
+        sl_rake_ok = all(f.radial_rake_pass for f in fl_list)
+        sl_gul_ok = all(f.gullet_area_pass for f in fl_list)
         sl_pass = len(fl_list) == tool_recipe.num_flutes and all(f.flute_pass for f in fl_list)
         out_slices.append(
             RadialSliceCertificationSummary(
                 z_slice_mm=round(z_sl, 5),
                 measured_outer_diameter_mm=round(agg_od, 5),
                 measured_core_diameter_mm=round(agg_core, 5),
+                expected_core_diameter_mm=exp_core_z,
+                mean_radial_rake_deg=mean_rk,
+                mean_gullet_area_mm2=mean_gul,
+                web_thickness_ratio=web_rat_agg,
                 od_pass=sl_od_ok,
                 core_pass=sl_core_ok,
+                radial_rake_pass=sl_rake_ok,
+                gullet_area_pass=sl_gul_ok,
                 flute_results=fl_list,
                 slice_pass=sl_pass,
             )
@@ -1128,6 +1313,7 @@ def run_grinder_cam_certification(
     program_name: str = "program.nc",
     tool_recipe: GrinderToolRecipe,
     wheel_recipe: Optional[GrinderWheelRecipe] = None,
+    wheel_pockets: Optional[Mapping[str, GrinderWheelRecipe]] = None,
     targets: Optional[CertificationTargets] = None,
     datum_mode: DatumMode = "auto_probe_and_touch_off",
     wcs_offsets: Optional[Mapping[str, Mapping[str, float]]] = None,
@@ -1150,12 +1336,31 @@ def run_grinder_cam_certification(
         targets if targets is not None else CertificationTargets.from_tool_recipe(tool_recipe)
     )
 
-    # 1. Build link solids & optionally swap workspace grinding wheel solid read-only
+    # 1. Build link solids & optionally swap workspace grinding wheel solid(s) read-only
     solids: Dict[str, LinkSolid] = {
         link.id: build_link_solid(link, base_dir=m_dir) for link in manifest.links
     }
     active_wheel_tool_id: Optional[str] = None
     resolved_wheel_recipe = wheel_recipe
+
+    pocket_recipes: Dict[str, GrinderWheelRecipe] = {}
+    pocket_solids: Dict[str, LinkSolid] = {}
+    pocket_specs: Dict[str, Any] = {}
+    tooling_pockets_map: Dict[str, str] = {}
+    wheel_pockets_used: Dict[str, str] = {}
+    if wheel_pockets:
+        for raw_pkt, w_rec in wheel_pockets.items():
+            pkt_key = str(raw_pkt).strip().upper()
+            if not pkt_key.startswith("T"):
+                pkt_key = f"T{pkt_key}"
+            pocket_recipes[pkt_key] = w_rec
+            w_def_p = wheel_recipe_to_tool_definition(w_rec)
+            pocket_specs[pkt_key] = tool_to_geometry_spec(w_def_p)
+            pocket_solids[pkt_key] = build_tool_link_solid(w_def_p)
+            tooling_pockets_map[pkt_key] = w_def_p.tool_id
+        if resolved_wheel_recipe is None and "T1" in pocket_recipes:
+            resolved_wheel_recipe = pocket_recipes["T1"]
+
     wheel_spec = manifest.get_link("grinding_wheel").geometry if any(
         l.id == "grinding_wheel" for l in manifest.links
     ) else None
@@ -1195,7 +1400,7 @@ def run_grinder_cam_certification(
             if ev is not None:
                 pre_probe_events.append(ev)
 
-    # 3. Compile G-code with requested datum / WCS mode
+    # 3. Compile G-code with requested datum / WCS mode & optional multi-wheel pockets
     use_touch_off = datum_mode in ("auto_probe_and_touch_off", "touch_off_only")
     compile_res, frames = compile_gcode_to_frames(
         gcode_text,
@@ -1204,9 +1409,62 @@ def run_grinder_cam_certification(
         wcs_offsets=wcs_offsets,
         touch_off_workpiece_tip=use_touch_off,
         max_steps_per_block=max(1, int(max_steps_per_block)),
+        tooling_pockets=tooling_pockets_map or None,
         tool_solid=solids.get("grinding_wheel"),
         workpiece_solid=workpiece_solid,
     )
+
+    # 3B. Audit M6 tool-change safety (spindle must be stopped M5 and machine clear of workpiece/collet)
+    tool_change_count = 0
+    tool_change_retract_safe = True
+    tool_change_failure_reasons: List[str] = []
+    running_spindle = False
+    running_axes = dict(
+        compile_res.msteps_doc.initial_axes or home_axes_for_manifest(manifest)
+    )
+    loaded_pockets_seen: List[str] = []
+    for stp in compile_res.msteps_doc.steps:
+        for act in stp.actions:
+            if act.type == "set_spindle" and act.spindle_on is not None:
+                running_spindle = bool(act.spindle_on)
+            elif act.target_axes:
+                for k_ax, v_ax in act.target_axes.items():
+                    running_axes[k_ax] = float(v_ax)
+            elif act.type == "load_tool":
+                pkt_id = str(act.pocket_id or "").strip().upper()
+                if pkt_id in pocket_recipes:
+                    wheel_pockets_used[pkt_id] = pocket_recipes[pkt_id].recipe_id
+                elif pkt_id:
+                    wheel_pockets_used[pkt_id] = str(act.tool_id or pkt_id)
+                if loaded_pockets_seen and pkt_id != loaded_pockets_seen[-1]:
+                    tool_change_count += 1
+                if pkt_id:
+                    loaded_pockets_seen.append(pkt_id)
+
+                if running_spindle or stp.spindle_on:
+                    tool_change_retract_safe = False
+                    tool_change_failure_reasons.append(
+                        f"Unsafe tool_change (M6 {pkt_id}) at line {stp.source_line}: spindle is ON (M5 required before M6)."
+                    )
+                if len(loaded_pockets_seen) >= 2:
+                    kin_tc = solver.solve(running_axes, enforce_limits=False)
+                    for chk_pkt in {loaded_pockets_seen[-2], pkt_id}:
+                        w_tc = pocket_solids.get(chk_pkt)
+                        if w_tc is not None and "grinding_wheel" in solids:
+                            solids_tc = dict(solids)
+                            solids_tc["grinding_wheel"] = w_tc
+                            col_tc = CollisionEngine(manifest, solids_tc)
+                            col_tc.set_dynamic_solid(
+                                WORKPIECE_ID, workpiece_solid, mount_name="workpiece"
+                            )
+                            rep_tc = col_tc.check(
+                                kin_tc, ProcessIOState(spindle_on=False, is_rapid=True)
+                            )
+                            if rep_tc.has_fatal_crash or rep_tc.has_guard_trip:
+                                tool_change_retract_safe = False
+                                tool_change_failure_reasons.append(
+                                    f"Unsafe tool_change (M6 {pkt_id}) at line {stp.source_line}: wheel '{chk_pkt}' collides at swap station."
+                                )
 
     # 4. Initialize Workpiece-Local-Frame 3D Boolean Grinding Plugin (`ADR-006`)
     wheel_solid_active = solids["grinding_wheel"]
@@ -1223,22 +1481,153 @@ def run_grinder_cam_certification(
     )
 
     start_axes = compile_res.msteps_doc.initial_axes or home_axes_for_manifest(manifest)
-    runner = HeadlessBatchRunner(
-        manifest=manifest,
-        solver=solver,
-        collision=collision,
-        sensors=sensors,
-        frames=frames,
-        solids=solids,
-        workpiece_solid=workpiece_solid,
-        cycle_name=program_name,
-        start_axes=start_axes,
-        process_plugin=plugin,
-    )
 
-    # 5. Vectorized non-stopping batch execution (>= 100x realtime)
-    batch_report = runner.run()
-    in_program_probes = list(batch_report.probe_events)
+    # Partition frames if multiple distinct wheel pockets are mounted across M6 swaps
+    distinct_frame_pockets = {
+        str(f.active_pocket).upper()
+        for f in frames
+        if f.active_pocket and str(f.active_pocket).upper() in pocket_solids
+    }
+    use_multiwheel_runs = len(distinct_frame_pockets) >= 2
+
+    if not use_multiwheel_runs:
+        if len(distinct_frame_pockets) == 1:
+            only_pkt = next(iter(distinct_frame_pockets))
+            solids["grinding_wheel"] = pocket_solids[only_pkt]
+            plugin.set_wheel_manifold(
+                pocket_solids[only_pkt].manifold,
+                wheel_spec=pocket_specs[only_pkt],
+            )
+            active_wheel_tool_id = tooling_pockets_map.get(only_pkt, active_wheel_tool_id)
+            collision = CollisionEngine(manifest, solids)
+            sensors = VirtualSensorEngine(manifest, solver, solids)
+            collision.set_dynamic_solid(WORKPIECE_ID, workpiece_solid, mount_name="workpiece")
+            sensors.set_dynamic_solid(WORKPIECE_ID, workpiece_solid, mount_name="workpiece")
+
+        runner = HeadlessBatchRunner(
+            manifest=manifest,
+            solver=solver,
+            collision=collision,
+            sensors=sensors,
+            frames=frames,
+            solids=solids,
+            workpiece_solid=workpiece_solid,
+            cycle_name=program_name,
+            start_axes=start_axes,
+            process_plugin=plugin,
+        )
+        batch_report = runner.run()
+        in_program_probes = list(batch_report.probe_events)
+        critical_crash_count = int(batch_report.critical_crash_count)
+        guard_trip_count = int(batch_report.guard_trip_count)
+        advisory_count = int(batch_report.advisory_count)
+        min_clearance_mm = batch_report.min_clearance_mm
+        raw_batch_violations = [(0, v) for v in batch_report.violations]
+        executed_frames_list = list(runner.frames)
+    else:
+        # Multi-wheel execution: run Collision/Sensor batch audit + cumulative Boolean removal per wheel stage
+        in_program_probes = []
+        critical_crash_count = 0
+        guard_trip_count = 0
+        advisory_count = 0
+        min_clearance_mm = None
+        raw_batch_violations = []
+        executed_frames_list = []
+
+        runs_idx: List[Tuple[str, int, int]] = []
+        cur_p = str(frames[0].active_pocket or "T1").upper() if frames else "T1"
+        run_s = 0
+        for f_i, fr in enumerate(frames):
+            fp = str(fr.active_pocket or cur_p).upper()
+            if fp != cur_p:
+                runs_idx.append((cur_p, run_s, f_i))
+                cur_p = fp
+                run_s = f_i
+        if frames:
+            runs_idx.append((cur_p, run_s, len(frames)))
+
+        cur_wp_solid = workpiece_solid
+        cur_start_ax = dict(start_axes)
+        last_pose_w2t = solver.solve(cur_start_ax, enforce_limits=False).work_to_tool
+
+        for pkt_k, s_i, e_i in runs_idx:
+            sub_frames = frames[s_i:e_i]
+            if not sub_frames:
+                continue
+            solids_k = dict(solids)
+            if pkt_k in pocket_solids and "grinding_wheel" in solids_k:
+                solids_k["grinding_wheel"] = pocket_solids[pkt_k]
+                plugin.set_wheel_manifold(
+                    pocket_solids[pkt_k].manifold,
+                    wheel_spec=pocket_specs[pkt_k],
+                )
+                active_wheel_tool_id = tooling_pockets_map.get(pkt_k, active_wheel_tool_id)
+
+            col_k = CollisionEngine(manifest, solids_k)
+            sen_k = VirtualSensorEngine(manifest, solver, solids_k)
+            col_k.set_dynamic_solid(WORKPIECE_ID, cur_wp_solid, mount_name="workpiece")
+            sen_k.set_dynamic_solid(WORKPIECE_ID, cur_wp_solid, mount_name="workpiece")
+
+            runner_k = HeadlessBatchRunner(
+                manifest=manifest,
+                solver=solver,
+                collision=col_k,
+                sensors=sen_k,
+                frames=sub_frames,
+                solids=solids_k,
+                workpiece_solid=cur_wp_solid,
+                cycle_name=f"{program_name}:{pkt_k}",
+                start_axes=cur_start_ax,
+                process_plugin=None,
+            )
+            rep_k = runner_k.run()
+            in_program_probes.extend(rep_k.probe_events)
+            critical_crash_count += int(rep_k.critical_crash_count)
+            guard_trip_count += int(rep_k.guard_trip_count)
+            advisory_count += int(rep_k.advisory_count)
+            if rep_k.min_clearance_mm is not None:
+                min_clearance_mm = (
+                    rep_k.min_clearance_mm
+                    if min_clearance_mm is None
+                    else min(min_clearance_mm, rep_k.min_clearance_mm)
+                )
+            for vk in rep_k.violations:
+                raw_batch_violations.append((s_i, vk))
+
+            # Accumulate swept 3D Boolean material removal across contiguous cutting runs without resetting stock
+            cut_poses: List[np.ndarray] = []
+            for r_fk in runner_k.frames:
+                st_fk = (
+                    r_fk.kin_state
+                    if r_fk.kin_state is not None
+                    else solver.solve(r_fk.axes, enforce_limits=False)
+                )
+                w2t_fk = st_fk.work_to_tool
+                if r_fk.spindle_on and (not r_fk.is_rapid):
+                    if not cut_poses:
+                        cut_poses.append(last_pose_w2t)
+                    cut_poses.append(w2t_fk)
+                else:
+                    if len(cut_poses) >= 2:
+                        plugin.step_process_sequence(
+                            cut_poses,
+                            {"spindle_on": True, "is_rapid": False, "defer_mesh_data": True},
+                        )
+                    cut_poses = []
+                last_pose_w2t = w2t_fk
+            if len(cut_poses) >= 2:
+                plugin.step_process_sequence(
+                    cut_poses,
+                    {"spindle_on": True, "is_rapid": False, "defer_mesh_data": True},
+                )
+
+            if not plugin.stock_manifold.is_empty():
+                nxt_wp = plugin.get_link_solid()
+                if nxt_wp is not None:
+                    cur_wp_solid = nxt_wp
+
+            executed_frames_list.extend(runner_k.frames)
+            cur_start_ax = dict(runner_k.frames[-1].axes)
 
     bounded_limits: Dict[str, Tuple[float, float]] = {}
     for ax_name, jid in manifest.axis_mapping.items():
@@ -1250,19 +1639,16 @@ def run_grinder_cam_certification(
             continue
 
     hard_limit_count = 0
-    critical_crash_count = int(batch_report.critical_crash_count)
-    guard_trip_count = int(batch_report.guard_trip_count)
-    advisory_count = int(batch_report.advisory_count)
-    min_clearance_mm = batch_report.min_clearance_mm
     index_retract_safe = True
     violations: List[Dict[str, Any]] = []
 
-    for v in batch_report.violations:
+    for base_off, v in raw_batch_violations:
         if v.level in ("CRITICAL", "GUARD_TRIP") and len(violations) < 100:
-            src_line = frames[v.frame_index].source_line if v.frame_index < len(frames) else None
+            g_idx = base_off + v.frame_index
+            src_line = frames[g_idx].source_line if g_idx < len(frames) else None
             violations.append(
                 {
-                    "frame_index": v.frame_index,
+                    "frame_index": g_idx,
                     "source_line": src_line,
                     "level": v.level,
                     "a": v.a,
@@ -1272,9 +1658,13 @@ def run_grinder_cam_certification(
                 }
             )
 
-    for idx, r_frame in enumerate(runner.frames):
+    for idx, r_frame in enumerate(executed_frames_list):
         orig_f = frames[idx]
-        prev_c = float(runner.frames[idx - 1].axes.get("C", 0.0)) if idx > 0 else float(start_axes.get("C", 0.0))
+        prev_c = (
+            float(executed_frames_list[idx - 1].axes.get("C", 0.0))
+            if idx > 0
+            else float(start_axes.get("C", 0.0))
+        )
         curr_c = float(r_frame.axes.get("C", 0.0))
         delta_c = abs(curr_c - prev_c)
 
@@ -1415,13 +1805,34 @@ def run_grinder_cam_certification(
             )
 
     radial_slice_results: List[RadialSliceCertificationSummary] = []
-    if resolved_targets.check_radial_metrology:
+    if resolved_targets.check_radial_metrology or resolved_targets.check_flute_gullet_metrology:
         radial_slice_results = evaluate_radial_slices_for_plugin(
             plugin,
             manifest,
             tool_recipe,
             resolved_targets,
         )
+
+    measured_core_taper_deg: Optional[float] = None
+    core_taper_error_deg: Optional[float] = None
+    core_taper_pass = True
+    if len(radial_slice_results) >= 2:
+        sl_sorted = sorted(radial_slice_results, key=lambda s: s.z_slice_mm)
+        dz_taper = float(sl_sorted[-1].z_slice_mm) - float(sl_sorted[0].z_slice_mm)
+        if dz_taper > 1e-4:
+            # Core increases from tip (`sl_sorted[-1]`) toward shank (`sl_sorted[0]`)
+            dr_core = 0.5 * (
+                float(sl_sorted[0].measured_core_diameter_mm)
+                - float(sl_sorted[-1].measured_core_diameter_mm)
+            )
+            measured_core_taper_deg = round(math.degrees(math.atan2(dr_core, dz_taper)), 4)
+            if resolved_targets.target_core_taper_deg is not None:
+                core_taper_error_deg = round(
+                    measured_core_taper_deg - float(resolved_targets.target_core_taper_deg), 4
+                )
+                core_taper_pass = abs(core_taper_error_deg) <= float(
+                    resolved_targets.core_taper_tol_deg
+                )
 
     ball_nose_results: List[BallNoseFluteCertificationResult] = []
     if resolved_targets.check_ball_nose_metrology:
@@ -1462,16 +1873,18 @@ def run_grinder_cam_certification(
         "travel_limits_ok": soft_warn_count == 0 and hard_limit_count == 0,
         "collision_free": critical_crash_count == 0 and guard_trip_count == 0,
         "index_retract_safe": bool(index_retract_safe),
+        "tool_change_retract_safe": bool(tool_change_retract_safe),
         "material_removed_ok": (
             plugin.removed_volume_mm3 > 1e-3 and plugin.remaining_volume_mm3 > 1.0
         ),
         "stl_watertight": bool(is_watertight_stl),
         "all_flutes_in_tolerance": bool(endface_flutes_ok),
     }
-    if resolved_targets.check_radial_metrology:
+    if resolved_targets.check_radial_metrology or resolved_targets.check_flute_gullet_metrology:
         gate_checks["all_radial_slices_in_tolerance"] = (
             len(radial_slice_results) > 0
             and all(rs.slice_pass for rs in radial_slice_results)
+            and bool(core_taper_pass)
         )
     if resolved_targets.check_ball_nose_metrology:
         gate_checks["all_ball_flutes_in_tolerance"] = (
@@ -1494,6 +1907,11 @@ def run_grinder_cam_certification(
         )
     if not gate_checks["index_retract_safe"]:
         failure_reasons.append("Unsafe rotary C-axis index move while engaged with workpiece/machine.")
+    if not gate_checks["tool_change_retract_safe"]:
+        failure_reasons.extend(
+            tool_change_failure_reasons
+            or ["Unsafe M6 tool_change: spindle ON or insufficient retract clearance."]
+        )
     if not gate_checks["material_removed_ok"]:
         if plugin.removed_volume_mm3 <= 1e-3:
             failure_reasons.append(
@@ -1528,9 +1946,16 @@ def run_grinder_cam_certification(
                 + "; ".join(reasons_fl)
             )
 
-    if resolved_targets.check_radial_metrology and not radial_slice_results:
+    if (
+        resolved_targets.check_radial_metrology or resolved_targets.check_flute_gullet_metrology
+    ) and not radial_slice_results:
         failure_reasons.append(
-            "Radial 2D cross-section metrology enabled but no radial_z_slices_mm were evaluated."
+            "Radial / flute-gullet 2D cross-section metrology enabled but no radial_z_slices_mm were evaluated."
+        )
+    if not core_taper_pass:
+        failure_reasons.append(
+            f"Axial core taper {measured_core_taper_deg}° outside target "
+            f"{resolved_targets.target_core_taper_deg}±{resolved_targets.core_taper_tol_deg}°."
         )
     for rs in radial_slice_results:
         for rfl in rs.flute_results:
@@ -1542,7 +1967,19 @@ def run_grinder_cam_certification(
                     )
                 if not rfl.core_pass:
                     reasons_rfl.append(
-                        f"core={rfl.measured_core_diameter_mm:.3f}mm (target {resolved_targets.target_core_diameter_mm}±{resolved_targets.core_diameter_tol_mm}mm)"
+                        f"core={rfl.measured_core_diameter_mm:.3f}mm (target {rfl.expected_core_diameter_mm}±{resolved_targets.core_diameter_tol_mm}mm)"
+                    )
+                if not rfl.radial_rake_pass:
+                    reasons_rfl.append(
+                        f"radial_rake={rfl.measured_radial_rake_deg}° (target {resolved_targets.target_radial_rake_deg}±{resolved_targets.radial_rake_tol_deg}°)"
+                    )
+                if not rfl.gullet_area_pass:
+                    reasons_rfl.append(
+                        f"gullet_area={rfl.gullet_area_mm2:.3f}mm2 < min={resolved_targets.min_gullet_area_mm2}"
+                    )
+                if not rfl.web_ratio_pass:
+                    reasons_rfl.append(
+                        f"web_ratio={rfl.web_thickness_ratio:.3f} outside [{resolved_targets.min_web_thickness_ratio}, {resolved_targets.max_web_thickness_ratio}]"
                     )
                 if not rfl.od_primary_pass:
                     reasons_rfl.append(
@@ -1558,6 +1995,10 @@ def run_grinder_cam_certification(
                     )
                 if rfl.undercut_detected:
                     reasons_rfl.extend(rfl.undercut_reasons)
+                if rfl.overcut_detected:
+                    for oc_r in rfl.overcut_reasons:
+                        if oc_r not in reasons_rfl:
+                            reasons_rfl.append(oc_r)
                 failure_reasons.append(
                     f"Radial Slice z={rs.z_slice_mm:.2f}mm Flute {rfl.flute_index} (slice={rfl.slice_azimuth_deg:.2f}°) FAILED: "
                     + "; ".join(reasons_rfl)
@@ -1613,6 +2054,12 @@ def run_grinder_cam_certification(
         tool_recipe=tool_recipe,
         wheel_recipe_id=resolved_wheel_recipe.recipe_id if resolved_wheel_recipe else None,
         active_wheel_tool_id=active_wheel_tool_id,
+        wheel_pockets_used=wheel_pockets_used,
+        tool_change_count=tool_change_count,
+        tool_change_retract_safe=tool_change_retract_safe,
+        measured_core_taper_deg=measured_core_taper_deg,
+        core_taper_error_deg=core_taper_error_deg,
+        core_taper_pass=core_taper_pass,
         targets=resolved_targets,
         datum_summary=DatumCertificationSummary(
             datum_mode=datum_mode,

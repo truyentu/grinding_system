@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet("M0", "M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9", "M10", "M11", "M12", "M13", "M14", "All")]
+    [ValidateSet("M0", "M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9", "M10", "M11", "M12", "M13", "M14", "M15", "All")]
     [string]$Milestone = "M0",
     [string]$StudioRoot = "",
     [switch]$CheckGitCleanOutsideStudio
@@ -1018,6 +1018,58 @@ function Test-GateM14 {
     }
 }
 
+function Test-GateM15 {
+    Write-Host "`n=== Gate Check: M15 (Fluting-from-Solid & Core-Taper CAM, Radial Rake/Gullet Metrology & Multi-Wheel Complete Tool) ===" -ForegroundColor Cyan
+    $required = @(
+        "docs\plans\M15-FLUTING-FROM-SOLID-RAKE-METROLOGY-AND-MULTIWHEEL-CAM-PLAN.md",
+        "backend\src\machine_sim\cam\fluting_from_solid_synthesizer.py",
+        "backend\src\machine_sim\cam\smc600_pvt_post.py",
+        "backend\src\machine_sim\cam\smc600_bench_sil.py",
+        "backend\tests\test_m15_fluting_from_solid_rake_metrology_and_multiwheel_cam.py",
+        "frontend\tests\m15FlutingFromSolidAndMultiWheelUx.test.ts"
+    )
+    $allPresent = $true
+    foreach ($f in $required) {
+        if ($null -eq (Assert-NonEmptyFile -RelativePath $f)) { $allPresent = $false }
+    }
+
+    $studioGitDir = Join-Path $StudioRoot ".git"
+    if (Test-Path -LiteralPath $studioGitDir -PathType Container) {
+        $gitCmd = Get-Command "git" -ErrorAction SilentlyContinue
+        if ($null -ne $gitCmd) {
+            $tagCommit = (& git -C $StudioRoot rev-parse -q --verify "refs/tags/v1.1.0-hardened^{commit}" 2>$null)
+            if ($LASTEXITCODE -eq 0 -and (-not [string]::IsNullOrWhiteSpace([string]$tagCommit))) {
+                $shortHash = ([string]$tagCommit).Trim().Substring(0, 7)
+                if ($shortHash -eq "4534a66") {
+                    Add-Pass "Git baseline tag 'v1.1.0-hardened' intact at 4534a66"
+                } else {
+                    Add-Fail "Git baseline tag 'v1.1.0-hardened' drifted from 4534a66 to $shortHash"
+                }
+                $frozenDiff = @(& git -C $StudioRoot diff --name-only "v1.1.0-hardened" -- "docs/contracts" "backend/src/machine_sim/core" 2>$null)
+                $nonEmptyDiff = @($frozenDiff | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+                if ($nonEmptyDiff.Count -eq 0) {
+                    Add-Pass "Frozen v1.1 contracts and core/*.py 100% unmodified since v1.1.0-hardened"
+                } else {
+                    Add-Fail "Frozen v1.1 contracts or core/*.py modified: $($nonEmptyDiff[0])"
+                }
+            } else {
+                Add-Fail "Git baseline tag 'v1.1.0-hardened' missing inside machine_sim_studio/.git"
+            }
+        }
+    }
+
+    if ($Milestone -eq "M15" -and $CheckGitCleanOutsideStudio) {
+        Test-GitBoundaryClean
+    } else {
+        Test-OutsideStudioWorkspaceClean
+    }
+
+    if ($allPresent) {
+        Invoke-BackendPytest -TestSelector "tests" -Label "M15 Fluting-from-Solid CAM, Radial Rake/Gullet Metrology & Multi-Wheel PVT/SIL"
+        Invoke-FrontendBuild
+    }
+}
+
 switch ($Milestone) {
     "M0" { Test-GateM0 }
     "M1" { Test-GateM1 }
@@ -1034,6 +1086,7 @@ switch ($Milestone) {
     "M12" { Test-GateM12 }
     "M13" { Test-GateM13 }
     "M14" { Test-GateM14 }
+    "M15" { Test-GateM15 }
     "All" {
         Test-GateM0
         Test-GateM1
@@ -1050,6 +1103,7 @@ switch ($Milestone) {
         Test-GateM12
         Test-GateM13
         Test-GateM14
+        Test-GateM15
     }
 }
 

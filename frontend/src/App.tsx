@@ -38,6 +38,7 @@ import type {
 import { SHELL_VISIBILITY_MODES } from "./types/sim.ts";
 import {
   ballFluteResultToMetrologyReport,
+  fluteGulletResultToMetrologyReport,
   fluteResultToMetrologyReport,
   radialFluteResultToMetrologyReport,
 } from "./utils/certificationHelpers.ts";
@@ -1158,6 +1159,123 @@ export const App: React.FC = () => {
     [emitHostError, sendWsCommand],
   );
 
+  const handleSynthesizeFlutingFromSolidCam = useCallback(
+    async (
+      req: GrinderCamSynthesizeRequestDTO,
+    ): Promise<GrinderCamSynthesizeResponseDTO | null> => {
+      const targetMachineId =
+        manifestRef.current?.machine_id ?? selectedMachineIdRef.current;
+      if (!targetMachineId) return null;
+
+      if (playingRef.current) {
+        playingRef.current = false;
+        setPlaying(false);
+        sendWsCommand({ cmd: "pause" });
+      }
+
+      setSynthesizingCam(true);
+      setErrorBanner(null);
+      try {
+        const res = await fetch(
+          `/api/machines/${encodeURIComponent(targetMachineId)}/cam/synthesize-fluting-from-solid`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              ...req,
+              sync_to_session: true,
+              allow_live_hardware: false,
+            }),
+          },
+        );
+        if (!res.ok) {
+          let detail = `HTTP ${res.status}`;
+          try {
+            const parsedErr = (await res.json()) as { detail?: unknown };
+            if (typeof parsedErr.detail === "string") {
+              detail = parsedErr.detail;
+            }
+          } catch {
+            // keep status fallback
+          }
+          emitHostError("FLUTING_CAM_SYNTHESIS_FAILED", detail);
+          return null;
+        }
+
+        const synResp = (await res.json()) as GrinderCamSynthesizeResponseDTO;
+        setCertificationReport(synResp);
+        setHasSynthesizedCam(true);
+
+        const radialSlices = synResp.radial_slice_results ?? [];
+        const hasGulletRake = radialSlices.some((s) =>
+          s.flute_results.some(
+            (f) =>
+              f.measured_radial_rake_deg !== null &&
+              f.measured_radial_rake_deg !== undefined,
+          ),
+        );
+        if (radialSlices.length > 0 && hasGulletRake) {
+          const gulletIdx = Math.max(
+            0,
+            radialSlices.findIndex((s) =>
+              s.flute_results.some(
+                (f) =>
+                  f.measured_radial_rake_deg !== null &&
+                  f.measured_radial_rake_deg !== undefined,
+              ),
+            ),
+          );
+          setSelectedSliceMode("flute_gullet");
+          setSelectedRadialZIndex(gulletIdx);
+          const activeSlice = radialSlices[gulletIdx];
+          const firstGFlute = activeSlice?.flute_results[0] ?? null;
+          setSelectedCertFluteIndex(firstGFlute?.flute_index ?? 1);
+          if (activeSlice && firstGFlute) {
+            setMetrologyReport(
+              fluteGulletResultToMetrologyReport(
+                activeSlice,
+                firstGFlute,
+                synResp.subtractive_summary,
+              ),
+            );
+          }
+        } else if (synResp.flute_results.length > 0) {
+          setSelectedSliceMode("endface");
+          setSelectedRadialZIndex(0);
+          const firstFlute = synResp.flute_results[0];
+          setSelectedCertFluteIndex(firstFlute.flute_index);
+          setMetrologyReport(
+            fluteResultToMetrologyReport(
+              firstFlute,
+              synResp.subtractive_summary,
+            ),
+          );
+        }
+        setMetrologyInspecting(false);
+
+        if (synResp.active_wheel_tool_id) {
+          void fetch(
+            `/api/machines/${encodeURIComponent(targetMachineId)}`,
+          ).then(async (mRes) => {
+            if (!mRes.ok) return;
+            const dto = (await mRes.json()) as MachineManifestDTO;
+            if (selectedMachineIdRef.current === dto.machine_id) {
+              setManifest(dto);
+            }
+          });
+        }
+        return synResp;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        emitHostError("FLUTING_CAM_SYNTHESIS_ERROR", msg);
+        return null;
+      } finally {
+        setSynthesizingCam(false);
+      }
+    },
+    [emitHostError, sendWsCommand],
+  );
+
   const handleCertifyActiveCam = useCallback(() => {
     if (quickCertifyTriggerRef.current) {
       void quickCertifyTriggerRef.current();
@@ -1184,6 +1302,24 @@ export const App: React.FC = () => {
           setMetrologyReport(
             ballFluteResultToMetrologyReport(
               matchedB,
+              certificationReport.subtractive_summary,
+            ),
+          );
+          return;
+        }
+      }
+      if (selectedSliceMode === "flute_gullet") {
+        const rsList = certificationReport.radial_slice_results ?? [];
+        const activeRs =
+          rsList[Math.max(0, Math.min(rsList.length - 1, selectedRadialZIndex))];
+        const matchedG = activeRs?.flute_results.find(
+          (f) => f.flute_index === fluteIndex,
+        );
+        if (activeRs && matchedG) {
+          setMetrologyReport(
+            fluteGulletResultToMetrologyReport(
+              activeRs,
+              matchedG,
               certificationReport.subtractive_summary,
             ),
           );
@@ -1237,6 +1373,25 @@ export const App: React.FC = () => {
           setMetrologyReport(
             ballFluteResultToMetrologyReport(
               matchedB,
+              certificationReport.subtractive_summary,
+            ),
+          );
+        }
+        return;
+      }
+      if (mode === "flute_gullet") {
+        const rsList = certificationReport.radial_slice_results ?? [];
+        const activeRs =
+          rsList[Math.max(0, Math.min(rsList.length - 1, radialZIndex))];
+        const matchedG =
+          activeRs?.flute_results.find(
+            (f) => f.flute_index === selectedCertFluteIndex,
+          ) ?? activeRs?.flute_results[0];
+        if (activeRs && matchedG) {
+          setMetrologyReport(
+            fluteGulletResultToMetrologyReport(
+              activeRs,
+              matchedG,
               certificationReport.subtractive_summary,
             ),
           );
@@ -2234,6 +2389,7 @@ export const App: React.FC = () => {
                 onSynthesizeCam={handleSynthesizeCam}
                 onSynthesizeHelicalCam={handleSynthesizeHelicalCam}
                 onSynthesizeBallNoseCam={handleSynthesizeBallNoseCam}
+                onSynthesizeFlutingFromSolidCam={handleSynthesizeFlutingFromSolidCam}
                 onRegisterQuickCertify={handleRegisterQuickCertify}
               />
             )}

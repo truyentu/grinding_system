@@ -1972,6 +1972,7 @@ def run_smc600_pvt_bench_sil(
         and int(sa.sdk_export_count) == 1014
         and bool(ka.feed_metric_invariant)
         and float(ka.max_overshoot) == 0.0
+        and bool(getattr(ka, "tool_change_retract_safe", True))
         and len(pvt_tables) > 0
         and all(all(ai < axis_count for ai in t.axis_indices) for t in pvt_tables)
     )
@@ -1981,7 +1982,7 @@ def run_smc600_pvt_bench_sil(
             purpose=f"{family} {max_active_axes}-axis PVT kinematic, overshoot=0 & 1,014-symbol SDK audit",
             status="SIL_SIMULATED_PASS" if p01_ok else "SIL_SIMULATED_FAIL",
             observations=[
-                f"Audited {len(pvt_tables)} PVT tables ({sum(t.knot_count for t in pvt_tables)} knots, max_axes={max_active_axes}): overshoot={ka.max_overshoot:.10f}, metric_invariant={ka.feed_metric_invariant}.",
+                f"Audited {len(pvt_tables)} PVT tables ({sum(t.knot_count for t in pvt_tables)} knots, max_axes={max_active_axes}, tool_changes={getattr(ka, 'tool_change_count', 0)}): overshoot={ka.max_overshoot:.10f}, metric_invariant={ka.feed_metric_invariant}, tool_change_retract_safe={getattr(ka, 'tool_change_retract_safe', True)}.",
                 f"Verified ReviewOnly=1 and {len(sa.verified_smc_symbols)} SMC* calls against {sa.sdk_export_count} PE SDK exports.",
             ],
             metrics={
@@ -1989,6 +1990,8 @@ def run_smc600_pvt_bench_sil(
                 "max_active_pvt_axes": max_active_axes,
                 "max_overshoot": float(ka.max_overshoot),
                 "sdk_export_count": int(sa.sdk_export_count),
+                "tool_change_count": int(getattr(ka, "tool_change_count", 0)),
+                "tool_change_retract_safe": bool(getattr(ka, "tool_change_retract_safe", True)),
             },
         )
     )
@@ -2119,10 +2122,12 @@ def run_smc600_pvt_bench_sil(
         finally:
             hmi_cli.close()
 
+    # IEEE50..58 transmit 32-bit binary32 floats (1 ULP = 1.22e-4 at C=1800 deg across 12+ PVT tables)
+    ieee_f32_tol = max(1e-4, 3.0 * max([1.0] + [abs(v) for v in terminal_pos]) * (2.0 ** -23))
     p02_ok = (
         executed_tables == len(pvt_tables)
         and executed_tables > 0
-        and max_pos_err <= 1e-4
+        and max_pos_err <= ieee_f32_tol
         and outstanding_guard_ok
         and cmd4_ok
         and stop_ok

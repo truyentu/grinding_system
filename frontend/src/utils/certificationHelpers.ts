@@ -8,6 +8,9 @@ import type {
   CertificationVerdict,
   EndfaceCamParamsDTO,
   FluteCertificationResultDTO,
+  FlutingEndGeometryMode,
+  FlutingFromSolidCycleMode,
+  FlutingFromSolidParamsDTO,
   GrinderToolRecipeDTO,
   HelicalCycleMode,
   HelicalRegrindParamsDTO,
@@ -261,6 +264,73 @@ export function radialFluteResultToMetrologyReport(
   };
 }
 
+export function fluteGulletResultToMetrologyReport(
+  radialSlice: RadialSliceCertificationSummaryDTO,
+  flute: RadialFluteSliceResultDTO,
+  subtractive: SubtractiveSummaryDTO,
+): MetrologyReportDTO {
+  const sp = flute.slice_plane;
+  const validSlicePlane: MetrologySlicePlaneDTO =
+    sp &&
+    Array.isArray(sp.origin) &&
+    Array.isArray(sp.normal) &&
+    Array.isArray(sp.u_axis) &&
+    Array.isArray(sp.v_axis)
+      ? sp
+      : {
+          origin: [0, 0, radialSlice.z_slice_mm],
+          normal: [0, 0, -1],
+          u_axis: [0, 1, 0],
+          v_axis: [1, 0, 0],
+        };
+
+  const openCore = Boolean(flute.open_core_defect);
+  const hookOvercut = Boolean(flute.rake_hook_overcut);
+  const combinedReasons = Array.from(
+    new Set([
+      ...(flute.undercut_reasons ?? []),
+      ...(flute.overcut_reasons ?? []),
+    ]),
+  );
+
+  return {
+    slice_mode: "flute_gullet",
+    z_slice_mm: flute.z_slice_mm ?? radialSlice.z_slice_mm,
+    measured_outer_diameter_mm:
+      flute.measured_outer_diameter_mm ?? radialSlice.measured_outer_diameter_mm,
+    core_diameter_mm:
+      flute.measured_core_diameter_mm ?? radialSlice.measured_core_diameter_mm,
+    measured_radial_rake_deg: flute.measured_radial_rake_deg ?? null,
+    web_thickness_ratio:
+      flute.web_thickness_ratio ?? radialSlice.web_thickness_ratio ?? null,
+    gullet_area_mm2: flute.gullet_area_mm2 ?? null,
+    total_chip_space_area_mm2:
+      radialSlice.total_chip_space_area_mm2 ?? null,
+    open_core_defect: openCore,
+    rake_hook_overcut: hookOvercut,
+    rake_profile_2d: flute.rake_profile_2d ?? [],
+    od_primary_clearance_deg: flute.measured_od_primary_deg,
+    od_secondary_clearance_deg: flute.measured_od_secondary_deg,
+    od_land_width_mm: flute.measured_od_land_width_mm,
+    overcut_detected: Boolean(flute.overcut_detected) || openCore || hookOvercut,
+    overcut_reasons: flute.overcut_reasons ?? [],
+    primary_clearance_deg: flute.measured_od_primary_deg,
+    secondary_clearance_deg: flute.measured_od_secondary_deg,
+    land_width_mm: flute.measured_od_land_width_mm,
+    undercut_detected:
+      Boolean(flute.undercut_detected) ||
+      Boolean(flute.overcut_detected) ||
+      openCore ||
+      hookOvercut,
+    undercut_reasons: combinedReasons,
+    removed_volume_mm3: subtractive.removed_volume_mm3,
+    remaining_volume_mm3: subtractive.remaining_volume_mm3,
+    slice_plane: validSlicePlane,
+    profile_2d: flute.profile_2d ?? [],
+    facets: flute.facets ?? [],
+  };
+}
+
 export function ballFluteResultToMetrologyReport(
   flute: BallNoseFluteCertificationResultDTO,
   subtractive: SubtractiveSummaryDTO,
@@ -364,13 +434,18 @@ export function isSmc600PvtReadyForExport(
     pvt.static_audit_pass === true &&
     pvt.kinematic_audit_pass === true &&
     pvt.feed_metric_invariant === true &&
+    (pvt.tool_change_retract_safe ?? true) === true &&
     Math.abs(pvt.max_overshoot) <= 1e-9 &&
     pvt.total_pvt_tables > 0
   );
 }
 
 export function formatSmc600PvtBadge(pvt: Smc600PvtPackageSummaryDTO): string {
-  return `${pvt.controller_family} PVT (ReviewOnly=${pvt.review_only}) · ${pvt.total_pvt_tables} tables / ${pvt.total_pvt_knots} knots`;
+  const tcSuffix =
+    typeof pvt.tool_change_count === "number" && pvt.tool_change_count > 0
+      ? ` · ${pvt.tool_change_count} M6`
+      : "";
+  return `${pvt.controller_family} PVT (ReviewOnly=${pvt.review_only}) · ${pvt.total_pvt_tables} tables / ${pvt.total_pvt_knots} knots${tcSuffix}`;
 }
 
 export function isSmc600PackageReadyForExport(
@@ -565,6 +640,109 @@ export function normalizeBallNoseSynthesisInputs(
   };
 }
 
+export function isFlutingFromSolidSynthesisMode(
+  mode: string,
+): mode is FlutingFromSolidCycleMode {
+  return (
+    mode === "fluting_from_solid" || mode === "complete_tool_multiwheel"
+  );
+}
+
+export interface RawFlutingFromSolidInputs extends RawEndfaceSynthesisInputs {
+  cycleModeRaw?: string;
+  endGeometryModeRaw?: string;
+  targetRadialRakeRaw?: string;
+  coreTaperDegRaw?: string;
+  coreDiameterStartRaw?: string;
+  coreDiameterEndRaw?: string;
+  cornerRadiusRaw?: string;
+  chamferWidthRaw?: string;
+  chamferAngleRaw?: string;
+  reliefWheelRecipeIdRaw?: string;
+  allow4AxisManualSwivel?: boolean;
+  helixAngleRaw?: string;
+}
+
+export function normalizeFlutingFromSolidInputs(
+  raw: RawFlutingFromSolidInputs,
+): FlutingFromSolidParamsDTO {
+  const base = normalizeEndfaceSynthesisInputs(raw);
+  const cycle_mode: FlutingFromSolidCycleMode =
+    raw.cycleModeRaw === "complete_tool_multiwheel"
+      ? "complete_tool_multiwheel"
+      : "fluting_from_solid";
+
+  const endModeCand = raw.endGeometryModeRaw ?? "flat_end";
+  const end_geometry_mode: FlutingEndGeometryMode =
+    endModeCand === "corner_radius" ||
+    endModeCand === "ball_nose" ||
+    endModeCand === "corner_chamfer"
+      ? endModeCand
+      : "flat_end";
+
+  const parsedRake =
+    raw.targetRadialRakeRaw !== undefined
+      ? Number.parseFloat(raw.targetRadialRakeRaw)
+      : 10.0;
+  const target_radial_rake_deg = Number.isFinite(parsedRake)
+    ? Math.round(Math.max(-5.0, Math.min(18.0, parsedRake)) * 100) / 100
+    : 10.0;
+
+  const parsedTaper =
+    raw.coreTaperDegRaw !== undefined
+      ? Number.parseFloat(raw.coreTaperDegRaw)
+      : 0.6;
+  const core_taper_deg = Number.isFinite(parsedTaper)
+    ? Math.round(Math.max(-3.0, Math.min(5.0, parsedTaper)) * 1000) / 1000
+    : 0.6;
+
+  const parseOptPositive = (s?: string): number | null => {
+    if (s === undefined || s.trim() === "") return null;
+    const v = Number.parseFloat(s);
+    return Number.isFinite(v) && v > 0.2 ? Math.round(v * 1000) / 1000 : null;
+  };
+  const core_diameter_start_mm = parseOptPositive(raw.coreDiameterStartRaw);
+  const core_diameter_end_mm = parseOptPositive(raw.coreDiameterEndRaw);
+
+  let corner_radius_mm: number | null = null;
+  if (end_geometry_mode === "corner_radius") {
+    const parsedCr =
+      raw.cornerRadiusRaw !== undefined
+        ? Number.parseFloat(raw.cornerRadiusRaw)
+        : 1.5;
+    corner_radius_mm = Number.isFinite(parsedCr)
+      ? Math.round(Math.max(0.5, Math.min(4.0, parsedCr)) * 1000) / 1000
+      : 1.5;
+  }
+
+  let helix_angle_deg: number | null = null;
+  if (raw.helixAngleRaw !== undefined && raw.helixAngleRaw.trim() !== "") {
+    const parsedHelix = Number.parseFloat(raw.helixAngleRaw);
+    if (Number.isFinite(parsedHelix)) {
+      helix_angle_deg = Math.max(-80.0, Math.min(80.0, parsedHelix));
+    }
+  }
+
+  const reliefWheelTrimmed = (raw.reliefWheelRecipeIdRaw ?? "").trim();
+
+  return {
+    ...base,
+    cycle_mode,
+    end_geometry_mode,
+    target_radial_rake_deg,
+    core_diameter_start_mm,
+    core_diameter_end_mm,
+    core_taper_deg,
+    corner_radius_mm,
+    relief_wheel_recipe_id:
+      cycle_mode === "complete_tool_multiwheel" && reliefWheelTrimmed.length > 0
+        ? reliefWheelTrimmed
+        : null,
+    allow_4axis_manual_swivel_setup: raw.allow4AxisManualSwivel ?? true,
+    ...(helix_angle_deg !== null ? { helix_angle_deg } : {}),
+  };
+}
+
 export interface SliceModeKpiDeltaView {
   primaryErrorDeg: number | null;
   primaryPass: boolean;
@@ -599,6 +777,27 @@ export function resolveSliceModeKpiDeltas(
       landErrorMm: ballFlute?.ball_land_error_mm ?? null,
       landPass: ballFlute?.ball_land_pass ?? false,
       showLand: Boolean(ballFlute),
+    };
+  }
+
+  if (sliceMode === "flute_gullet") {
+    return {
+      primaryErrorDeg: radialFlute?.radial_rake_error_deg ?? null,
+      primaryPass: radialFlute?.radial_rake_pass ?? false,
+      showPrimary: Boolean(radialFlute),
+      secondaryErrorDeg: radialFlute?.od_secondary_error_deg ?? null,
+      secondaryPass: radialFlute?.od_secondary_pass ?? true,
+      showSecondary:
+        Boolean(radialFlute) &&
+        radialFlute?.od_secondary_error_deg !== null &&
+        radialFlute?.od_secondary_error_deg !== undefined,
+      landErrorMm:
+        radialFlute?.core_error_mm ??
+        radialFlute?.core_diameter_error_mm ??
+        null,
+      landPass:
+        radialFlute?.core_pass ?? radialFlute?.core_diameter_pass ?? false,
+      showLand: Boolean(radialFlute),
     };
   }
 

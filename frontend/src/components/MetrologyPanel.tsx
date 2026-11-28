@@ -93,7 +93,11 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
     ] ?? null;
 
   useEffect(() => {
-    if (activeRadialSlice && effectiveSliceMode === "radial_od") {
+    if (
+      activeRadialSlice &&
+      (effectiveSliceMode === "radial_od" ||
+        effectiveSliceMode === "flute_gullet")
+    ) {
       setZSliceInput(String(activeRadialSlice.z_slice_mm));
     }
   }, [activeRadialSlice, effectiveSliceMode]);
@@ -203,6 +207,22 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
           ? { helix_angle_deg: toolHelix }
           : {}),
         ...(typeof zRefMm === "number" ? { z_ref_mm: zRefMm } : {}),
+      });
+      return;
+    }
+
+    if (effectiveSliceMode === "flute_gullet") {
+      const parsedZ = parseFloat(zSliceInput);
+      const zSliceMm =
+        Number.isFinite(parsedZ) && parsedZ > 0 ? parsedZ : 18.0;
+      const toolDiam = certificationReport?.tool_recipe.diameter_mm ?? null;
+      onInspectMetrology({
+        slice_mode: "flute_gullet",
+        z_slice_mm: zSliceMm,
+        flute_angle_deg: fluteAngleDeg,
+        ...(typeof toolDiam === "number"
+          ? { nominal_diameter_mm: toolDiam }
+          : {}),
       });
       return;
     }
@@ -468,45 +488,97 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
                   const isActiveRadial =
                     effectiveSliceMode === "radial_od" &&
                     (activeRadialSlice?.z_slice_mm ?? -1) === rs.z_slice_mm;
+                  const hasGulletRake = Boolean(
+                    certificationReport.targets.check_flute_gullet_metrology ||
+                      rs.flute_results.some(
+                        (f) => f.measured_radial_rake_deg != null,
+                      ),
+                  );
+                  const isActiveGullet =
+                    effectiveSliceMode === "flute_gullet" &&
+                    (activeRadialSlice?.z_slice_mm ?? -1) === rs.z_slice_mm;
                   return (
-                    <button
-                      key={`rs-${rs.z_slice_mm}-${idx}`}
-                      type="button"
-                      onClick={() => {
-                        setLocalSliceMode("radial_od");
-                        setZSliceInput(String(rs.z_slice_mm));
-                        onSelectSliceMode?.("radial_od", idx);
-                      }}
-                      style={{
-                        flex: 1,
-                        minWidth: 108,
-                        padding: "4px 6px",
-                        borderRadius: 5,
-                        border: `1px solid ${
-                          isActiveRadial
-                            ? "#38bdf8"
-                            : rs.slice_pass
-                              ? "#10b981"
-                              : "#ef4444"
-                        }`,
-                        background: isActiveRadial
-                          ? "#0369a1"
-                          : "rgba(15, 23, 42, 0.85)",
-                        color: isActiveRadial
-                          ? "#ffffff"
-                          : rs.slice_pass
-                            ? "#a7f3d0"
-                            : "#fecaca",
-                        fontSize: 9.5,
-                        fontWeight: 700,
-                        fontFamily:
-                          "ui-monospace, SFMono-Regular, Menlo, monospace",
-                        cursor: "pointer",
-                      }}
-                    >
-                      Radial OD Z={rs.z_slice_mm.toFixed(1)}mm{" "}
-                      {rs.slice_pass ? "✓" : "✕"}
-                    </button>
+                    <React.Fragment key={`rs-${rs.z_slice_mm}-${idx}`}>
+                      {hasGulletRake && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLocalSliceMode("flute_gullet");
+                            setZSliceInput(String(rs.z_slice_mm));
+                            onSelectSliceMode?.("flute_gullet", idx);
+                          }}
+                          style={{
+                            flex: 1,
+                            minWidth: 112,
+                            padding: "4px 6px",
+                            borderRadius: 5,
+                            border: `1px solid ${
+                              isActiveGullet
+                                ? "#38bdf8"
+                                : rs.slice_pass
+                                  ? "#10b981"
+                                  : "#ef4444"
+                            }`,
+                            background: isActiveGullet
+                              ? "#0369a1"
+                              : "rgba(15, 23, 42, 0.85)",
+                            color: isActiveGullet
+                              ? "#ffffff"
+                              : rs.slice_pass
+                                ? "#a7f3d0"
+                                : "#fecaca",
+                            fontSize: 9.5,
+                            fontWeight: 700,
+                            fontFamily:
+                              "ui-monospace, SFMono-Regular, Menlo, monospace",
+                            cursor: "pointer",
+                          }}
+                        >
+                          Gullet/Rake Z={rs.z_slice_mm.toFixed(1)}mm{" "}
+                          {rs.slice_pass ? "✓" : "✕"}
+                        </button>
+                      )}
+                      {certificationReport.targets.check_od_relief_on_radial_slice !==
+                        false && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLocalSliceMode("radial_od");
+                            setZSliceInput(String(rs.z_slice_mm));
+                            onSelectSliceMode?.("radial_od", idx);
+                          }}
+                          style={{
+                            flex: 1,
+                            minWidth: 108,
+                            padding: "4px 6px",
+                            borderRadius: 5,
+                            border: `1px solid ${
+                              isActiveRadial
+                                ? "#38bdf8"
+                                : rs.slice_pass
+                                  ? "#10b981"
+                                  : "#ef4444"
+                            }`,
+                            background: isActiveRadial
+                              ? "#0369a1"
+                              : "rgba(15, 23, 42, 0.85)",
+                            color: isActiveRadial
+                              ? "#ffffff"
+                              : rs.slice_pass
+                                ? "#a7f3d0"
+                                : "#fecaca",
+                            fontSize: 9.5,
+                            fontWeight: 700,
+                            fontFamily:
+                              "ui-monospace, SFMono-Regular, Menlo, monospace",
+                            cursor: "pointer",
+                          }}
+                        >
+                          Radial OD Z={rs.z_slice_mm.toFixed(1)}mm{" "}
+                          {rs.slice_pass ? "✓" : "✕"}
+                        </button>
+                      )}
+                    </React.Fragment>
                   );
                 })}
               </div>
@@ -566,7 +638,9 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
                   );
                 })}
               </div>
-            ) : effectiveSliceMode === "radial_od" && activeRadialSlice ? (
+            ) : (effectiveSliceMode === "radial_od" ||
+                effectiveSliceMode === "flute_gullet") &&
+              activeRadialSlice ? (
               <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
                 {activeRadialSlice.flute_results.map((rfl) => {
                   const isSelected =
@@ -1243,6 +1317,30 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
             <button
               type="button"
               onClick={() => {
+                setLocalSliceMode("flute_gullet");
+                onSelectSliceMode?.("flute_gullet", selectedRadialZIndex);
+              }}
+              style={{
+                flex: 1,
+                padding: "4px 6px",
+                borderRadius: 5,
+                border: `1px solid ${
+                  effectiveSliceMode === "flute_gullet" ? "#38bdf8" : "#334155"
+                }`,
+                background:
+                  effectiveSliceMode === "flute_gullet" ? "#0369a1" : "#0f172a",
+                color:
+                  effectiveSliceMode === "flute_gullet" ? "#ffffff" : "#94a3b8",
+                fontSize: 10,
+                fontWeight: 700,
+                cursor: "pointer",
+              }}
+            >
+              Gullet/Rake
+            </button>
+            <button
+              type="button"
+              onClick={() => {
                 setLocalSliceMode("ball_meridional");
                 onSelectSliceMode?.("ball_meridional", 0);
               }}
@@ -1310,7 +1408,8 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
                   }}
                 />
               </label>
-            ) : effectiveSliceMode === "radial_od" ? (
+            ) : effectiveSliceMode === "radial_od" ||
+              effectiveSliceMode === "flute_gullet" ? (
               <label
                 style={{
                   display: "flex",
@@ -1525,6 +1624,169 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
               >
                 Center:{metrologyReport.center_gouge_detected ? "FAIL" : "OK"} ·
                 Blend:{metrologyReport.blend_gouge_detected ? "FAIL" : "OK"}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Flute Gullet Radial Rake, Core Ø / Taper & Chip-Space Area Readout (M15.2) */}
+        {metrologyReport?.slice_mode === "flute_gullet" && (
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "1fr 1fr",
+              gap: 6,
+            }}
+          >
+            <div
+              style={{
+                padding: "6px 8px",
+                borderRadius: 6,
+                background: "#0f172a",
+                borderLeft: "3px solid #22d3ee",
+              }}
+            >
+              <div style={{ fontSize: 10, color: "#94a3b8" }}>
+                Radial Rake (°)
+              </div>
+              <div
+                style={{
+                  fontSize: 13,
+                  fontWeight: 700,
+                  color: "#67e8f9",
+                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  marginTop: 2,
+                }}
+              >
+                {formatMetric(metrologyReport.measured_radial_rake_deg, "°", 2)}
+              </div>
+              {activeRadialFlute &&
+                activeRadialFlute.radial_rake_error_deg != null && (
+                  <div
+                    style={{
+                      fontSize: 9.5,
+                      color: activeRadialFlute.radial_rake_pass
+                        ? "#6ee7b7"
+                        : "#fca5a5",
+                      fontFamily:
+                        "ui-monospace, SFMono-Regular, Menlo, monospace",
+                    }}
+                  >
+                    Δ{" "}
+                    {formatSignedDelta(
+                      activeRadialFlute.radial_rake_error_deg,
+                      "°",
+                    )}
+                  </div>
+                )}
+            </div>
+
+            <div
+              style={{
+                padding: "6px 8px",
+                borderRadius: 6,
+                background: "#0f172a",
+                borderLeft: "3px solid #a855f7",
+              }}
+            >
+              <div style={{ fontSize: 10, color: "#94a3b8" }}>
+                Core Ø / Taper
+              </div>
+              <div
+                style={{
+                  fontSize: 13,
+                  fontWeight: 700,
+                  color: "#d8b4fe",
+                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  marginTop: 2,
+                }}
+              >
+                {formatMetric(metrologyReport.core_diameter_mm, " mm", 3)}
+              </div>
+              <div
+                style={{
+                  fontSize: 9.5,
+                  color: "#cbd5e1",
+                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                }}
+              >
+                {typeof metrologyReport.web_thickness_ratio === "number"
+                  ? `Web ${(metrologyReport.web_thickness_ratio * 100).toFixed(1)}%`
+                  : "Web —"}
+                {typeof certificationReport?.measured_core_taper_deg ===
+                "number"
+                  ? ` · ${certificationReport.measured_core_taper_deg.toFixed(2)}°`
+                  : ""}
+              </div>
+            </div>
+
+            <div
+              style={{
+                padding: "6px 8px",
+                borderRadius: 6,
+                background: "#0f172a",
+                borderLeft: "3px solid #f59e0b",
+              }}
+            >
+              <div style={{ fontSize: 10, color: "#94a3b8" }}>
+                Gullet Area (mm²)
+              </div>
+              <div
+                style={{
+                  fontSize: 13,
+                  fontWeight: 700,
+                  color: "#fcd34d",
+                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  marginTop: 2,
+                }}
+              >
+                {formatMetric(metrologyReport.gullet_area_mm2, " mm²", 2)}
+              </div>
+              {typeof metrologyReport.total_chip_space_area_mm2 === "number" && (
+                <div
+                  style={{
+                    fontSize: 9.5,
+                    color: "#cbd5e1",
+                    fontFamily:
+                      "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  }}
+                >
+                  Σ {metrologyReport.total_chip_space_area_mm2.toFixed(2)} mm²
+                </div>
+              )}
+            </div>
+
+            <div
+              style={{
+                padding: "6px 8px",
+                borderRadius: 6,
+                background: "#0f172a",
+                borderLeft: `3px solid ${
+                  metrologyReport.open_core_defect ||
+                  metrologyReport.rake_hook_overcut
+                    ? "#ef4444"
+                    : "#10b981"
+                }`,
+              }}
+            >
+              <div style={{ fontSize: 10, color: "#94a3b8" }}>
+                Core / Hook Guard
+              </div>
+              <div
+                style={{
+                  fontSize: 11.5,
+                  fontWeight: 700,
+                  color:
+                    metrologyReport.open_core_defect ||
+                    metrologyReport.rake_hook_overcut
+                      ? "#fca5a5"
+                      : "#6ee7b7",
+                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  marginTop: 3,
+                }}
+              >
+                Core:{metrologyReport.open_core_defect ? "OPEN" : "OK"} · Hook:
+                {metrologyReport.rake_hook_overcut ? "OVER" : "OK"}
               </div>
             </div>
           </div>

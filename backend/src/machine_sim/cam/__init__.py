@@ -1,4 +1,4 @@
-"""Parametric End-Face, Helical & 5-Axis Ball-Nose CAM Synthesizers, SMC600 Posts & SIL Suite (M11..M14)."""
+"""Parametric End-Face, Helical, Fluting-from-Solid & 5-Axis CAM Synthesizers, SMC600 Posts & SIL Suite (M11..M15)."""
 
 from machine_sim.cam.ballnose_5axis_synthesizer import (
     BallNoseCamParams,
@@ -19,6 +19,13 @@ from machine_sim.cam.endface_synthesizer import (
     default_axis_limits_for_manifest,
     synthesize_endface_cam,
     unwrap_flute_c_angles_deg,
+)
+from machine_sim.cam.fluting_from_solid_synthesizer import (
+    EndGeometryMode,
+    FlutingCycleMode,
+    FlutingFromSolidParams,
+    FlutingFromSolidSynthesisResult,
+    synthesize_fluting_from_solid_cam,
 )
 from machine_sim.cam.helical_flute_synthesizer import (
     HelicalCycleMode,
@@ -71,8 +78,12 @@ __all__ = [
     "BallNoseCamParams",
     "BallNoseCamSynthesisResult",
     "BallNoseCycleMode",
+    "EndGeometryMode",
     "EndfaceCamParams",
     "EndfaceCamSynthesisResult",
+    "FlutingCycleMode",
+    "FlutingFromSolidParams",
+    "FlutingFromSolidSynthesisResult",
     "HelicalCycleMode",
     "HelicalRegrindParams",
     "HelicalRegrindSynthesisResult",
@@ -114,6 +125,7 @@ __all__ = [
     "run_smc606_closed_loop_sil",
     "synthesize_ballnose_5axis_cam",
     "synthesize_endface_cam",
+    "synthesize_fluting_from_solid_cam",
     "synthesize_helical_regrind_cam",
     "unwrap_flute_c_angles_deg",
     "verify_pvt_table_kinematics",

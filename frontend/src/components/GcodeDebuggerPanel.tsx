@@ -3,6 +3,7 @@ import type {
   CamSynthesisMode,
   CertificationDatumMode,
   FeedMode,
+  FlutingEndGeometryMode,
   GcodeCompileRequestDTO,
   GcodeCompileResponseDTO,
   GcodeDialect,
@@ -31,10 +32,12 @@ import {
   formatSmc600PackageBadge,
   formatSmc600PvtBadge,
   isBallNoseSynthesisMode,
+  isFlutingFromSolidSynthesisMode,
   isSmc600PackageReadyForExport,
   isSmc600PvtReadyForExport,
   normalizeBallNoseSynthesisInputs,
   normalizeEndfaceSynthesisInputs,
+  normalizeFlutingFromSolidInputs,
   normalizeHelicalSynthesisInputs,
   parseFluteAnglesCsv,
 } from "../utils/certificationHelpers.ts";
@@ -71,6 +74,9 @@ export interface GcodeDebuggerPanelProps {
     req: GrinderCamSynthesizeRequestDTO,
   ) => Promise<GrinderCamSynthesizeResponseDTO | null>;
   onSynthesizeBallNoseCam?: (
+    req: GrinderCamSynthesizeRequestDTO,
+  ) => Promise<GrinderCamSynthesizeResponseDTO | null>;
+  onSynthesizeFlutingFromSolidCam?: (
     req: GrinderCamSynthesizeRequestDTO,
   ) => Promise<GrinderCamSynthesizeResponseDTO | null>;
   onRegisterQuickCertify?: (trigger: (() => Promise<void>) | null) => void;
@@ -197,6 +203,7 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
   onSynthesizeCam,
   onSynthesizeHelicalCam,
   onSynthesizeBallNoseCam,
+  onSynthesizeFlutingFromSolidCam,
   onRegisterQuickCertify,
 }) => {
   const defaultExpanded =
@@ -239,6 +246,11 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
   const [cornerRadiusInput, setCornerRadiusInput] = useState<string>("1.5");
   const [chamferWidthInput, setChamferWidthInput] = useState<string>("0.75");
   const [chamferAngleInput, setChamferAngleInput] = useState<string>("45.0");
+  const [radialRakeInput, setRadialRakeInput] = useState<string>("10.0");
+  const [coreTaperInput, setCoreTaperInput] = useState<string>("0.6");
+  const [endGeometryMode, setEndGeometryMode] =
+    useState<FlutingEndGeometryMode>("flat_end");
+  const [reliefWheelRecipeId, setReliefWheelRecipeId] = useState<string>("");
   const [camSynthesisMode, setCamSynthesisMode] =
     useState<CamSynthesisMode>("endface_m11");
   const [latestSmc600Pkg, setLatestSmc600Pkg] = useState<{
@@ -779,11 +791,14 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
   ]);
 
   const handleSynthesizeAndCertifyCam = useCallback(async () => {
+    const isFluting = isFlutingFromSolidSynthesisMode(camSynthesisMode);
     const isBallNose = isBallNoseSynthesisMode(camSynthesisMode);
     const isHelical =
       camSynthesisMode === "helical_od_gash" ||
       camSynthesisMode === "complete_regrind";
-    if (isBallNose) {
+    if (isFluting) {
+      if (!onSynthesizeFlutingFromSolidCam && !onSynthesizeCam) return;
+    } else if (isBallNose) {
       if (!onSynthesizeBallNoseCam && !onSynthesizeCam) return;
     } else if (isHelical) {
       if (!onSynthesizeHelicalCam && !onSynthesizeCam) return;
@@ -834,6 +849,20 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
           : baseTargets.target_land_width_mm,
     };
 
+    const fluteTech = isFluting
+      ? normalizeFlutingFromSolidInputs({
+          cycleModeRaw: camSynthesisMode,
+          endGeometryModeRaw: endGeometryMode,
+          targetRadialRakeRaw: radialRakeInput,
+          coreTaperDegRaw: coreTaperInput,
+          cornerRadiusRaw: cornerRadiusInput,
+          reliefWheelRecipeIdRaw: reliefWheelRecipeId,
+          roughPassesRaw: roughPassesInput,
+          finishPassesRaw: finishPassesInput,
+          cutFeedRaw: cutFeedInput,
+          helixAngleRaw: helixAngleInput,
+        })
+      : null;
     const ballTech = isBallNose
       ? normalizeBallNoseSynthesisInputs({
           cycleModeRaw: camSynthesisMode,
@@ -858,6 +887,7 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
         })
       : null;
     const tech =
+      fluteTech ??
       ballTech ??
       helTech ??
       normalizeEndfaceSynthesisInputs({
@@ -867,45 +897,62 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
       });
 
     const reqPayload: GrinderCamSynthesizeRequestDTO = {
-      program_name: isBallNose
-        ? `m14_${camSynthesisMode}_${machineId}_${selectedToolRecipeId || "endmill"}.nc`
-        : isHelical
-          ? `m13_${camSynthesisMode}_${machineId}_${selectedToolRecipeId || "endmill"}.nc`
-          : `m11_${machineId}_${selectedToolRecipeId || "endmill"}.nc`,
+      program_name: isFluting
+        ? `m15_${camSynthesisMode}_${machineId}_${selectedToolRecipeId || "endmill"}.nc`
+        : isBallNose
+          ? `m14_${camSynthesisMode}_${machineId}_${selectedToolRecipeId || "endmill"}.nc`
+          : isHelical
+            ? `m13_${camSynthesisMode}_${machineId}_${selectedToolRecipeId || "endmill"}.nc`
+            : `m11_${machineId}_${selectedToolRecipeId || "endmill"}.nc`,
       tool_recipe_id: selectedToolRecipeId || "10mm_4flute_standard",
       flute_c_angles_deg:
         parsedFluteAngles.angles.length > 0 ? parsedFluteAngles.angles : null,
       c0_datum_deg: parseFiniteOrZero(c0DatumInput),
       wheel_recipe_id: selectedWheelRecipeId || null,
-      ...(ballTech
+      ...(fluteTech
         ? {
             helix_angle_deg:
-              typeof ballTech.helix_angle_deg === "number"
-                ? ballTech.helix_angle_deg
+              typeof fluteTech.helix_angle_deg === "number"
+                ? fluteTech.helix_angle_deg
                 : null,
-            cycle_mode: ballTech.cycle_mode,
-            corner_radius_mm: ballTech.corner_radius_mm,
-            ...(typeof ballTech.chamfer_width_mm === "number"
-              ? { chamfer_width_mm: ballTech.chamfer_width_mm }
-              : {}),
-            ...(typeof ballTech.chamfer_angle_deg === "number"
-              ? { chamfer_angle_deg: ballTech.chamfer_angle_deg }
-              : {}),
-            include_ball_gash: ballTech.include_ball_gash,
+            cycle_mode: fluteTech.cycle_mode,
+            end_geometry_mode: fluteTech.end_geometry_mode,
+            target_radial_rake_deg: fluteTech.target_radial_rake_deg,
+            core_taper_deg: fluteTech.core_taper_deg,
+            corner_radius_mm: fluteTech.corner_radius_mm,
+            relief_wheel_recipe_id: fluteTech.relief_wheel_recipe_id ?? null,
+            allow_4axis_manual_swivel_setup: true,
             include_pvt_package: true,
           }
-        : helTech
+        : ballTech
           ? {
               helix_angle_deg:
-                typeof helTech.helix_angle_deg === "number"
-                  ? helTech.helix_angle_deg
+                typeof ballTech.helix_angle_deg === "number"
+                  ? ballTech.helix_angle_deg
                   : null,
-              cycle_mode: helTech.cycle_mode,
-              include_end_gash: true,
-              include_gullet_pass: true,
+              cycle_mode: ballTech.cycle_mode,
+              corner_radius_mm: ballTech.corner_radius_mm,
+              ...(typeof ballTech.chamfer_width_mm === "number"
+                ? { chamfer_width_mm: ballTech.chamfer_width_mm }
+                : {}),
+              ...(typeof ballTech.chamfer_angle_deg === "number"
+                ? { chamfer_angle_deg: ballTech.chamfer_angle_deg }
+                : {}),
+              include_ball_gash: ballTech.include_ball_gash,
               include_pvt_package: true,
             }
-          : {}),
+          : helTech
+            ? {
+                helix_angle_deg:
+                  typeof helTech.helix_angle_deg === "number"
+                    ? helTech.helix_angle_deg
+                    : null,
+                cycle_mode: helTech.cycle_mode,
+                include_end_gash: true,
+                include_gullet_pass: true,
+                include_pvt_package: true,
+              }
+            : {}),
       rough_stock_mm: tech.rough_stock_mm,
       rough_passes: tech.rough_passes,
       finish_passes: tech.finish_passes,
@@ -917,18 +964,20 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
       targets: targetsPayload,
       max_steps_per_block: 4,
       sync_to_session: true,
-      include_smc600_package: !isHelical && !isBallNose,
+      include_smc600_package: !isHelical && !isBallNose && !isFluting,
       allow_live_hardware: false,
     };
 
     setErrorText(null);
     setStatusMessage(null);
     const resp =
-      isBallNose && onSynthesizeBallNoseCam
-        ? await onSynthesizeBallNoseCam(reqPayload)
-        : isHelical && onSynthesizeHelicalCam
-          ? await onSynthesizeHelicalCam(reqPayload)
-          : await onSynthesizeCam!(reqPayload);
+      isFluting && onSynthesizeFlutingFromSolidCam
+        ? await onSynthesizeFlutingFromSolidCam(reqPayload)
+        : isBallNose && onSynthesizeBallNoseCam
+          ? await onSynthesizeBallNoseCam(reqPayload)
+          : isHelical && onSynthesizeHelicalCam
+            ? await onSynthesizeHelicalCam(reqPayload)
+            : await onSynthesizeCam!(reqPayload);
     if (!resp) return;
     setLatestSmc600Pkg({
       verdict: resp.verdict,
@@ -957,15 +1006,20 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
     camSynthesisMode,
     chamferAngleInput,
     chamferWidthInput,
+    coreTaperInput,
     cornerRadiusInput,
     cutFeedInput,
+    endGeometryMode,
     finishPassesInput,
     helixAngleInput,
     machineId,
     onSynthesizeBallNoseCam,
     onSynthesizeCam,
+    onSynthesizeFlutingFromSolidCam,
     onSynthesizeHelicalCam,
     parsedFluteAngles,
+    radialRakeInput,
+    reliefWheelRecipeId,
     roughPassesInput,
     selectedToolRecipeId,
     selectedWheelRecipeId,
@@ -1692,8 +1746,130 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
                       <option value="corner_chamfer">
                         4-Axis Safe Corner-Chamfer Regrind (M14 · XYZ+C PVT)
                       </option>
+                      <option value="fluting_from_solid">
+                        Fluting-from-Solid + Core Taper (M15 · Rake/Gullet PVT)
+                      </option>
+                      <option value="complete_tool_multiwheel">
+                        Complete Tool from Solid: Multi-Wheel T1/T2 M6 (M15 · PVT)
+                      </option>
                     </select>
                   </label>
+
+                  {isFlutingFromSolidSynthesisMode(camSynthesisMode) && (
+                    <div
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns:
+                          camSynthesisMode === "complete_tool_multiwheel"
+                            ? "1fr 1fr"
+                            : "1fr 1fr",
+                        gap: 6,
+                      }}
+                    >
+                      <label
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 2,
+                          fontSize: 10,
+                          color: "#94a3b8",
+                        }}
+                      >
+                        <span>Radial Rake (° -5..+18)</span>
+                        <input
+                          type="number"
+                          step="0.5"
+                          min="-5"
+                          max="18"
+                          aria-label="Target Radial Rake deg"
+                          value={radialRakeInput}
+                          disabled={busy || certifying || synthesizing}
+                          onChange={(e) => setRadialRakeInput(e.target.value)}
+                          style={COMPACT_INPUT_STYLE}
+                        />
+                      </label>
+                      <label
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 2,
+                          fontSize: 10,
+                          color: "#94a3b8",
+                        }}
+                      >
+                        <span>Core Taper (°)</span>
+                        <input
+                          type="number"
+                          step="0.1"
+                          min="-3"
+                          max="5"
+                          aria-label="Core Taper deg"
+                          value={coreTaperInput}
+                          disabled={busy || certifying || synthesizing}
+                          onChange={(e) => setCoreTaperInput(e.target.value)}
+                          style={COMPACT_INPUT_STYLE}
+                        />
+                      </label>
+                      {camSynthesisMode === "complete_tool_multiwheel" && (
+                        <>
+                          <label
+                            style={{
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 2,
+                              fontSize: 10,
+                              color: "#94a3b8",
+                            }}
+                          >
+                            <span>End Geometry</span>
+                            <select
+                              aria-label="Complete Tool End Geometry"
+                              value={endGeometryMode}
+                              disabled={busy || certifying || synthesizing}
+                              onChange={(e) =>
+                                setEndGeometryMode(
+                                  e.target.value as FlutingEndGeometryMode,
+                                )
+                              }
+                              style={COMPACT_INPUT_STYLE}
+                            >
+                              <option value="flat_end">Flat End</option>
+                              <option value="corner_radius">Corner Radius</option>
+                              <option value="ball_nose">Ball-Nose</option>
+                              <option value="corner_chamfer">Corner Chamfer</option>
+                            </select>
+                          </label>
+                          <label
+                            style={{
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 2,
+                              fontSize: 10,
+                              color: "#94a3b8",
+                            }}
+                          >
+                            <span>Relief Wheel (T2)</span>
+                            <select
+                              aria-label="Relief Wheel T2"
+                              value={reliefWheelRecipeId}
+                              disabled={busy || certifying || synthesizing}
+                              onChange={(e) =>
+                                setReliefWheelRecipeId(e.target.value)
+                              }
+                              style={COMPACT_INPUT_STYLE}
+                            >
+                              <option value="">Auto Select T2</option>
+                              {wsWheels.map((w) => (
+                                <option key={`t2-${w.recipe_id}`} value={w.recipe_id}>
+                                  {w.wheel_type} · {w.recipe_id}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        </>
+                      )}
+                    </div>
+                  )}
 
                   {camSynthesisMode === "corner_radius" && (
                     <label

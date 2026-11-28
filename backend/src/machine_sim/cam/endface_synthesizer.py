@@ -70,6 +70,7 @@ SegmentPhase = Literal[
     "probe_approach",
     "probe_search_ltc0",
     "probe_retract",
+    "tool_change",
     "rotary_index",
     "pre_approach",
     "plunge_approach",
@@ -143,8 +144,10 @@ class Smc606MotionSegment(BaseModel):
     phase: SegmentPhase
     motion_domain: MotionDomain
     flute_index: Optional[int] = None
-    facet_kind: Optional[Literal["primary", "secondary", "gullet", "gash"]] = None
+    facet_kind: Optional[Literal["primary", "secondary", "gullet", "gash", "rake_flute"]] = None
     pass_index: Optional[int] = None
+    active_pocket: Optional[str] = None
+    active_wheel_id: Optional[str] = None
     start_axes: Dict[str, float]
     target_axes: Dict[str, float]
     delta_axes: Dict[str, float]
@@ -183,6 +186,8 @@ class Smc606MotionPlan(BaseModel):
     ] = "per_domain_no_mixed_mm_deg"
     c0_datum_deg: float
     unwrapped_flute_c_deg: List[float]
+    wheel_pockets: Dict[str, str] = Field(default_factory=dict)
+    manual_wheelhead_swivel_deg: Optional[float] = None
     axis_limits: Dict[str, AxisMotionLimits]
     total_segments: int
     total_cycle_time_s: float

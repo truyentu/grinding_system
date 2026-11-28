@@ -794,7 +794,8 @@ export interface MetrologySlicePlaneDTO {
 export const METROLOGY_SLICE_MODES = ["endface", "radial_od"] as const;
 export type MetrologySliceMode =
   | (typeof METROLOGY_SLICE_MODES)[number]
-  | "ball_meridional";
+  | "ball_meridional"
+  | "flute_gullet";
 
 export interface MetrologyReportDTO {
   slice_mode?: MetrologySliceMode;
@@ -817,6 +818,13 @@ export interface MetrologyReportDTO {
   measured_outer_diameter_mm?: number | null;
   flute_edge_diameter_mm?: number | null;
   core_diameter_mm?: number | null;
+  measured_radial_rake_deg?: number | null;
+  web_thickness_ratio?: number | null;
+  gullet_area_mm2?: number | null;
+  total_chip_space_area_mm2?: number | null;
+  open_core_defect?: boolean;
+  rake_hook_overcut?: boolean;
+  rake_profile_2d?: Vec2[];
   od_primary_clearance_deg?: number | null;
   od_secondary_clearance_deg?: number | null;
   od_land_width_mm?: number | null;
@@ -1315,6 +1323,20 @@ export interface CertificationTargetsDTO {
   target_ball_land_width_mm?: number | null;
   ball_land_tol_mm?: number;
   min_ball_land_width_mm?: number;
+  check_flute_gullet_metrology?: boolean;
+  check_od_relief_on_radial_slice?: boolean;
+  target_radial_rake_deg?: number | null;
+  radial_rake_tol_deg?: number;
+  core_diameter_start_mm?: number | null;
+  core_diameter_end_mm?: number | null;
+  z_core_start_mm?: number | null;
+  z_core_end_mm?: number | null;
+  target_core_taper_deg?: number | null;
+  core_taper_tol_deg?: number;
+  min_gullet_area_mm2?: number | null;
+  min_web_thickness_ratio?: number;
+  max_web_thickness_ratio?: number;
+  max_rake_hook_deg?: number;
 }
 
 export interface DatumCertificationSummaryDTO {
@@ -1380,10 +1402,21 @@ export interface RadialFluteSliceResultDTO {
   outer_diameter_error_mm?: number | null;
   outer_diameter_pass?: boolean;
   measured_core_diameter_mm: number;
+  expected_core_diameter_mm?: number | null;
   core_error_mm?: number | null;
   core_pass?: boolean;
   core_diameter_error_mm?: number | null;
   core_diameter_pass?: boolean;
+  measured_radial_rake_deg?: number | null;
+  radial_rake_error_deg?: number | null;
+  radial_rake_pass?: boolean;
+  web_thickness_ratio?: number | null;
+  web_ratio_pass?: boolean;
+  gullet_area_mm2?: number | null;
+  gullet_area_pass?: boolean;
+  open_core_defect?: boolean;
+  rake_hook_overcut?: boolean;
+  rake_profile_2d?: Vec2[];
   measured_od_primary_deg: number | null;
   od_primary_error_deg: number | null;
   od_primary_pass: boolean;
@@ -1408,8 +1441,11 @@ export interface RadialSliceCertificationSummaryDTO {
   slice_pass: boolean;
   od_pass?: boolean;
   core_pass?: boolean;
+  expected_core_diameter_mm?: number | null;
   measured_outer_diameter_mm: number;
   measured_core_diameter_mm: number;
+  web_thickness_ratio?: number | null;
+  total_chip_space_area_mm2?: number | null;
   flute_results: RadialFluteSliceResultDTO[];
 }
 
@@ -1472,6 +1508,12 @@ export interface GrinderCertificationReportDTO {
   tool_recipe: GrinderToolRecipeDTO;
   wheel_recipe_id: string | null;
   active_wheel_tool_id: string | null;
+  wheel_pockets_used?: Record<string, string>;
+  tool_change_count?: number;
+  tool_change_retract_safe?: boolean;
+  measured_core_taper_deg?: number | null;
+  core_taper_error_deg?: number | null;
+  core_taper_pass?: boolean;
   targets: CertificationTargetsDTO;
   datum_summary: DatumCertificationSummaryDTO;
   trajectory_safety: TrajectorySafetySummaryDTO;
@@ -1544,10 +1586,27 @@ export const BALL_NOSE_CYCLE_MODES = [
 ] as const;
 export type BallNoseCycleMode = (typeof BALL_NOSE_CYCLE_MODES)[number];
 
+export const FLUTING_FROM_SOLID_CYCLE_MODES = [
+  "fluting_from_solid",
+  "complete_tool_multiwheel",
+] as const;
+export type FlutingFromSolidCycleMode =
+  (typeof FLUTING_FROM_SOLID_CYCLE_MODES)[number];
+
+export const FLUTING_END_GEOMETRY_MODES = [
+  "flat_end",
+  "corner_radius",
+  "ball_nose",
+  "corner_chamfer",
+] as const;
+export type FlutingEndGeometryMode =
+  (typeof FLUTING_END_GEOMETRY_MODES)[number];
+
 export type CamSynthesisMode =
   | "endface_m11"
   | HelicalCycleMode
-  | BallNoseCycleMode;
+  | BallNoseCycleMode
+  | FlutingFromSolidCycleMode;
 
 export type Smc600LatchFamily = "channel_20170308" | "legacy_axis";
 
@@ -1557,6 +1616,8 @@ export interface Smc600PvtPackageSummaryDTO {
   allow_live_hardware: false;
   total_pvt_tables: number;
   total_pvt_knots: number;
+  tool_change_count?: number;
+  tool_change_retract_safe?: boolean;
   static_audit_pass: boolean;
   sdk_export_count: number;
   kinematic_audit_pass: boolean;
@@ -1611,6 +1672,21 @@ export interface BallNoseCamParamsDTO extends EndfaceCamParamsDTO {
   helix_angle_deg?: number | null;
 }
 
+export interface FlutingFromSolidParamsDTO extends EndfaceCamParamsDTO {
+  cycle_mode: FlutingFromSolidCycleMode;
+  end_geometry_mode: FlutingEndGeometryMode;
+  target_radial_rake_deg: number;
+  core_diameter_start_mm: number | null;
+  core_diameter_end_mm: number | null;
+  core_taper_deg: number;
+  corner_radius_mm: number | null;
+  chamfer_width_mm?: number;
+  chamfer_angle_deg?: number;
+  relief_wheel_recipe_id?: string | null;
+  allow_4axis_manual_swivel_setup?: boolean;
+  helix_angle_deg?: number | null;
+}
+
 export interface Smc606MotionSegmentDTO {
   segment_index: number;
   phase: string;
@@ -1621,8 +1697,10 @@ export interface Smc606MotionSegmentDTO {
     | "xyz_c_helical"
     | "xyz_b_c_swept";
   flute_index?: number | null;
-  facet_kind?: "primary" | "secondary" | "gullet" | "gash" | null;
+  facet_kind?: "primary" | "secondary" | "gullet" | "gash" | "rake_flute" | null;
   pass_index?: number | null;
+  active_pocket?: string | null;
+  active_wheel_id?: string | null;
   start_axes: Record<string, number>;
   target_axes: Record<string, number>;
   delta_axes: Record<string, number>;
@@ -1665,7 +1743,19 @@ export interface GrinderCamSynthesizeRequestDTO {
   helix_angle_deg?: number | null;
   wheel_recipe_id?: string | null;
   wheel_wear_mm?: number | null;
-  cycle_mode?: HelicalCycleMode | BallNoseCycleMode;
+  relief_wheel_recipe_id?: string | null;
+  relief_wheel_wear_mm?: number | null;
+  cycle_mode?:
+    | HelicalCycleMode
+    | BallNoseCycleMode
+    | FlutingFromSolidCycleMode;
+  end_geometry_mode?: FlutingEndGeometryMode;
+  target_radial_rake_deg?: number;
+  core_diameter_start_mm?: number | null;
+  core_diameter_end_mm?: number | null;
+  core_taper_deg?: number;
+  allow_4axis_manual_swivel_setup?: boolean;
+  manual_wheelhead_swivel_deg?: number | null;
   corner_radius_mm?: number | null;
   chamfer_width_mm?: number;
   chamfer_angle_deg?: number;
@@ -1697,7 +1787,8 @@ export interface GrinderCamSynthesizeResponseDTO
   synthesis_params:
     | EndfaceCamParamsDTO
     | HelicalRegrindParamsDTO
-    | BallNoseCamParamsDTO;
+    | BallNoseCamParamsDTO
+    | FlutingFromSolidParamsDTO;
   smc600_package?: Smc600PackageSummaryDTO | null;
   pvt_package?: Smc600PvtPackageSummaryDTO | null;
   pvt_bench_sil?: Smc600PvtBenchSilSummaryDTO | null;
