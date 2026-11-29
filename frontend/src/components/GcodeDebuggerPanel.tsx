@@ -15,6 +15,8 @@ import type {
   GrinderToolRecipeDTO,
   GrinderWheelRecipeDTO,
   MachineCategory,
+  MrAe20DualWheelSummaryDTO,
+  MrAe20ProbingSummaryDTO,
   SimStateFrame,
   Smc600PackageSummaryDTO,
   Smc600PvtPackageSummaryDTO,
@@ -29,16 +31,21 @@ import {
   buildTargetsFromRecipe,
   detectPitchMode,
   formatFluteAnglesCsv,
+  formatMrAe20DualWheelMetrics,
+  formatMrAe20ProbingSummary,
   formatSmc600PackageBadge,
   formatSmc600PvtBadge,
   isBallNoseSynthesisMode,
   isFlutingFromSolidSynthesisMode,
+  isMrAe20DualWheelMachine,
+  isMrAe20DualWheelSynthesisMode,
   isSmc600PackageReadyForExport,
   isSmc600PvtReadyForExport,
   normalizeBallNoseSynthesisInputs,
   normalizeEndfaceSynthesisInputs,
   normalizeFlutingFromSolidInputs,
   normalizeHelicalSynthesisInputs,
+  normalizeMrAe20DualWheelInputs,
   parseFluteAnglesCsv,
 } from "../utils/certificationHelpers.ts";
 import {
@@ -77,6 +84,9 @@ export interface GcodeDebuggerPanelProps {
     req: GrinderCamSynthesizeRequestDTO,
   ) => Promise<GrinderCamSynthesizeResponseDTO | null>;
   onSynthesizeFlutingFromSolidCam?: (
+    req: GrinderCamSynthesizeRequestDTO,
+  ) => Promise<GrinderCamSynthesizeResponseDTO | null>;
+  onSynthesizeMrAe20DualWheelCam?: (
     req: GrinderCamSynthesizeRequestDTO,
   ) => Promise<GrinderCamSynthesizeResponseDTO | null>;
   onRegisterQuickCertify?: (trigger: (() => Promise<void>) | null) => void;
@@ -204,6 +214,7 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
   onSynthesizeHelicalCam,
   onSynthesizeBallNoseCam,
   onSynthesizeFlutingFromSolidCam,
+  onSynthesizeMrAe20DualWheelCam,
   onRegisterQuickCertify,
 }) => {
   const defaultExpanded =
@@ -251,8 +262,14 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
   const [endGeometryMode, setEndGeometryMode] =
     useState<FlutingEndGeometryMode>("flat_end");
   const [reliefWheelRecipeId, setReliefWheelRecipeId] = useState<string>("");
-  const [camSynthesisMode, setCamSynthesisMode] =
-    useState<CamSynthesisMode>("endface_m11");
+  const [stickoutOffsetInput, setStickoutOffsetInput] = useState<string>("0.0");
+  const [actualC0Input, setActualC0Input] = useState<string>("0.0");
+  const [wheel1WearInput, setWheel1WearInput] = useState<string>("0.0");
+  const [wheel2WearInput, setWheel2WearInput] = useState<string>("0.0");
+  const [wheel2WidthInput, setWheel2WidthInput] = useState<string>("10.0");
+  const [camSynthesisMode, setCamSynthesisMode] = useState<CamSynthesisMode>(
+    isMrAe20DualWheelMachine(machineId) ? "mr_ae20_dualwheel_m16" : "endface_m11",
+  );
   const [latestSmc600Pkg, setLatestSmc600Pkg] = useState<{
     verdict: "PASS" | "FAIL";
     pkg: Smc600PackageSummaryDTO | null;
@@ -260,6 +277,10 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
   const [latestPvtPkg, setLatestPvtPkg] = useState<{
     verdict: "PASS" | "FAIL";
     pvt: Smc600PvtPackageSummaryDTO | null;
+  } | null>(null);
+  const [latestDualWheelTelemetry, setLatestDualWheelTelemetry] = useState<{
+    probing: MrAe20ProbingSummaryDTO | null;
+    dualwheel: MrAe20DualWheelSummaryDTO | null;
   } | null>(null);
 
   const [compileResult, setCompileResult] =
@@ -317,6 +338,11 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
     setCompileResult(null);
     setLatestSmc600Pkg(null);
     setLatestPvtPkg(null);
+    setLatestDualWheelTelemetry(null);
+    setCamSynthesisMode((prev) => {
+      if (isMrAe20DualWheelMachine(machineId)) return "mr_ae20_dualwheel_m16";
+      return prev === "mr_ae20_dualwheel_m16" ? "endface_m11" : prev;
+    });
     setErrorText(null);
     setStatusMessage(null);
     setG54X("0");
@@ -791,12 +817,15 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
   ]);
 
   const handleSynthesizeAndCertifyCam = useCallback(async () => {
+    const isDualWheel = isMrAe20DualWheelSynthesisMode(camSynthesisMode);
     const isFluting = isFlutingFromSolidSynthesisMode(camSynthesisMode);
     const isBallNose = isBallNoseSynthesisMode(camSynthesisMode);
     const isHelical =
       camSynthesisMode === "helical_od_gash" ||
       camSynthesisMode === "complete_regrind";
-    if (isFluting) {
+    if (isDualWheel) {
+      if (!onSynthesizeMrAe20DualWheelCam && !onSynthesizeCam) return;
+    } else if (isFluting) {
       if (!onSynthesizeFlutingFromSolidCam && !onSynthesizeCam) return;
     } else if (isBallNose) {
       if (!onSynthesizeBallNoseCam && !onSynthesizeCam) return;
@@ -849,6 +878,19 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
           : baseTargets.target_land_width_mm,
     };
 
+    const dualWheelTech = isDualWheel
+      ? normalizeMrAe20DualWheelInputs({
+          stickoutOffsetRaw: stickoutOffsetInput,
+          actualC0Raw: actualC0Input,
+          wheel1WearRaw: wheel1WearInput,
+          wheel2WearRaw: wheel2WearInput,
+          wheel2WidthRaw: wheel2WidthInput,
+          roughPassesRaw: roughPassesInput,
+          finishPassesRaw: finishPassesInput,
+          cutFeedRaw: cutFeedInput,
+          helixAngleRaw: helixAngleInput,
+        })
+      : null;
     const fluteTech = isFluting
       ? normalizeFlutingFromSolidInputs({
           cycleModeRaw: camSynthesisMode,
@@ -889,6 +931,7 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
         })
       : null;
     const tech =
+      dualWheelTech ??
       fluteTech ??
       ballTech ??
       helTech ??
@@ -899,19 +942,33 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
       });
 
     const reqPayload: GrinderCamSynthesizeRequestDTO = {
-      program_name: isFluting
-        ? `m15_${camSynthesisMode}_${machineId}_${selectedToolRecipeId || "endmill"}.nc`
-        : isBallNose
-          ? `m14_${camSynthesisMode}_${machineId}_${selectedToolRecipeId || "endmill"}.nc`
-          : isHelical
-            ? `m13_${camSynthesisMode}_${machineId}_${selectedToolRecipeId || "endmill"}.nc`
-            : `m11_${machineId}_${selectedToolRecipeId || "endmill"}.nc`,
+      program_name: isDualWheel
+        ? `m16_dualwheel_${machineId}_${selectedToolRecipeId || "endmill"}.nc`
+        : isFluting
+          ? `m15_${camSynthesisMode}_${machineId}_${selectedToolRecipeId || "endmill"}.nc`
+          : isBallNose
+            ? `m14_${camSynthesisMode}_${machineId}_${selectedToolRecipeId || "endmill"}.nc`
+            : isHelical
+              ? `m13_${camSynthesisMode}_${machineId}_${selectedToolRecipeId || "endmill"}.nc`
+              : `m11_${machineId}_${selectedToolRecipeId || "endmill"}.nc`,
       tool_recipe_id: selectedToolRecipeId || "10mm_4flute_standard",
       flute_c_angles_deg:
         parsedFluteAngles.angles.length > 0 ? parsedFluteAngles.angles : null,
       c0_datum_deg: parseFiniteOrZero(c0DatumInput),
       wheel_recipe_id: selectedWheelRecipeId || null,
-      ...(fluteTech
+      ...(dualWheelTech
+        ? {
+            helix_angle_deg:
+              typeof dualWheelTech.helix_angle_deg === "number"
+                ? dualWheelTech.helix_angle_deg
+                : null,
+            stickout_offset_mm: dualWheelTech.stickout_offset_mm,
+            actual_c0_deg: dualWheelTech.actual_c0_deg,
+            wheel1_wear_mm: dualWheelTech.wheel1_wear_mm,
+            wheel2_wear_mm: dualWheelTech.wheel2_wear_mm,
+            wheel2_width_mm: dualWheelTech.wheel2_width_mm,
+          }
+        : fluteTech
         ? {
             helix_angle_deg:
               typeof fluteTech.helix_angle_deg === "number"
@@ -979,13 +1036,15 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
     setErrorText(null);
     setStatusMessage(null);
     const resp =
-      isFluting && onSynthesizeFlutingFromSolidCam
-        ? await onSynthesizeFlutingFromSolidCam(reqPayload)
-        : isBallNose && onSynthesizeBallNoseCam
-          ? await onSynthesizeBallNoseCam(reqPayload)
-          : isHelical && onSynthesizeHelicalCam
-            ? await onSynthesizeHelicalCam(reqPayload)
-            : await onSynthesizeCam!(reqPayload);
+      isDualWheel && onSynthesizeMrAe20DualWheelCam
+        ? await onSynthesizeMrAe20DualWheelCam(reqPayload)
+        : isFluting && onSynthesizeFlutingFromSolidCam
+          ? await onSynthesizeFlutingFromSolidCam(reqPayload)
+          : isBallNose && onSynthesizeBallNoseCam
+            ? await onSynthesizeBallNoseCam(reqPayload)
+            : isHelical && onSynthesizeHelicalCam
+              ? await onSynthesizeHelicalCam(reqPayload)
+              : await onSynthesizeCam!(reqPayload);
     if (!resp) return;
     setLatestSmc600Pkg({
       verdict: resp.verdict,
@@ -995,6 +1054,14 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
       verdict: resp.verdict,
       pvt: resp.pvt_package ?? null,
     });
+    setLatestDualWheelTelemetry(
+      resp.probing_summary || resp.dualwheel_summary
+        ? {
+            probing: resp.probing_summary ?? null,
+            dualwheel: resp.dualwheel_summary ?? null,
+          }
+        : null,
+    );
 
     setProgramName(resp.program_name);
     setGcodeText(resp.gcode_text);
@@ -1010,6 +1077,7 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
       `[${resp.verdict}] Synthesized ${resp.program_name} · ${resp.smc606_plan.controller_family} (${resp.smc606_plan.total_segments} segs, ${resp.smc606_plan.total_cycle_time_s.toFixed(1)}s)`,
     );
   }, [
+    actualC0Input,
     c0DatumInput,
     camSynthesisMode,
     chamferAngleInput,
@@ -1025,15 +1093,20 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
     onSynthesizeCam,
     onSynthesizeFlutingFromSolidCam,
     onSynthesizeHelicalCam,
+    onSynthesizeMrAe20DualWheelCam,
     parsedFluteAngles,
     radialRakeInput,
     reliefWheelRecipeId,
     roughPassesInput,
     selectedToolRecipeId,
     selectedWheelRecipeId,
+    stickoutOffsetInput,
     targetLandInput,
     targetPrimaryInput,
     targetSecondaryInput,
+    wheel1WearInput,
+    wheel2WearInput,
+    wheel2WidthInput,
     wsTools,
   ]);
 
@@ -1760,8 +1833,156 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
                       <option value="complete_tool_multiwheel">
                         5-Axis Complete Tool from Solid: Multi-Wheel T1/T2 M6 (M15 · XYZ+B+C PVT)
                       </option>
+                      <option value="mr_ae20_dualwheel_m16">
+                        MR-AE20 Real Dual-Wheel: 2-Station Probe + Gash → Sec → Prim (M16 · SMC604-BAS)
+                      </option>
                     </select>
                   </label>
+
+                  {isMrAe20DualWheelSynthesisMode(camSynthesisMode) && (
+                    <div
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 5,
+                        padding: "5px 6px",
+                        borderRadius: 5,
+                        background: "rgba(15, 23, 42, 0.72)",
+                        border: "1px solid #0284c7",
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "grid",
+                          gridTemplateColumns: "1fr 1fr",
+                          gap: 6,
+                        }}
+                      >
+                        <label
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 2,
+                            fontSize: 10,
+                            color: "#94a3b8",
+                          }}
+                        >
+                          <span>ΔX Stickout (-1.5..+1.5 mm)</span>
+                          <input
+                            type="number"
+                            step="0.05"
+                            min="-1.5"
+                            max="1.5"
+                            aria-label="Mounting Stickout Offset mm"
+                            value={stickoutOffsetInput}
+                            disabled={busy || certifying || synthesizing}
+                            onChange={(e) =>
+                              setStickoutOffsetInput(e.target.value)
+                            }
+                            style={COMPACT_INPUT_STYLE}
+                          />
+                        </label>
+                        <label
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 2,
+                            fontSize: 10,
+                            color: "#94a3b8",
+                          }}
+                        >
+                          <span>Random C0 (°)</span>
+                          <input
+                            type="number"
+                            step="1"
+                            min="-360"
+                            max="360"
+                            aria-label="Random Initial C0 deg"
+                            value={actualC0Input}
+                            disabled={busy || certifying || synthesizing}
+                            onChange={(e) => setActualC0Input(e.target.value)}
+                            style={COMPACT_INPUT_STYLE}
+                          />
+                        </label>
+                      </div>
+                      <div
+                        style={{
+                          display: "grid",
+                          gridTemplateColumns: "1fr 1fr 1fr",
+                          gap: 6,
+                        }}
+                      >
+                        <label
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 2,
+                            fontSize: 10,
+                            color: "#94a3b8",
+                          }}
+                        >
+                          <span>Wheel #1 Wear (mm)</span>
+                          <input
+                            type="number"
+                            step="0.05"
+                            min="0"
+                            max="12"
+                            aria-label="Wheel 1 Wear mm"
+                            value={wheel1WearInput}
+                            disabled={busy || certifying || synthesizing}
+                            onChange={(e) => setWheel1WearInput(e.target.value)}
+                            style={COMPACT_INPUT_STYLE}
+                          />
+                        </label>
+                        <label
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 2,
+                            fontSize: 10,
+                            color: "#94a3b8",
+                          }}
+                        >
+                          <span>Wheel #2 Wear (mm)</span>
+                          <input
+                            type="number"
+                            step="0.05"
+                            min="0"
+                            max="12"
+                            aria-label="Wheel 2 Wear mm"
+                            value={wheel2WearInput}
+                            disabled={busy || certifying || synthesizing}
+                            onChange={(e) => setWheel2WearInput(e.target.value)}
+                            style={COMPACT_INPUT_STYLE}
+                          />
+                        </label>
+                        <label
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 2,
+                            fontSize: 10,
+                            color: "#94a3b8",
+                          }}
+                        >
+                          <span>W2 Width (mm)</span>
+                          <input
+                            type="number"
+                            step="0.5"
+                            min="3.5"
+                            max="25"
+                            aria-label="Wheel 2 Width mm"
+                            value={wheel2WidthInput}
+                            disabled={busy || certifying || synthesizing}
+                            onChange={(e) =>
+                              setWheel2WidthInput(e.target.value)
+                            }
+                            style={COMPACT_INPUT_STYLE}
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  )}
 
                   {isFlutingFromSolidSynthesisMode(camSynthesisMode) && (
                     <div
@@ -2101,6 +2322,57 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
                       ? "Synthesizing Multi-Pass CAM & SMC604/606..."
                       : "Synthesize & Certify CAM (PASS)"}
                   </button>
+
+                  {latestDualWheelTelemetry &&
+                    (latestDualWheelTelemetry.probing ||
+                      latestDualWheelTelemetry.dualwheel) && (
+                      <div
+                        style={{
+                          padding: "5px 7px",
+                          borderRadius: 5,
+                          background: "rgba(6, 78, 59, 0.48)",
+                          border: "1px solid #10b981",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 3,
+                          fontSize: 9.5,
+                          fontFamily:
+                            "ui-monospace, SFMono-Regular, Menlo, monospace",
+                          color: "#d1fae5",
+                        }}
+                      >
+                        {latestDualWheelTelemetry.probing && (() => {
+                          const pView = formatMrAe20ProbingSummary(
+                            latestDualWheelTelemetry.probing,
+                          );
+                          return (
+                            <>
+                              <strong style={{ color: "#6ee7b7" }}>
+                                {pView.accuracyBadge}
+                              </strong>
+                              <div>{pView.latchedX0Label}</div>
+                              <div>{pView.recoveredFlutesLabel}</div>
+                            </>
+                          );
+                        })()}
+                        {latestDualWheelTelemetry.dualwheel && (() => {
+                          const dView = formatMrAe20DualWheelMetrics(
+                            latestDualWheelTelemetry.dualwheel,
+                          );
+                          return (
+                            <>
+                              <div style={{ color: "#a5f3fc" }}>
+                                {dView.gashLabel}
+                              </div>
+                              <div>{dView.secondaryPrimaryZLabel}</div>
+                              <div style={{ color: "#94a3b8" }}>
+                                {dView.wheelRadiiLabel}
+                              </div>
+                            </>
+                          );
+                        })()}
+                      </div>
+                    )}
 
                   {latestSmc600Pkg?.pkg &&
                     isSmc600PackageReadyForExport(

@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet("M0", "M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9", "M10", "M11", "M12", "M13", "M14", "M15", "All")]
+    [ValidateSet("M0", "M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9", "M10", "M11", "M12", "M13", "M14", "M15", "M16", "All")]
     [string]$Milestone = "M0",
     [string]$StudioRoot = "",
     [switch]$CheckGitCleanOutsideStudio
@@ -1070,6 +1070,61 @@ function Test-GateM15 {
     }
 }
 
+function Test-GateM16 {
+    Write-Host "`n=== Gate Check: M16 (Real MR-AE20 Dual-Wheel Y-Spindle Digital Twin, 2-Station Probing X0+C0, Gash->Sec->Prim CAM & SMC604-BAS) ===" -ForegroundColor Cyan
+    $required = @(
+        "docs\plans\M16-REAL-MR-AE20-DUALWHEEL-PROBING-AND-ENDFACE-CAM-PLAN.md",
+        "machines\mr_ae20_dualwheel_grinder\machine.json",
+        "machines\mr_ae20_dualwheel_grinder\sample_cycle.json",
+        "backend\src\machine_sim\cam\mr_ae20_probing.py",
+        "backend\src\machine_sim\cam\mr_ae20_dualwheel_synthesizer.py",
+        "backend\src\machine_sim\cam\smc600_basic_post.py",
+        "backend\src\machine_sim\cam\smc600_bench_sil.py",
+        "backend\tests\test_m16_real_mr_ae20_dualwheel_probing_and_cam.py",
+        "frontend\tests\m16MrAe20DualWheelUx.test.ts"
+    )
+    $allPresent = $true
+    foreach ($f in $required) {
+        if ($null -eq (Assert-NonEmptyFile -RelativePath $f)) { $allPresent = $false }
+    }
+
+    $studioGitDir = Join-Path $StudioRoot ".git"
+    if (Test-Path -LiteralPath $studioGitDir -PathType Container) {
+        $gitCmd = Get-Command "git" -ErrorAction SilentlyContinue
+        if ($null -ne $gitCmd) {
+            $tagCommit = (& git -C $StudioRoot rev-parse -q --verify "refs/tags/v1.1.0-hardened^{commit}" 2>$null)
+            if ($LASTEXITCODE -eq 0 -and (-not [string]::IsNullOrWhiteSpace([string]$tagCommit))) {
+                $shortHash = ([string]$tagCommit).Trim().Substring(0, 7)
+                if ($shortHash -eq "4534a66") {
+                    Add-Pass "Git baseline tag 'v1.1.0-hardened' intact at 4534a66"
+                } else {
+                    Add-Fail "Git baseline tag 'v1.1.0-hardened' drifted from 4534a66 to $shortHash"
+                }
+                $frozenDiff = @(& git -C $StudioRoot diff --name-only "v1.1.0-hardened" -- "docs/contracts" "backend/src/machine_sim/core" "machines/mr_ae20_4axis_grinder/machine.json" 2>$null)
+                $nonEmptyDiff = @($frozenDiff | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+                if ($nonEmptyDiff.Count -eq 0) {
+                    Add-Pass "Frozen v1.1 contracts, core/*.py, and mr_ae20_4axis_grinder/machine.json 100% unmodified since v1.1.0-hardened"
+                } else {
+                    Add-Fail "Frozen v1.1 contracts, core/*.py, or mr_ae20_4axis_grinder/machine.json modified: $($nonEmptyDiff[0])"
+                }
+            } else {
+                Add-Fail "Git baseline tag 'v1.1.0-hardened' missing inside machine_sim_studio/.git"
+            }
+        }
+    }
+
+    if ($Milestone -eq "M16" -and $CheckGitCleanOutsideStudio) {
+        Test-GitBoundaryClean
+    } else {
+        Test-OutsideStudioWorkspaceClean
+    }
+
+    if ($allPresent) {
+        Invoke-BackendPytest -TestSelector "tests" -Label "M16 Real MR-AE20 Dual-Wheel Twin, 2-Station Probing, Gash->Sec->Prim CAM & SMC604-BAS SIL"
+        Invoke-FrontendBuild
+    }
+}
+
 switch ($Milestone) {
     "M0" { Test-GateM0 }
     "M1" { Test-GateM1 }
@@ -1087,6 +1142,7 @@ switch ($Milestone) {
     "M13" { Test-GateM13 }
     "M14" { Test-GateM14 }
     "M15" { Test-GateM15 }
+    "M16" { Test-GateM16 }
     "All" {
         Test-GateM0
         Test-GateM1
@@ -1104,6 +1160,7 @@ switch ($Milestone) {
         Test-GateM13
         Test-GateM14
         Test-GateM15
+        Test-GateM16
     }
 }
 

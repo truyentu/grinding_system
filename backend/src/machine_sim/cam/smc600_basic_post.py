@@ -99,6 +99,25 @@ _AXIS_SECOND_ARG_CALLS = frozenset(
     }
 )
 
+_CHANNEL_LATCH_SYMS = frozenset(
+    {
+        "smcltcsetmode",
+        "smcltcsetsource",
+        "smcltcreset",
+        "smcltcgetnumber",
+        "smcltcgetvalueunit",
+    }
+)
+_LEGACY_LATCH_SYMS = frozenset(
+    {
+        "smcsetltcmode",
+        "smcsetlatchmode",
+        "smcresetlatchflag",
+        "smcgetlatchflag",
+        "smcgetlatchvalueunit",
+    }
+)
+
 # Exact LTSMC BASIC argument counts (CardNo is implicit in controller-side BASIC)
 _BASIC_SMC_EXPECTED_ARITY: Dict[str, int] = {
     "smccheckdone": 1,
@@ -295,6 +314,10 @@ class Smc600HmiStepPayload(BaseModel):
     spindle_on: bool
     is_rapid: bool
     arm_probe_in20: bool
+    arm_probe_in21: bool = False
+    probe_axis_index: Optional[int] = None
+    probe_channel: Optional[int] = None
+    probe_input_no: Optional[int] = None
     expected_duration_s: float
 
 
@@ -796,6 +819,8 @@ def verify_smc600_basic_source(
     verified_syms: Set[str] = set()
     unresolved_syms: Set[str] = set()
     forbidden_violations: List[str] = []
+    seen_channel_latch: Set[str] = set()
+    seen_legacy_latch: Set[str] = set()
 
     active_masked_joined = "\n".join(m for _, _, m in masked_lines)
 
@@ -807,6 +832,10 @@ def verify_smc600_basic_source(
                 forbidden_violations.append(
                     f"Line {line_no}: Forbidden API {_FORBIDDEN_SMC_NORMALIZED[norm]}"
                 )
+            if norm in _CHANNEL_LATCH_SYMS:
+                seen_channel_latch.add(ident)
+            if norm in _LEGACY_LATCH_SYMS:
+                seen_legacy_latch.add(ident)
             if norm in idx.normalized_smc_map:
                 verified_syms.add(ident)
             else:
@@ -825,6 +854,13 @@ def verify_smc600_basic_source(
             forbidden_violations.append(
                 f"Line {line_no}: Legacy modbus_reg(1) command-clear race pattern is forbidden; use REG200/REG201 sequence/ack."
             )
+
+    if seen_channel_latch and seen_legacy_latch:
+        forbidden_violations.append(
+            "Mixed latch API families ("
+            f"channel={sorted(seen_channel_latch)} vs legacy={sorted(seen_legacy_latch)}"
+            ") in a single BASIC program are forbidden."
+        )
 
     if _LOOKAHEAD_MODE1_RE.search(active_masked_joined) and _VECTOR_SPROFILE_RE.search(
         active_masked_joined
@@ -922,6 +958,48 @@ def compile_smc600_basic_package(
     max_axis_idx = 4 if family == "SMC606-BAS" else 3
     axis_array_len = max_axis_idx + 1
 
+    # Compile-time safety check on 5-step rotary flute probe (Station 2 LTC1 / IN21):
+    # (3) Stationary XYZ while rotating C -> (4) MANDATORY +Z lift clear -> (5) -X retract!
+    for seg_i, seg_chk in enumerate(plan.segments):
+        is_rot_latch = bool(seg_chk.arm_probe) and (
+            seg_chk.phase == "probe_search_ltc1"
+            or getattr(seg_chk, "latch_mode", "none") == "single_shot_in21"
+        )
+        if not is_rot_latch:
+            continue
+        dx_c = float(seg_chk.delta_axes.get("X", 0.0))
+        dy_c = float(seg_chk.delta_axes.get("Y", 0.0))
+        dz_c = float(seg_chk.delta_axes.get("Z", 0.0))
+        dc_c = float(seg_chk.delta_axes.get("C", 0.0))
+        if (
+            abs(dx_c) > 1e-6
+            or abs(dy_c) > 1e-6
+            or abs(dz_c) > 1e-6
+            or abs(dc_c) <= 1e-6
+        ):
+            raise ValueError(
+                "UNSAFE_ROTARY_PROBE_NONSTATIONARY_XYZ: rotary flute probe "
+                "must hold X, Y, Z stationary while rotating C."
+            )
+        lifted_z_clear = False
+        for tail_seg in plan.segments[seg_i + 1 :]:
+            t_dx = float(tail_seg.delta_axes.get("X", 0.0))
+            t_dy = float(tail_seg.delta_axes.get("Y", 0.0))
+            t_dz = float(tail_seg.delta_axes.get("Z", 0.0))
+            if t_dz > 0.5 and abs(t_dx) <= 1e-3 and abs(t_dy) <= 1e-3:
+                lifted_z_clear = True
+                break
+            if t_dx < -0.05 or abs(t_dy) > 0.05:
+                raise ValueError(
+                    "UNSAFE_ROTARY_PROBE_RETRACT_BEFORE_Z_LIFT: mandatory +Z lift "
+                    "clear of helical flute gullet required before -X retract."
+                )
+        if not lifted_z_clear:
+            raise ValueError(
+                "UNSAFE_ROTARY_PROBE_RETRACT_BEFORE_Z_LIFT: missing +Z lift "
+                "clear after rotary flute probe."
+            )
+
     hmi_steps: List[Smc600HmiStepPayload] = []
     for seg in plan.segments:
         dx = round(float(seg.delta_axes.get("X", 0.0)), 6)
@@ -947,6 +1025,15 @@ def compile_smc600_basic_package(
         tdec_val = round(max(0.005, min(60.0, float(seg.tdec_s))), 6)
         timeout_val = round(min(3600.0, max(5.0, float(seg.segment_time_s) * 4.0 + 5.0)), 3)
 
+        seg_latch = getattr(seg, "latch_mode", "none")
+        is_in21 = bool(seg.arm_probe) and (
+            seg.phase == "probe_search_ltc1" or seg_latch == "single_shot_in21"
+        )
+        is_in20 = bool(seg.arm_probe) and (not is_in21)
+        p_axis = 3 if is_in21 else (0 if is_in20 else None)
+        p_chan = 1 if is_in21 else (0 if is_in20 else None)
+        p_in = 21 if is_in21 else (20 if is_in20 else None)
+
         hmi_steps.append(
             Smc600HmiStepPayload(
                 step_index=len(hmi_steps),
@@ -966,7 +1053,11 @@ def compile_smc600_basic_package(
                 ieee36_timeout_s=timeout_val,
                 spindle_on=bool(seg.spindle_on),
                 is_rapid=bool(seg.is_rapid),
-                arm_probe_in20=bool(seg.arm_probe),
+                arm_probe_in20=is_in20,
+                arm_probe_in21=is_in21,
+                probe_axis_index=p_axis,
+                probe_channel=p_chan,
+                probe_input_no=p_in,
                 expected_duration_s=round(float(seg.segment_time_s), 6),
             )
         )
@@ -1001,9 +1092,68 @@ def compile_smc600_basic_package(
         )
     ]
     n_steps = max(1, len(active_steps))
+    has_dual_station = any(s.arm_probe_in21 for s in active_steps)
+
+    # Identify dynamic runtime datum reconciliation steps & rotary pocket immersion steps
+    seg_list = list(plan.segments)
+    seg_pos_by_idx = {seg.segment_index: pos for pos, seg in enumerate(seg_list)}
+    step_apply_datum: List[int] = [0] * len(active_steps)
+    step_pocket_plunge: List[int] = [0] * len(active_steps)
+    step_nom_latch: List[float] = [0.0] * len(active_steps)
+    saw_x_probe = False
+    applied_x_datum = False
+    saw_c_probe = False
+    applied_c_datum = False
+
+    for idx_s, st in enumerate(active_steps):
+        if st.arm_probe_in20:
+            saw_x_probe = True
+            applied_x_datum = False
+            nom_dx = float(st.ieee20_dx_mm)
+            s_pos = seg_pos_by_idx.get(st.segment_index)
+            if s_pos is not None and s_pos + 1 < len(seg_list):
+                cur_seg = seg_list[s_pos]
+                nxt_seg = seg_list[s_pos + 1]
+                cand_dx = float(nxt_seg.start_axes.get("X", cur_seg.target_axes.get("X", 0.0))) - float(
+                    cur_seg.start_axes.get("X", 0.0)
+                )
+                if abs(cand_dx) > 1e-8 and abs(cand_dx) <= abs(nom_dx) + 1e-6:
+                    nom_dx = round(cand_dx, 6)
+            step_nom_latch[idx_s] = nom_dx
+            continue
+        if st.arm_probe_in21:
+            saw_c_probe = True
+            applied_c_datum = False
+            if idx_s >= 1 and active_steps[idx_s - 1].ieee24_dz_mm < -0.5:
+                step_pocket_plunge[idx_s - 1] = 1
+            nom_dc = float(st.ieee26_dc_deg)
+            s_pos = seg_pos_by_idx.get(st.segment_index)
+            if s_pos is not None and s_pos + 1 < len(seg_list):
+                cur_seg = seg_list[s_pos]
+                nxt_seg = seg_list[s_pos + 1]
+                cand_dc = float(nxt_seg.start_axes.get("C", cur_seg.target_axes.get("C", 0.0))) - float(
+                    cur_seg.start_axes.get("C", 0.0)
+                )
+                if abs(cand_dc) > 1e-8 and abs(cand_dc) <= abs(nom_dc) + 1e-6:
+                    nom_dc = round(cand_dc, 6)
+            step_nom_latch[idx_s] = nom_dc
+            continue
+        if saw_x_probe and (not applied_x_datum) and abs(st.ieee20_dx_mm) > 1e-6:
+            step_apply_datum[idx_s] = 1
+            applied_x_datum = True
+        elif (
+            saw_c_probe
+            and (not applied_c_datum)
+            and st.motion_domain == "rotary_deg"
+            and abs(st.ieee26_dc_deg) > 1e-6
+        ):
+            step_apply_datum[idx_s] = 2
+            applied_c_datum = True
+        elif saw_x_probe and applied_x_datum and st.phase == "return_home" and abs(st.ieee20_dx_mm) > 1e-6:
+            step_apply_datum[idx_s] = 3
 
     bas_lines: List[str] = [
-        f"' {family} Stand-Alone Review Source generated by MachineSim Studio M12.1.",
+        f"' {family} Stand-Alone Review Source generated by MachineSim Studio M12.1/M16.3.",
         f"' Machine: {plan.machine_id} | Program: {plan.program_name}",
         f"' Certification Verdict: {certification_report.verdict} | NC SHA-256: {certification_report.nc_sha256[:16]}...",
         "' SAFETY NOTICE: ReviewOnly=1 disables execution. NOT firmware-compiled.",
@@ -1020,8 +1170,11 @@ def compile_smc600_basic_package(
         "Dim RequestSeq,LastSeq,JobState,AppResult,NativeResult,StopReason,AbortRc",
         "Dim AxisDone,GroupDone,AllDone,StartTick,NowTick",
         "Dim ProbeChannel,ProbeAxis,ProbeEdge,ProbeSource,LatchCount,LatchPos,StoppedPos",
+        "Dim PreSearchX,PreSearchC,NominalLatchX,NominalLatchC,LatchPosX,LatchPosC,StoppedPosX,StoppedPosC",
+        "Dim DatumOffsetX,DatumOffsetC,RotPocketImmersed,AdjDx,AdjDc",
         f"Dim StepKind({n_steps}),StepDx({n_steps}),StepDy({n_steps}),StepDz({n_steps})",
         f"Dim StepDc({n_steps}),StepFeed({n_steps}),StepTacc({n_steps}),StepTdec({n_steps}),StepTimeout({n_steps})",
+        f"Dim StepApplyDatum({n_steps}),StepPocketPlunge({n_steps}),StepNomLatch({n_steps})",
     ]
     if family == "SMC606-BAS":
         bas_lines.append(f"Dim StepDb({n_steps})")
@@ -1036,6 +1189,9 @@ def compile_smc600_basic_package(
             "ProbeAxis=0",
             "ProbeEdge=0",
             "ProbeSource=0",
+            "DatumOffsetX=0",
+            "DatumOffsetC=0",
+            "RotPocketImmersed=0",
             "JobState=0",
             "AppResult=0",
             "NativeResult=0",
@@ -1062,13 +1218,15 @@ def compile_smc600_basic_package(
             "    End",
             "EndIf",
             "",
-            "' Relative displacement recipe table (StepKind: 1=XYZ line, 2=C/B rotary index, 3=IN20+DSTP single-shot probe)",
+            "' Relative displacement recipe table (StepKind: 1=XYZ line, 2=C/B rotary index, 3=IN20 X-latch, 4=IN21 C-latch)",
             f"TotalSteps={len(active_steps)}",
         ]
     )
 
     for idx_s, st in enumerate(active_steps):
-        if st.arm_probe_in20:
+        if st.arm_probe_in21:
+            kind_code = 4
+        elif st.arm_probe_in20:
             kind_code = 3
         elif st.motion_domain == "rotary_deg":
             kind_code = 2
@@ -1086,6 +1244,9 @@ def compile_smc600_basic_package(
         bas_lines.append(f"StepTacc({idx_s})={_fmt_bas_num(st.ieee32_tacc_s)}")
         bas_lines.append(f"StepTdec({idx_s})={_fmt_bas_num(st.ieee34_tdec_s)}")
         bas_lines.append(f"StepTimeout({idx_s})={_fmt_bas_num(st.ieee36_timeout_s)}")
+        bas_lines.append(f"StepApplyDatum({idx_s})={step_apply_datum[idx_s]}")
+        bas_lines.append(f"StepPocketPlunge({idx_s})={step_pocket_plunge[idx_s]}")
+        bas_lines.append(f"StepNomLatch({idx_s})={_fmt_bas_num(step_nom_latch[idx_s])}")
 
     bas_lines.extend(
         [
@@ -1094,7 +1255,23 @@ def compile_smc600_basic_package(
             "modbus_reg(202)=JobState",
             "For StepIdx=0 To TotalSteps-1",
             "    If StepKind(StepIdx)=1 Then",
-            "        RelTarget(0)=StepDx(StepIdx)",
+            "        If StepPocketPlunge(StepIdx)=1 Then",
+            "            RotPocketImmersed=1",
+            "        ElseIf RotPocketImmersed=1 Then",
+            "            If StepDz(StepIdx)>0.5 And Abs(StepDx(StepIdx))<0.001 And Abs(StepDy(StepIdx))<0.001 Then",
+            "                RotPocketImmersed=0",
+            "            ElseIf StepDx(StepIdx)<-0.05 Or Abs(StepDy(StepIdx))>0.05 Then",
+            "                AppResult=1008",
+            "                Goto cycle_fail",
+            "            EndIf",
+            "        EndIf",
+            "        AdjDx=StepDx(StepIdx)",
+            "        If StepApplyDatum(StepIdx)=1 Then",
+            "            AdjDx=StepDx(StepIdx)+LatchPosX-StoppedPosX",
+            "        ElseIf StepApplyDatum(StepIdx)=3 Then",
+            "            AdjDx=StepDx(StepIdx)-DatumOffsetX",
+            "        EndIf",
+            "        RelTarget(0)=AdjDx",
             "        RelTarget(1)=StepDy(StepIdx)",
             "        RelTarget(2)=StepDz(StepIdx)",
             "        NativeResult=SMCSetVectorProfileUnit(Crd,0,StepFeed(StepIdx),StepTacc(StepIdx),StepTdec(StepIdx),0)",
@@ -1136,7 +1313,11 @@ def compile_smc600_basic_package(
             "            EndIf",
             "        Next Axis",
             "    ElseIf StepKind(StepIdx)=2 Then",
-            "        If Abs(StepDc(StepIdx))>0.000001 Then",
+            "        AdjDc=StepDc(StepIdx)",
+            "        If StepApplyDatum(StepIdx)=2 Then",
+            "            AdjDc=StepDc(StepIdx)+LatchPosC-StoppedPosC",
+            "        EndIf",
+            "        If Abs(AdjDc)>0.000001 Then",
             "            NativeResult=SMCSetProfileUnit(3,0,StepFeed(StepIdx),StepTacc(StepIdx),StepTdec(StepIdx),0)",
             "            If NativeResult<>0 Then",
             "                AppResult=1003",
@@ -1147,7 +1328,7 @@ def compile_smc600_basic_package(
             "                AppResult=1003",
             "                Goto cycle_fail",
             "            EndIf",
-            "            NativeResult=SMCPmoveUnit(3,StepDc(StepIdx),0)",
+            "            NativeResult=SMCPmoveUnit(3,AdjDc,0)",
             "            If NativeResult<>0 Then",
             "                AppResult=1003",
             "                Goto cycle_fail",
@@ -1213,27 +1394,35 @@ def compile_smc600_basic_package(
             ]
         )
 
-    # Single-shot IN20/LTC0 latch + DSTP input-stop branch (StepKind = 3)
-    bas_lines.append("    ElseIf StepKind(StepIdx)=3 Then")
+    # Station 1: Single-shot IN20/LTC0 X-axis latch + independent DSTP arm/disarm (StepKind = 3)
+    bas_lines.extend(
+        [
+            "    ElseIf StepKind(StepIdx)=3 Then",
+            "        ProbeChannel=0",
+            "        ProbeAxis=0",
+            "        PreSearchX=SMCGetPositionUnit(0)",
+            "        NominalLatchX=PreSearchX+StepNomLatch(StepIdx)",
+        ]
+    )
     if latch_family == "channel_20170308":
         bas_lines.extend(
             [
-                "        NativeResult=SMCLtcSetMode(ProbeChannel,0,ProbeEdge,0)",
+                "        NativeResult=SMCLtcSetMode(0,0,ProbeEdge,0)",
                 "        If NativeResult<>0 Then",
                 "            AppResult=1003",
                 "            Goto cycle_fail",
                 "        EndIf",
-                "        NativeResult=SMCLtcSetSource(ProbeChannel,ProbeAxis,ProbeSource)",
+                "        NativeResult=SMCLtcSetSource(0,0,ProbeSource)",
                 "        If NativeResult<>0 Then",
                 "            AppResult=1003",
                 "            Goto cycle_fail",
                 "        EndIf",
-                "        NativeResult=SMCLtcReset(ProbeChannel)",
+                "        NativeResult=SMCLtcReset(0)",
                 "        If NativeResult<>0 Then",
                 "            AppResult=1003",
                 "            Goto cycle_fail",
                 "        EndIf",
-                "        NativeResult=SMCLtcGetNumber(ProbeChannel,ProbeAxis,LatchCount)",
+                "        NativeResult=SMCLtcGetNumber(0,0,LatchCount)",
                 "        If NativeResult<>0 Or LatchCount<>0 Then",
                 "            AppResult=1006",
                 "            Goto cycle_fail",
@@ -1243,22 +1432,22 @@ def compile_smc600_basic_package(
     else:
         bas_lines.extend(
             [
-                "        NativeResult=SMCSetLtcMode(ProbeAxis,ProbeEdge,0,0)",
+                "        NativeResult=SMCSetLtcMode(0,ProbeEdge,0,0)",
                 "        If NativeResult<>0 Then",
                 "            AppResult=1003",
                 "            Goto cycle_fail",
                 "        EndIf",
-                "        NativeResult=SMCSetLatchMode(ProbeAxis,0,ProbeSource,0)",
+                "        NativeResult=SMCSetLatchMode(0,0,ProbeSource,0)",
                 "        If NativeResult<>0 Then",
                 "            AppResult=1003",
                 "            Goto cycle_fail",
                 "        EndIf",
-                "        NativeResult=SMCResetLatchFlag(ProbeAxis)",
+                "        NativeResult=SMCResetLatchFlag(0)",
                 "        If NativeResult<>0 Then",
                 "            AppResult=1003",
                 "            Goto cycle_fail",
                 "        EndIf",
-                "        LatchCount=SMCGetLatchFlag(ProbeAxis)",
+                "        LatchCount=SMCGetLatchFlag(0)",
                 "        If LatchCount<>0 Then",
                 "            AppResult=1006",
                 "            Goto cycle_fail",
@@ -1268,33 +1457,33 @@ def compile_smc600_basic_package(
 
     bas_lines.extend(
         [
-            "        NativeResult=SMCSetAxisIOMap(ProbeAxis,4,6,20,0)",
+            "        NativeResult=SMCSetAxisIOMap(0,4,6,20,0)",
             "        If NativeResult<>0 Then",
             "            AppResult=1003",
             "            Goto cycle_fail",
             "        EndIf",
-            "        NativeResult=SMCSetIoDstpMode(ProbeAxis,1,0)",
+            "        NativeResult=SMCSetIoDstpMode(0,1,0)",
             "        If NativeResult<>0 Then",
             "            AppResult=1003",
             "            Goto cycle_fail",
             "        EndIf",
-            "        NativeResult=SMCSetProfileUnit(ProbeAxis,0,StepFeed(StepIdx),StepTacc(StepIdx),StepTdec(StepIdx),0)",
+            "        NativeResult=SMCSetProfileUnit(0,0,StepFeed(StepIdx),StepTacc(StepIdx),StepTdec(StepIdx),0)",
             "        If NativeResult<>0 Then",
             "            AppResult=1003",
             "            Goto cycle_fail",
             "        EndIf",
-            "        NativeResult=SMCSetDecStopTime(ProbeAxis,StepTdec(StepIdx))",
+            "        NativeResult=SMCSetDecStopTime(0,StepTdec(StepIdx))",
             "        If NativeResult<>0 Then",
             "            AppResult=1003",
             "            Goto cycle_fail",
             "        EndIf",
-            "        NativeResult=SMCPmoveUnit(ProbeAxis,StepDx(StepIdx),0)",
+            "        NativeResult=SMCPmoveUnit(0,StepDx(StepIdx),0)",
             "        If NativeResult<>0 Then",
             "            AppResult=1003",
             "            Goto cycle_fail",
             "        EndIf",
             "        StartTick=ticks",
-            "        AxisDone=SMCCheckDone(ProbeAxis)",
+            "        AxisDone=SMCCheckDone(0)",
             "        While AxisDone=0",
             "            NowTick=ticks",
             "            If NowTick<StartTick Or NowTick-StartTick>StepTimeout(StepIdx)*1000 Then",
@@ -1302,9 +1491,9 @@ def compile_smc600_basic_package(
             "                Goto cycle_fail",
             "            EndIf",
             "            Delay(5)",
-            "            AxisDone=SMCCheckDone(ProbeAxis)",
+            "            AxisDone=SMCCheckDone(0)",
             "        Wend",
-            "        NativeResult=SMCSetIoDstpMode(ProbeAxis,0,0)",
+            "        NativeResult=SMCSetIoDstpMode(0,0,0)",
             "        If NativeResult<>0 Then",
             "            AppResult=1003",
             "            Goto cycle_fail",
@@ -1315,12 +1504,12 @@ def compile_smc600_basic_package(
     if latch_family == "channel_20170308":
         bas_lines.extend(
             [
-                "        NativeResult=SMCLtcGetNumber(ProbeChannel,ProbeAxis,LatchCount)",
+                "        NativeResult=SMCLtcGetNumber(0,0,LatchCount)",
                 "        If NativeResult<>0 Or LatchCount<>1 Then",
                 "            AppResult=1006",
                 "            Goto cycle_fail",
                 "        EndIf",
-                "        NativeResult=SMCLtcGetValueUnit(ProbeChannel,ProbeAxis,LatchPos)",
+                "        NativeResult=SMCLtcGetValueUnit(0,0,LatchPos)",
                 "        If NativeResult<>0 Then",
                 "            AppResult=1006",
                 "            Goto cycle_fail",
@@ -1330,23 +1519,184 @@ def compile_smc600_basic_package(
     else:
         bas_lines.extend(
             [
-                "        LatchCount=SMCGetLatchFlag(ProbeAxis)",
+                "        LatchCount=SMCGetLatchFlag(0)",
                 "        If LatchCount<>1 Then",
                 "            AppResult=1006",
                 "            Goto cycle_fail",
                 "        EndIf",
-                "        LatchPos=SMCGetLatchValueUnit(ProbeAxis)",
+                "        LatchPos=SMCGetLatchValueUnit(0)",
             ]
         )
 
     bas_lines.extend(
         [
-            "        StoppedPos=SMCGetPositionUnit(ProbeAxis)",
-            "        NativeResult=SMCGetStopReason(ProbeAxis,StopReason)",
+            "        StoppedPos=SMCGetPositionUnit(0)",
+            "        LatchPosX=LatchPos",
+            "        StoppedPosX=StoppedPos",
+            "        DatumOffsetX=LatchPosX-NominalLatchX",
+            "        If Abs(StoppedPosX-LatchPosX)>1.5 Then",
+            "            AppResult=1006",
+            "            Goto cycle_fail",
+            "        EndIf",
+            "        NativeResult=SMCGetStopReason(0,StopReason)",
             "        If NativeResult<>0 Then",
             "            AppResult=1006",
             "            Goto cycle_fail",
             "        EndIf",
+        ]
+    )
+
+    # Station 2: Single-shot IN21/LTC1 C-axis rotary flute latch + independent DSTP arm/disarm (StepKind = 4)
+    if has_dual_station:
+        bas_lines.extend(
+            [
+                "    ElseIf StepKind(StepIdx)=4 Then",
+                "        ProbeChannel=1",
+                "        ProbeAxis=3",
+                "        PreSearchC=SMCGetPositionUnit(3)",
+                "        NominalLatchC=PreSearchC+StepNomLatch(StepIdx)",
+            ]
+        )
+        if latch_family == "channel_20170308":
+            bas_lines.extend(
+                [
+                    "        NativeResult=SMCLtcSetMode(1,0,ProbeEdge,0)",
+                    "        If NativeResult<>0 Then",
+                    "            AppResult=1003",
+                    "            Goto cycle_fail",
+                    "        EndIf",
+                    "        NativeResult=SMCLtcSetSource(1,3,ProbeSource)",
+                    "        If NativeResult<>0 Then",
+                    "            AppResult=1003",
+                    "            Goto cycle_fail",
+                    "        EndIf",
+                    "        NativeResult=SMCLtcReset(1)",
+                    "        If NativeResult<>0 Then",
+                    "            AppResult=1003",
+                    "            Goto cycle_fail",
+                    "        EndIf",
+                    "        NativeResult=SMCLtcGetNumber(1,3,LatchCount)",
+                    "        If NativeResult<>0 Or LatchCount<>0 Then",
+                    "            AppResult=1006",
+                    "            Goto cycle_fail",
+                    "        EndIf",
+                ]
+            )
+        else:
+            bas_lines.extend(
+                [
+                    "        NativeResult=SMCSetLtcMode(3,ProbeEdge,0,0)",
+                    "        If NativeResult<>0 Then",
+                    "            AppResult=1003",
+                    "            Goto cycle_fail",
+                    "        EndIf",
+                    "        NativeResult=SMCSetLatchMode(3,0,ProbeSource,0)",
+                    "        If NativeResult<>0 Then",
+                    "            AppResult=1003",
+                    "            Goto cycle_fail",
+                    "        EndIf",
+                    "        NativeResult=SMCResetLatchFlag(3)",
+                    "        If NativeResult<>0 Then",
+                    "            AppResult=1003",
+                    "            Goto cycle_fail",
+                    "        EndIf",
+                    "        LatchCount=SMCGetLatchFlag(3)",
+                    "        If LatchCount<>0 Then",
+                    "            AppResult=1006",
+                    "            Goto cycle_fail",
+                    "        EndIf",
+                ]
+            )
+
+        bas_lines.extend(
+            [
+                "        NativeResult=SMCSetAxisIOMap(3,4,6,21,0)",
+                "        If NativeResult<>0 Then",
+                "            AppResult=1003",
+                "            Goto cycle_fail",
+                "        EndIf",
+                "        NativeResult=SMCSetIoDstpMode(3,1,0)",
+                "        If NativeResult<>0 Then",
+                "            AppResult=1003",
+                "            Goto cycle_fail",
+                "        EndIf",
+                "        NativeResult=SMCSetProfileUnit(3,0,StepFeed(StepIdx),StepTacc(StepIdx),StepTdec(StepIdx),0)",
+                "        If NativeResult<>0 Then",
+                "            AppResult=1003",
+                "            Goto cycle_fail",
+                "        EndIf",
+                "        NativeResult=SMCSetDecStopTime(3,StepTdec(StepIdx))",
+                "        If NativeResult<>0 Then",
+                "            AppResult=1003",
+                "            Goto cycle_fail",
+                "        EndIf",
+                "        NativeResult=SMCPmoveUnit(3,StepDc(StepIdx),0)",
+                "        If NativeResult<>0 Then",
+                "            AppResult=1003",
+                "            Goto cycle_fail",
+                "        EndIf",
+                "        StartTick=ticks",
+                "        AxisDone=SMCCheckDone(3)",
+                "        While AxisDone=0",
+                "            NowTick=ticks",
+                "            If NowTick<StartTick Or NowTick-StartTick>StepTimeout(StepIdx)*1000 Then",
+                "                AppResult=1005",
+                "                Goto cycle_fail",
+                "            EndIf",
+                "            Delay(5)",
+                "            AxisDone=SMCCheckDone(3)",
+                "        Wend",
+                "        NativeResult=SMCSetIoDstpMode(3,0,0)",
+                "        If NativeResult<>0 Then",
+                "            AppResult=1003",
+                "            Goto cycle_fail",
+                "        EndIf",
+            ]
+        )
+
+        if latch_family == "channel_20170308":
+            bas_lines.extend(
+                [
+                    "        NativeResult=SMCLtcGetNumber(1,3,LatchCount)",
+                    "        If NativeResult<>0 Or LatchCount<>1 Then",
+                    "            AppResult=1006",
+                    "            Goto cycle_fail",
+                    "        EndIf",
+                    "        NativeResult=SMCLtcGetValueUnit(1,3,LatchPos)",
+                    "        If NativeResult<>0 Then",
+                    "            AppResult=1006",
+                    "            Goto cycle_fail",
+                    "        EndIf",
+                ]
+            )
+        else:
+            bas_lines.extend(
+                [
+                    "        LatchCount=SMCGetLatchFlag(3)",
+                    "        If LatchCount<>1 Then",
+                    "            AppResult=1006",
+                    "            Goto cycle_fail",
+                    "        EndIf",
+                    "        LatchPos=SMCGetLatchValueUnit(3)",
+                ]
+            )
+
+        bas_lines.extend(
+            [
+                "        StoppedPos=SMCGetPositionUnit(3)",
+                "        LatchPosC=LatchPos",
+                "        StoppedPosC=StoppedPos",
+                "        DatumOffsetC=LatchPosC-NominalLatchC",
+                "        NativeResult=SMCGetStopReason(3,StopReason)",
+                "        If NativeResult<>0 Then",
+                "            AppResult=1006",
+                "            Goto cycle_fail",
+                "        EndIf",
+            ]
+        )
+
+    bas_lines.extend(
+        [
             "    EndIf",
             "    PublishHmiTelemetry()",
             "Next StepIdx",
@@ -1359,7 +1709,13 @@ def compile_smc600_basic_package(
             "End",
             "",
             "cycle_fail:",
-            "AbortRc=SMCSetIoDstpMode(ProbeAxis,0,0)",
+            "AbortRc=SMCSetIoDstpMode(0,0,0)",
+        ]
+    )
+    if has_dual_station:
+        bas_lines.append("AbortRc=SMCSetIoDstpMode(3,0,0)")
+    bas_lines.extend(
+        [
             "AbortRc=SMCStopMulticoor(Crd,0)",
             f"For Axis=0 To {max_axis_idx}",
             "    AbortRc=SMCStop(Axis,0)",

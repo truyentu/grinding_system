@@ -1276,6 +1276,77 @@ export const App: React.FC = () => {
     [emitHostError, sendWsCommand],
   );
 
+  const handleSynthesizeMrAe20DualWheelCam = useCallback(
+    async (
+      req: GrinderCamSynthesizeRequestDTO,
+    ): Promise<GrinderCamSynthesizeResponseDTO | null> => {
+      const targetMachineId =
+        manifestRef.current?.machine_id ?? selectedMachineIdRef.current;
+      if (!targetMachineId) return null;
+
+      if (playingRef.current) {
+        playingRef.current = false;
+        setPlaying(false);
+        sendWsCommand({ cmd: "pause" });
+      }
+
+      setSynthesizingCam(true);
+      setErrorBanner(null);
+      try {
+        const res = await fetch(
+          `/api/machines/${encodeURIComponent(targetMachineId)}/cam/synthesize-mr-ae20-dualwheel`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              ...req,
+              sync_to_session: true,
+              allow_live_hardware: false,
+            }),
+          },
+        );
+        if (!res.ok) {
+          let detail = `HTTP ${res.status}`;
+          try {
+            const parsedErr = (await res.json()) as { detail?: unknown };
+            if (typeof parsedErr.detail === "string") {
+              detail = parsedErr.detail;
+            }
+          } catch {
+            // keep status fallback
+          }
+          emitHostError("DUALWHEEL_CAM_SYNTHESIS_FAILED", detail);
+          return null;
+        }
+
+        const synResp = (await res.json()) as GrinderCamSynthesizeResponseDTO;
+        setCertificationReport(synResp);
+        setHasSynthesizedCam(true);
+        setSelectedSliceMode("endface");
+        setSelectedRadialZIndex(0);
+        const firstFlute = synResp.flute_results[0] ?? null;
+        setSelectedCertFluteIndex(firstFlute?.flute_index ?? 1);
+        if (firstFlute) {
+          setMetrologyReport(
+            fluteResultToMetrologyReport(
+              firstFlute,
+              synResp.subtractive_summary,
+            ),
+          );
+        }
+        setMetrologyInspecting(false);
+        return synResp;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        emitHostError("DUALWHEEL_CAM_SYNTHESIS_ERROR", msg);
+        return null;
+      } finally {
+        setSynthesizingCam(false);
+      }
+    },
+    [emitHostError, sendWsCommand],
+  );
+
   const handleCertifyActiveCam = useCallback(() => {
     if (quickCertifyTriggerRef.current) {
       void quickCertifyTriggerRef.current();
@@ -2390,6 +2461,7 @@ export const App: React.FC = () => {
                 onSynthesizeHelicalCam={handleSynthesizeHelicalCam}
                 onSynthesizeBallNoseCam={handleSynthesizeBallNoseCam}
                 onSynthesizeFlutingFromSolidCam={handleSynthesizeFlutingFromSolidCam}
+                onSynthesizeMrAe20DualWheelCam={handleSynthesizeMrAe20DualWheelCam}
                 onRegisterQuickCertify={handleRegisterQuickCertify}
               />
             )}
@@ -2605,7 +2677,7 @@ export const App: React.FC = () => {
               marginBottom: 6,
             }}
           >
-            Probe HighSpeedLatch (IN20)
+            Probe HighSpeedLatch ({activeSimState?.probe_latch?.plc_input ?? "IN20 / IN21"})
           </div>
           <div
             style={{

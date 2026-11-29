@@ -18,6 +18,10 @@ import type {
   MetrologyReportDTO,
   MetrologySliceMode,
   MetrologySlicePlaneDTO,
+  MrAe20DualWheelCycleMode,
+  MrAe20DualWheelParamsDTO,
+  MrAe20DualWheelSummaryDTO,
+  MrAe20ProbingSummaryDTO,
   PitchMode,
   RadialFluteSliceResultDTO,
   RadialSliceCertificationSummaryDTO,
@@ -471,7 +475,8 @@ export function isSmc600PackageReadyForExport(
 }
 
 export function formatSmc600PackageBadge(pkg: Smc600PackageSummaryDTO): string {
-  return `SMC600 BASIC (ReviewOnly=${pkg.review_only}) + ${pkg.bench_sil_passed_cases}/${pkg.bench_sil_total_cases} SIL Bench Cases`;
+  const dualSuffix = pkg.dual_station_latch ? " · Dual-Latch X+C" : "";
+  return `SMC600 BASIC (ReviewOnly=${pkg.review_only})${dualSuffix} + ${pkg.bench_sil_passed_cases}/${pkg.bench_sil_total_cases} SIL Bench Cases`;
 }
 
 export interface RawEndfaceSynthesisInputs {
@@ -855,5 +860,141 @@ export function resolveSliceModeKpiDeltas(
     landErrorMm: endfaceFlute?.land_error_mm ?? null,
     landPass: endfaceFlute?.land_pass ?? false,
     showLand: Boolean(endfaceFlute),
+  };
+}
+
+export function isMrAe20DualWheelMachine(
+  machineId?: string | null,
+): boolean {
+  if (!machineId) return false;
+  return (
+    machineId === "mr_ae20_dualwheel_grinder" ||
+    machineId.startsWith("mr_ae20_dualwheel")
+  );
+}
+
+export function isMrAe20DualWheelSynthesisMode(
+  mode: string,
+): mode is MrAe20DualWheelCycleMode {
+  return mode === "mr_ae20_dualwheel_m16";
+}
+
+export interface RawMrAe20DualWheelInputs extends RawEndfaceSynthesisInputs {
+  stickoutOffsetRaw?: string;
+  actualC0Raw?: string;
+  wheel1WearRaw?: string;
+  wheel2WearRaw?: string;
+  wheel2WidthRaw?: string;
+  helixAngleRaw?: string;
+}
+
+export function normalizeMrAe20DualWheelInputs(
+  raw: RawMrAe20DualWheelInputs,
+): MrAe20DualWheelParamsDTO {
+  const base = normalizeEndfaceSynthesisInputs({
+    ...raw,
+    safeRetractRaw: raw.safeRetractRaw ?? "8.0",
+    roughStockRaw: raw.roughStockRaw ?? "0.08",
+  });
+
+  const parsedStick =
+    raw.stickoutOffsetRaw !== undefined
+      ? Number.parseFloat(raw.stickoutOffsetRaw)
+      : 0.0;
+  const stickout_offset_mm = Number.isFinite(parsedStick)
+    ? Math.round(Math.max(-1.5, Math.min(1.5, parsedStick)) * 1000) / 1000
+    : 0.0;
+
+  const parsedC0 =
+    raw.actualC0Raw !== undefined ? Number.parseFloat(raw.actualC0Raw) : 0.0;
+  const actual_c0_deg = Number.isFinite(parsedC0)
+    ? Math.round(Math.max(-720.0, Math.min(720.0, parsedC0)) * 1000) / 1000
+    : 0.0;
+
+  const parsedW1 =
+    raw.wheel1WearRaw !== undefined
+      ? Number.parseFloat(raw.wheel1WearRaw)
+      : 0.0;
+  const wheel1_wear_mm = Number.isFinite(parsedW1)
+    ? Math.round(Math.max(0.0, Math.min(12.0, parsedW1)) * 1000) / 1000
+    : 0.0;
+
+  const parsedW2 =
+    raw.wheel2WearRaw !== undefined
+      ? Number.parseFloat(raw.wheel2WearRaw)
+      : 0.0;
+  const wheel2_wear_mm = Number.isFinite(parsedW2)
+    ? Math.round(Math.max(0.0, Math.min(12.0, parsedW2)) * 1000) / 1000
+    : 0.0;
+
+  const parsedW2Width =
+    raw.wheel2WidthRaw !== undefined
+      ? Number.parseFloat(raw.wheel2WidthRaw)
+      : 10.0;
+  const wheel2_width_mm = Number.isFinite(parsedW2Width)
+    ? Math.round(Math.max(3.5, Math.min(25.0, parsedW2Width)) * 100) / 100
+    : 10.0;
+
+  let helix_angle_deg: number | null = null;
+  if (raw.helixAngleRaw !== undefined && raw.helixAngleRaw.trim() !== "") {
+    const parsedHelix = Number.parseFloat(raw.helixAngleRaw);
+    if (Number.isFinite(parsedHelix)) {
+      helix_angle_deg = Math.max(-80.0, Math.min(80.0, parsedHelix));
+    }
+  }
+
+  return {
+    ...base,
+    stickout_offset_mm,
+    actual_c0_deg,
+    wheel1_wear_mm,
+    wheel2_wear_mm,
+    wheel2_width_mm,
+    ...(helix_angle_deg !== null ? { helix_angle_deg } : {}),
+  };
+}
+
+export interface FormattedMrAe20ProbingView {
+  latchedX0Label: string;
+  recoveredFlutesLabel: string;
+  accuracyBadge: string;
+}
+
+export function formatMrAe20ProbingSummary(
+  probing: MrAe20ProbingSummaryDTO,
+): FormattedMrAe20ProbingView {
+  const latchedX0Label = `Latched X0: ${probing.latched_x0_mm.toFixed(3)} mm (L=${probing.measured_stickout_mm.toFixed(3)} mm · Δ=${probing.stickout_error_um.toFixed(2)} µm)`;
+  const cList = (probing.recovered_commanded_c_deg ?? [])
+    .map((v) => `${v.toFixed(2)}°`)
+    .join(", ");
+  const recoveredFlutesLabel = `Recovered C1..CZ: ${cList || "—"} (C0=${probing.c0_datum_deg.toFixed(2)}° · Δ=${probing.c0_error_deg.toFixed(3)}°)`;
+  const accuracyBadge = probing.safe_z_lift_verified
+    ? "IN20 + IN21 · +Z Lift Verified ✓"
+    : "IN20 + IN21 · Z-Lift Check FAILED ✕";
+  return {
+    latchedX0Label,
+    recoveredFlutesLabel,
+    accuracyBadge,
+  };
+}
+
+export interface FormattedMrAe20DualWheelView {
+  gashLabel: string;
+  secondaryPrimaryZLabel: string;
+  wheelRadiiLabel: string;
+}
+
+export function formatMrAe20DualWheelMetrics(
+  dw: MrAe20DualWheelSummaryDTO,
+): FormattedMrAe20DualWheelView {
+  const gashLabel = `Gash Vol: ${dw.gash_removed_volume_mm3.toFixed(2)} mm³ · ${
+    dw.used_y_step_traverse ? "Coordinated Y-Step" : "Pure +X Plunge"
+  } (y_in=${dw.min_y_inner_edge_mm.toFixed(2)} mm)`;
+  const secondaryPrimaryZLabel = `Z_sec (Low-Z): ${dw.z_axis_secondary_mm.toFixed(2)} mm → Z_prim (Mid-Z): ${dw.z_axis_primary_mm.toFixed(2)} mm`;
+  const wheelRadiiLabel = `R_eff1: ${dw.wheel1_effective_radius_mm.toFixed(2)} mm · R_eff2: ${dw.wheel2_effective_radius_mm.toFixed(2)} mm (W2=${dw.wheel2_width_mm.toFixed(1)} mm)`;
+  return {
+    gashLabel,
+    secondaryPrimaryZLabel,
+    wheelRadiiLabel,
   };
 }

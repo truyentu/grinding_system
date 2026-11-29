@@ -66,11 +66,14 @@ from machine_sim.cam import (
     FlutingFromSolidParams,
     HelicalCycleMode,
     HelicalRegrindParams,
+    MrAe20DualWheelCamParams,
+    MrAe20MountingUncertainty,
     Smc606MotionPlan,
     compile_smc600_basic_package,
     compile_smc600_pvt_package,
     render_smc600_bench_sil_markdown,
     render_smc600_pvt_bench_sil_markdown,
+    run_mr_ae20_dualwheel_sil,
     run_smc600_bench_sil_qualification,
     run_smc600_pvt_bench_sil,
     run_smc606_closed_loop_sil,
@@ -78,6 +81,7 @@ from machine_sim.cam import (
     synthesize_endface_cam,
     synthesize_fluting_from_solid_cam,
     synthesize_helical_regrind_cam,
+    synthesize_mr_ae20_dualwheel_cam,
 )
 from machine_sim.cam.smc600_basic_post import LatchFamily
 from machine_sim.certification.grinder_cert_gate import GrinderCertificationReport
@@ -520,6 +524,44 @@ class GrinderFlutingFromSolidSynthesizeRequest(BaseModel):
     allow_live_hardware: bool = False
 
 
+class MrAe20DualWheelSynthesizeRequest(BaseModel):
+    """Request body for `POST /api/machines/{machine_id}/cam/synthesize-mr-ae20-dualwheel` (M16.3)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    program_name: Optional[str] = None
+    tool_recipe_id: Optional[str] = "10mm_4flute_standard"
+    tool_recipe: Optional[Dict[str, Any]] = None
+    flute_c_angles_deg: Optional[List[float]] = None
+    c0_datum_deg: Optional[float] = None
+    helix_angle_deg: Optional[float] = Field(default=None, gt=-85.0, lt=85.0)
+    stickout_offset_mm: float = Field(default=0.0, ge=-1.5, le=1.5)
+    actual_c0_deg: float = Field(default=0.0, ge=-720.0, le=720.0)
+    wheel1_wear_mm: float = Field(default=0.0, ge=0.0, le=12.0)
+    wheel2_wear_mm: float = Field(default=0.0, ge=0.0, le=12.0)
+    wheel2_width_mm: float = Field(default=10.0, gt=3.0, le=25.0)
+    wheel1_nominal_diameter_mm: float = Field(default=120.0, gt=50.0, le=250.0)
+    wheel2_nominal_diameter_mm: float = Field(default=125.0, gt=50.0, le=250.0)
+    spacer_width_mm: float = Field(default=4.5, ge=2.0, le=15.0)
+    setter_offset_xyz_mm: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    gash_quadrant_angle_deg: float = Field(default=28.0, ge=12.0, le=48.0)
+    gash_axial_depth_mm: Optional[float] = Field(default=None, gt=0.1, le=4.0)
+    rough_stock_mm: float = Field(default=0.08, ge=0.0, le=2.0)
+    rough_passes: int = Field(default=1, ge=0, le=15)
+    finish_passes: int = Field(default=1, ge=1, le=10)
+    spark_out_passes: int = Field(default=1, ge=0, le=10)
+    cut_feed_mm_min: float = Field(default=220.0, gt=1.0, le=10000.0)
+    plunge_feed_mm_min: Optional[float] = Field(default=None, gt=1.0, le=5000.0)
+    safe_retract_mm: float = Field(default=8.0, ge=2.0, le=60.0)
+    targets: Optional[Dict[str, Any]] = None
+    max_steps_per_block: int = Field(default=4, ge=1, le=200)
+    sync_to_session: bool = True
+    run_sil_verification: bool = False
+    include_smc600_package: bool = True
+    latch_family: LatchFamily = "channel_20170308"
+    allow_live_hardware: bool = False
+
+
 class Smc600ExportPackageRequest(BaseModel):
     """Request body for `POST /api/machines/{machine_id}/cam/export-smc600-package` (M12.3)."""
 
@@ -742,9 +784,9 @@ class MachineAssetStore:
 
         existing_eph = self._ephemeral_dirs.get(machine_id)
         if existing_eph is not None and existing_eph.is_dir():
-            return existing_eph
+            return existing_eph.resolve()
 
-        eph = Path(tempfile.mkdtemp(prefix=f"msim_mem_{machine_id}_"))
+        eph = Path(tempfile.mkdtemp(prefix=f"msim_mem_{machine_id}_")).resolve()
         if disk_dir.is_dir():
             for folder_name in ("meshes", "cad_raw"):
                 src_sub = disk_dir / folder_name
@@ -948,11 +990,19 @@ class MachineAssetStore:
         if persist:
             target_dir = self.ensure_writable_work_dir(manifest.machine_id, persist=True)
         elif machine_dir_override is not None:
+            resolved_override = Path(machine_dir_override).resolve()
             old_eph = self._ephemeral_dirs.get(manifest.machine_id)
-            if old_eph is not None and old_eph != machine_dir_override and old_eph.is_dir():
+            if (
+                old_eph is not None
+                and old_eph.resolve() != resolved_override
+                and old_eph.resolve().parent != root
+                and old_eph.is_dir()
+            ):
                 shutil.rmtree(old_eph, ignore_errors=True)
-            self._ephemeral_dirs[manifest.machine_id] = machine_dir_override
-            target_dir = machine_dir_override
+            # Never mark an actual `machines/<id>` package directory as ephemeral!
+            if resolved_override.parent != root:
+                self._ephemeral_dirs[manifest.machine_id] = resolved_override
+            target_dir = resolved_override
         elif manifest.machine_id in self._ephemeral_dirs:
             target_dir = self._ephemeral_dirs[manifest.machine_id]
         else:
@@ -1689,6 +1739,14 @@ class SimSession:
                 if has_mounted_bundle_tool
                 else (bundle.base_solids or bundle.solids)
             )
+            if prog_manifest_override is not None and (not has_mounted_bundle_tool):
+                ref_manifest = bundle.base_manifest or bundle.manifest
+                ref_geoms = {lk.id: lk.geometry for lk in ref_manifest.links}
+                for lk_ovr in session_manifest.links:
+                    if ref_geoms.get(lk_ovr.id) != lk_ovr.geometry:
+                        session_solids[lk_ovr.id] = build_link_solid(
+                            lk_ovr, base_dir=bundle.machine_dir
+                        )
             solver = KinematicTreeSolver(session_manifest)
             collision = CollisionEngine(session_manifest, session_solids)
             sensors = VirtualSensorEngine(session_manifest, solver, session_solids)
@@ -2115,19 +2173,35 @@ class SimSession:
                     wheel_geom_override=wheel_geom,
                 )
             else:
-                base_manifest = self.bundle.base_manifest or self.bundle.manifest
-                base_solids = self.bundle.base_solids or self.bundle.solids
-                if "grinding_wheel" in base_solids:
-                    native_geom = next(
-                        (lk.geometry for lk in base_manifest.links if lk.id == "grinding_wheel"),
+                if manifest_override is not None:
+                    ovr_wheel_lk = next(
+                        (lk for lk in manifest_override.links if lk.id == "grinding_wheel"),
                         None,
                     )
-                    self._sync_tool_solid_unlocked(
-                        "grinding_wheel",
-                        base_solids["grinding_wheel"],
-                        wheel_geom_override=native_geom,
-                        clear_active_tool=True,
-                    )
+                    if ovr_wheel_lk is not None:
+                        ovr_wheel_solid = build_link_solid(
+                            ovr_wheel_lk, base_dir=self.bundle.machine_dir
+                        )
+                        self._sync_tool_solid_unlocked(
+                            "grinding_wheel",
+                            ovr_wheel_solid,
+                            wheel_geom_override=ovr_wheel_lk.geometry,
+                            clear_active_tool=True,
+                        )
+                else:
+                    base_manifest = self.bundle.base_manifest or self.bundle.manifest
+                    base_solids = self.bundle.base_solids or self.bundle.solids
+                    if "grinding_wheel" in base_solids:
+                        native_geom = next(
+                            (lk.geometry for lk in base_manifest.links if lk.id == "grinding_wheel"),
+                            None,
+                        )
+                        self._sync_tool_solid_unlocked(
+                            "grinding_wheel",
+                            base_solids["grinding_wheel"],
+                            wheel_geom_override=native_geom,
+                            clear_active_tool=True,
+                        )
 
             active_manifest = self._active_manifest_unlocked()
             active_wheel_solid = self._solids["grinding_wheel"]
@@ -2158,6 +2232,7 @@ class SimSession:
             )
             session_plugin.initialize_workpiece(
                 {
+                    "workpiece_solid": workpiece_solid,
                     "diameter_mm": tool_recipe.effective_diameter_mm,
                     "length_mm": tool_recipe.effective_length_mm,
                     "stickout_mm": tool_recipe.effective_stickout_mm,
@@ -3190,7 +3265,13 @@ class SimSession:
                     status_code=400,
                     detail=f"Machine '{self.bundle.machine_id}' does not support subtractive metrology",
                 )
-            return self.plugin.inspect_result(query)
+            eff_query = dict(query)
+            if (
+                self.bundle.machine_id == "mr_ae20_dualwheel_grinder"
+                and "trailing_sign" not in eff_query
+            ):
+                eff_query["trailing_sign"] = -1
+            return self.plugin.inspect_result(eff_query)
 
     def set_visibility_state(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Store UI visibility preferences ONLY — collision checking remains 100% intact."""
@@ -4446,6 +4527,10 @@ def create_app(
                 frame, _ = session.step_frame_with_flag(idx)
                 if frame.get("has_fatal_crash"):
                     break
+        elif not req.run_default_cycle:
+            term_cp_slice = program_manager.get_terminal_checkpoint(bundle.machine_id)
+            if term_cp_slice is not None and "plugin" in term_cp_slice:
+                session.plugin.restore_checkpoint(term_cp_slice["plugin"])
         if req.query is not None:
             query_dict = dict(req.query)
         else:
@@ -4453,6 +4538,29 @@ def create_app(
                 exclude={"run_default_cycle", "query"},
                 exclude_none=True,
             )
+            if bundle.machine_id == "mr_ae20_dualwheel_grinder":
+                cached_cert_art = cert_artifact_cache.get(bundle.machine_id)
+                cached_cert_obj: Optional[GrinderCertificationReport] = None
+                if cached_cert_art is not None and cached_cert_art.json_bytes:
+                    try:
+                        cached_cert_obj = GrinderCertificationReport.model_validate_json(
+                            cached_cert_art.json_bytes
+                        )
+                    except (ValidationError, ValueError):
+                        cached_cert_obj = None
+                if "flute_angle_deg" not in req.model_fields_set:
+                    if cached_cert_obj is not None and cached_cert_obj.flute_results:
+                        query_dict["flute_angle_deg"] = float(
+                            cached_cert_obj.flute_results[0].slice_azimuth_deg
+                        )
+                    else:
+                        query_dict["flute_angle_deg"] = 90.0
+                if (
+                    "u_max" not in query_dict
+                    and cached_cert_obj is not None
+                    and cached_cert_obj.targets.endface_u_max_mm is not None
+                ):
+                    query_dict["u_max"] = float(cached_cert_obj.targets.endface_u_max_mm)
         try:
             report = session.inspect_metrology(query_dict)
         except ValueError as exc:
@@ -4485,6 +4593,10 @@ def create_app(
                 frame, _ = session.step_frame_with_flag(idx)
                 if frame.get("has_fatal_crash"):
                     break
+        elif not req.run_default_cycle and session.plugin is not None:
+            term_cp_slice = program_manager.get_terminal_checkpoint(bundle.machine_id)
+            if term_cp_slice is not None and "plugin" in term_cp_slice:
+                session.plugin.restore_checkpoint(term_cp_slice["plugin"])
         if req.query is not None:
             query_dict = dict(req.query)
         else:
@@ -4492,6 +4604,29 @@ def create_app(
                 exclude={"run_default_cycle", "query"},
                 exclude_none=True,
             )
+            if bundle.machine_id == "mr_ae20_dualwheel_grinder":
+                cached_cert_art = cert_artifact_cache.get(bundle.machine_id)
+                cached_cert_obj: Optional[GrinderCertificationReport] = None
+                if cached_cert_art is not None and cached_cert_art.json_bytes:
+                    try:
+                        cached_cert_obj = GrinderCertificationReport.model_validate_json(
+                            cached_cert_art.json_bytes
+                        )
+                    except (ValidationError, ValueError):
+                        cached_cert_obj = None
+                if "flute_angle_deg" not in req.model_fields_set:
+                    if cached_cert_obj is not None and cached_cert_obj.flute_results:
+                        query_dict["flute_angle_deg"] = float(
+                            cached_cert_obj.flute_results[0].slice_azimuth_deg
+                        )
+                    else:
+                        query_dict["flute_angle_deg"] = 90.0
+                if (
+                    "u_max" not in query_dict
+                    and cached_cert_obj is not None
+                    and cached_cert_obj.targets.endface_u_max_mm is not None
+                ):
+                    query_dict["u_max"] = float(cached_cert_obj.targets.endface_u_max_mm)
         try:
             if session.pb_driver is not None:
                 report = session.pb_driver.plugin.inspect_result(query_dict)
@@ -6459,6 +6594,380 @@ def create_app(
         )
         payload["pvt_bench_sil"] = (
             pvt_bench_opt.to_summary_dict() if pvt_bench_opt is not None else None
+        )
+        if sil_rep is not None:
+            payload["sil_report"] = sil_rep.model_dump()
+        return payload
+
+    @app.post("/api/machines/{machine_id}/cam/synthesize-mr-ae20-dualwheel")
+    async def post_synthesize_mr_ae20_dualwheel_cam(
+        machine_id: str,
+        body: MrAe20DualWheelSynthesizeRequest,
+    ) -> Dict[str, Any]:
+        if body.allow_live_hardware:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Live hardware execution is strictly locked off "
+                    "(allow_live_hardware=False required)."
+                ),
+            )
+        bundle = store.get_bundle(machine_id)
+        base_manifest = bundle.base_manifest or bundle.manifest
+        has_dual_setters = (
+            base_manifest.machine_category == "grinder"
+            and any(lk.id == "grinding_wheel" for lk in base_manifest.links)
+            and any(lk.id == "ltc0_axial_setter" for lk in base_manifest.links)
+            and any(lk.id == "ltc1_rotary_setter" for lk in base_manifest.links)
+        )
+        if not has_dual_setters:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Machine '{bundle.machine_id}' is not a dual-wheel 2-station grinder "
+                    "('ltc0_axial_setter' + 'ltc1_rotary_setter' required, e.g. 'mr_ae20_dualwheel_grinder')."
+                ),
+            )
+
+        cert_like_req = GrinderCertificationRunRequest(
+            program_name=body.program_name,
+            tool_recipe_id=body.tool_recipe_id,
+            tool_recipe=body.tool_recipe,
+            flute_c_angles_deg=body.flute_c_angles_deg,
+            c0_datum_deg=body.c0_datum_deg,
+            targets=body.targets,
+            datum_mode="raw_wcs",
+            max_steps_per_block=body.max_steps_per_block,
+            sync_to_session=body.sync_to_session,
+            allow_live_hardware=False,
+        )
+        resolved_tool = _resolve_cert_tool_recipe(cert_like_req)
+        if body.helix_angle_deg is not None:
+            resolved_tool = resolved_tool.model_copy(
+                update={"helix_angle_deg": float(body.helix_angle_deg)}
+            )
+
+        try:
+            resolved_targets_opt: Optional[CertificationTargets] = None
+            if body.targets is not None:
+                base_targets = CertificationTargets.from_tool_recipe(resolved_tool).model_dump()
+                for k, v in body.targets.items():
+                    if k == "target_secondary_clearance_deg" or v is not None:
+                        base_targets[k] = v
+                resolved_targets_opt = CertificationTargets.model_validate(base_targets)
+
+            plunge_feed = (
+                float(body.plunge_feed_mm_min)
+                if body.plunge_feed_mm_min is not None
+                else max(25.0, round(0.55 * float(body.cut_feed_mm_min), 3))
+            )
+            dw_params = MrAe20DualWheelCamParams(
+                wheel1_nominal_diameter_mm=body.wheel1_nominal_diameter_mm,
+                wheel2_nominal_diameter_mm=body.wheel2_nominal_diameter_mm,
+                wheel1_wear_mm=body.wheel1_wear_mm,
+                wheel2_wear_mm=body.wheel2_wear_mm,
+                wheel2_width_mm=body.wheel2_width_mm,
+                spacer_width_mm=body.spacer_width_mm,
+                setter_offset_xyz_mm=body.setter_offset_xyz_mm,
+                gash_quadrant_angle_deg=body.gash_quadrant_angle_deg,
+                gash_axial_depth_mm=body.gash_axial_depth_mm,
+                rough_stock_mm=body.rough_stock_mm,
+                rough_passes=body.rough_passes,
+                finish_passes=body.finish_passes,
+                spark_out_passes=body.spark_out_passes,
+                cut_feed_mm_min=body.cut_feed_mm_min,
+                plunge_feed_mm_min=plunge_feed,
+                safe_retract_mm=body.safe_retract_mm,
+            )
+            dw_mounting = MrAe20MountingUncertainty(
+                stickout_offset_mm=body.stickout_offset_mm,
+                actual_c0_deg=body.actual_c0_deg,
+            )
+        except (ValidationError, ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        resolved_prog_name = (
+            (body.program_name or "").strip()
+            or f"m16_dualwheel_{bundle.machine_id}_{resolved_tool.recipe_id}.nc"
+        )
+
+        def _exec_dualwheel_synthesize() -> Tuple[
+            Any,
+            Any,
+            Optional[Any],
+            Optional[Any],
+            Optional[Any],
+            str,
+        ]:
+            syn_res = synthesize_mr_ae20_dualwheel_cam(
+                base_manifest,
+                resolved_tool,
+                params=dw_params,
+                mounting=dw_mounting,
+                targets=resolved_targets_opt,
+                machine_dir=bundle.machine_dir,
+                program_name=resolved_prog_name,
+                max_steps_per_block=body.max_steps_per_block,
+                output_dir=None,
+            )
+            eff_wheel_lk = next(
+                (lk for lk in syn_res.effective_manifest.links if lk.id == "grinding_wheel"),
+                None,
+            )
+            eff_wheel_solid = (
+                build_link_solid(eff_wheel_lk, base_dir=bundle.machine_dir)
+                if eff_wheel_lk is not None
+                else (bundle.base_solids or bundle.solids).get("grinding_wheel")
+            )
+            compile_res_obj, _ = compile_gcode_to_frames(
+                syn_res.gcode_text,
+                syn_res.effective_manifest,
+                program_name=resolved_prog_name,
+                touch_off_workpiece_tip=False,
+                max_steps_per_block=body.max_steps_per_block,
+                tool_solid=eff_wheel_solid,
+                workpiece_solid=syn_res.initial_workpiece_solid,
+            )
+            sil_rep = (
+                run_mr_ae20_dualwheel_sil(
+                    syn_res,
+                    host="127.0.0.1",
+                    allow_live_hardware=False,
+                    machine_dir=bundle.machine_dir,
+                )
+                if body.run_sil_verification
+                else None
+            )
+            smc_pkg_opt: Optional[Any] = None
+            bench_sil_opt: Optional[Any] = None
+            bench_sil_md_str = ""
+            if (
+                body.include_smc600_package
+                and syn_res.certification.verdict == "PASS"
+                and syn_res.certification.smc604_606_release_authorized
+            ):
+                smc_pkg_opt = compile_smc600_basic_package(
+                    syn_res.motion_plan,
+                    syn_res.certification,
+                    latch_family=body.latch_family,
+                    allow_live_hardware=False,
+                )
+                bench_sil_opt = run_smc600_bench_sil_qualification(
+                    plan=syn_res.motion_plan,
+                    manifest=syn_res.effective_manifest,
+                    tool_recipe=syn_res.tool_recipe,
+                    host="127.0.0.1",
+                    allow_live_hardware=False,
+                    machine_dir=bundle.machine_dir,
+                )
+                bench_sil_md_str = render_smc600_bench_sil_markdown(bench_sil_opt)
+            return (
+                syn_res,
+                compile_res_obj,
+                sil_rep,
+                smc_pkg_opt,
+                bench_sil_opt,
+                bench_sil_md_str,
+            )
+
+        try:
+            (
+                syn_res,
+                compile_res,
+                sil_rep,
+                smc_pkg_opt,
+                bench_sil_opt,
+                bench_sil_md_str,
+            ) = await asyncio.to_thread(_exec_dualwheel_synthesize)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        report = syn_res.certification
+        cert_artifact_cache.put(
+            bundle.machine_id,
+            program_name=resolved_prog_name,
+            json_bytes=report.model_dump_json(indent=2).encode("utf-8"),
+            markdown_bytes=syn_res.certification_markdown.encode("utf-8"),
+            stl_bytes=syn_res.stl_bytes,
+            nc_bytes=syn_res.gcode_text.encode("utf-8"),
+            smc606_bytes=syn_res.motion_plan.model_dump_json(indent=2).encode("utf-8"),
+            bas_bytes=smc_pkg_opt.basic_source.encode("utf-8") if smc_pkg_opt is not None else b"",
+            hmi_recipe_bytes=(
+                smc_pkg_opt.hmi_recipe.model_dump_json(indent=2).encode("utf-8")
+                if smc_pkg_opt is not None
+                else b""
+            ),
+            bench_sil_json_bytes=(
+                bench_sil_opt.model_dump_json(indent=2).encode("utf-8")
+                if bench_sil_opt is not None
+                else b""
+            ),
+            bench_sil_md_bytes=(
+                bench_sil_md_str.encode("utf-8") if bench_sil_opt is not None else b""
+            ),
+        )
+
+        if body.sync_to_session:
+            wp_solid = syn_res.initial_workpiece_solid
+            bundle.workpiece_solid = wp_solid
+            bundle.glb_cache.pop(WORKPIECE_ID, None)
+            eff_manifest = syn_res.effective_manifest
+            term_cp: Optional[Dict[str, Any]] = None
+            if syn_res.frames and syn_res.plugin is not None:
+                last_idx_f = len(syn_res.frames) - 1
+                last_rec_f = syn_res.frames[last_idx_f]
+                last_kin_f = (
+                    last_rec_f.kin_state
+                    if last_rec_f.kin_state is not None
+                    else KinematicTreeSolver(eff_manifest).solve(
+                        last_rec_f.axes, enforce_limits=False
+                    )
+                )
+                term_cp = {
+                    "plugin": syn_res.plugin.capture_checkpoint(),
+                    "last_work_to_tool": last_kin_f.work_to_tool.copy(),
+                    "last_plugin_frame_index": last_idx_f,
+                }
+
+            eff_manifest_override = eff_manifest if eff_manifest != base_manifest else None
+            program_manager.set_program(
+                bundle.machine_id,
+                compile_res.msteps_doc,
+                syn_res.frames,
+                resolved_prog_name,
+                terminal_checkpoint=term_cp,
+                manifest_override=eff_manifest_override,
+            )
+
+            fallback_probe: Optional[ProbeTriggerEvent] = None
+            if report.datum_summary.probe_events:
+                pe0 = report.datum_summary.probe_events[-1]
+                fallback_probe = ProbeTriggerEvent(
+                    sensor_id=str(pe0.get("sensor_id", "LTC1_ROTARY_SETTER")),
+                    plc_input=str(pe0.get("plc_input", "IN21")),
+                    fraction_t=float(pe0.get("fraction_t", 0.5)),
+                    latched_axes={
+                        str(k): float(v)
+                        for k, v in dict(pe0.get("latched_axes", {})).items()
+                    },
+                    overtravel_mm=float(pe0.get("overtravel_mm", 0.0)),
+                    overtravel_exceeded=bool(pe0.get("overtravel_exceeded", False)),
+                    fault_code=pe0.get("fault_code"),
+                    bisection_iterations=int(pe0.get("bisection_iterations", 20)),
+                )
+
+            if syn_res.plugin is not None:
+                sessions = session_registry.sessions_for_machine(bundle.machine_id)
+                bcast_frame: Optional[Dict[str, Any]] = None
+                bcast_mesh: Optional[bytes] = None
+                for idx_s, sess in enumerate(sessions):
+                    s_frame, s_mesh = await asyncio.to_thread(
+                        sess.sync_certified_run,
+                        frames=syn_res.frames,
+                        cert_plugin=syn_res.plugin,
+                        tool_recipe=report.tool_recipe,
+                        wheel_def=None,
+                        workpiece_solid=wp_solid,
+                        program_name=resolved_prog_name,
+                        verdict=report.verdict,
+                        initial_axes=compile_res.msteps_doc.initial_axes or None,
+                        fallback_latch=fallback_probe,
+                        manifest_override=eff_manifest_override,
+                    )
+                    if idx_s == 0:
+                        bcast_frame = s_frame
+                        bcast_mesh = s_mesh
+
+                if bcast_frame is not None:
+                    await sim_subscribers.broadcast(
+                        bundle.machine_id,
+                        bcast_frame,
+                        bcast_mesh,
+                        throttle_mesh=False,
+                    )
+
+        payload = report.model_dump()
+        payload["gcode_text"] = syn_res.gcode_text
+        payload["smc606_plan"] = syn_res.motion_plan.model_dump()
+        payload["synthesis_params"] = syn_res.params.model_dump()
+        payload["compile_result"] = compile_res.model_dump()
+        true_stickout_mm = float(syn_res.probing.nominal_stickout_mm) + float(
+            body.stickout_offset_mm
+        )
+        stickout_err_um = round(
+            abs(float(syn_res.probing.measured_stickout_mm) - true_stickout_mm) * 1000.0,
+            4,
+        )
+        sym_p = max(1e-6, float(syn_res.probing.symmetry_period_deg))
+        raw_c_diff = abs(float(syn_res.probing.c0_datum_deg) - float(body.actual_c0_deg)) % sym_p
+        c0_err_deg = round(min(raw_c_diff, sym_p - raw_c_diff), 5)
+        ax_ots = [
+            float(st.overtravel_mm)
+            for st in syn_res.probing.steps
+            if st.station == "station1_axial" and st.latched
+        ]
+        rot_ots = [
+            float(st.overtravel_mm)
+            for st in syn_res.probing.steps
+            if st.station == "station2_rotary" and st.latched
+        ]
+        payload["probing_summary"] = {
+            "latched_x0_mm": syn_res.probing.latched_x0_axis_mm,
+            "measured_stickout_mm": syn_res.probing.measured_stickout_mm,
+            "nominal_stickout_mm": syn_res.probing.nominal_stickout_mm,
+            "stickout_offset_measured_mm": syn_res.probing.stickout_offset_measured_mm,
+            "stickout_error_um": stickout_err_um,
+            "c0_datum_deg": syn_res.probing.c0_datum_deg,
+            "c0_error_deg": c0_err_deg,
+            "symmetry_period_deg": syn_res.probing.symmetry_period_deg,
+            "latched_c_raw_deg": list(syn_res.probing.latched_c_raw_deg),
+            "flute_c_angles_deg": list(syn_res.probing.flute_c_angles_deg),
+            "recovered_commanded_c_deg": list(syn_res.probing.recovered_commanded_c_deg),
+            "helix_twist_comp_deg": syn_res.probing.helix_twist_comp_deg,
+            "elevation_comp_deg": syn_res.probing.pad_elevation_comp_deg,
+            "axial_overtravel_mm": ax_ots[-1] if ax_ots else syn_res.probing.max_overtravel_mm,
+            "rotary_overtravel_mm": rot_ots[-1] if rot_ots else syn_res.probing.max_overtravel_mm,
+            "max_peripheral_sweep_mm": syn_res.probing.max_peripheral_sweep_mm,
+            "safe_z_lift_verified": syn_res.probing.z_lifted_before_x_retract,
+        }
+        payload["dualwheel_summary"] = {
+            "wheel1_wear_mm": syn_res.params.wheel1_wear_mm,
+            "wheel2_wear_mm": syn_res.params.wheel2_wear_mm,
+            "wheel1_effective_radius_mm": syn_res.wheel1_effective_radius_mm,
+            "wheel2_effective_radius_mm": syn_res.wheel2_effective_radius_mm,
+            "wheel2_width_mm": syn_res.wheel2_width_mm,
+            "z_wheel_primary_world_mm": syn_res.z_wheel_primary_world_mm,
+            "z_wheel_secondary_world_mm": syn_res.z_wheel_secondary_world_mm,
+            "z_axis_primary_mm": syn_res.z_axis_primary_mm,
+            "z_axis_secondary_mm": syn_res.z_axis_secondary_mm,
+            "x_axis_primary_finish_mm": syn_res.x_axis_primary_finish_mm,
+            "x_axis_secondary_finish_mm": syn_res.x_axis_secondary_finish_mm,
+            "min_y_inner_edge_mm": syn_res.min_y_inner_edge_mm,
+            "used_y_step_traverse": syn_res.used_y_step_traverse,
+            "gash_removed_volume_mm3": syn_res.gash_removed_volume_mm3,
+            "secondary_land_span_mm": syn_res.secondary_land_span_mm,
+        }
+        payload["smc600_package"] = (
+            {
+                "controller_family": smc_pkg_opt.controller_family,
+                "review_only": int(smc_pkg_opt.review_only),
+                "allow_live_hardware": False,
+                "hardware_connected": False,
+                "latch_family": smc_pkg_opt.latch_family,
+                "dual_station_latch": True,
+                "basic_sha256": smc_pkg_opt.basic_sha256,
+                "static_audit_pass": bool(smc_pkg_opt.static_audit.audit_pass),
+                "sdk_export_count": int(smc_pkg_opt.static_audit.sdk_export_count),
+                "verified_smc_symbol_count": len(smc_pkg_opt.static_audit.verified_smc_symbols),
+                "hmi_total_steps": int(smc_pkg_opt.hmi_recipe.total_steps),
+                "bench_sil_status": bench_sil_opt.qualification_status,
+                "bench_sil_passed_cases": int(bench_sil_opt.passed_cases),
+                "bench_sil_total_cases": int(bench_sil_opt.total_cases),
+            }
+            if (smc_pkg_opt is not None and bench_sil_opt is not None)
+            else None
         )
         if sil_rep is not None:
             payload["sil_report"] = sil_rep.model_dump()

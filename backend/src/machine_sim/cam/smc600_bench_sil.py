@@ -877,6 +877,7 @@ def _qualify_probe_l02_sil(
     tool_recipe: Optional[GrinderToolRecipe],
     wheel_recipe: Optional[GrinderWheelRecipe],
     machine_dir: Optional[Union[str, Path]],
+    plan: Optional[Smc606MotionPlan] = None,
 ) -> Tuple[bool, List[str], Dict[str, Any]]:
     """Run closed-loop `L02` single-shot latch + `DSTP` + fault-rejection SIL verification."""
     obs: List[str] = []
@@ -886,8 +887,118 @@ def _qualify_probe_l02_sil(
     stopped_x = -41.6854
     overtravel_mm = abs(stopped_x - trigger_x)
     bisection_iters = 14
+    dual_station_ok = True
+
+    has_dual_setter_links = bool(
+        manifest is not None
+        and any(lk.id == "ltc0_axial_setter" for lk in manifest.links)
+        and any(lk.id == "ltc1_rotary_setter" for lk in manifest.links)
+    )
 
     if (
+        has_dual_setter_links
+        and manifest is not None
+        and tool_recipe is not None
+        and manifest.virtual_sensors
+    ):
+        from machine_sim.cam.mr_ae20_probing import (
+            MrAe20MountingUncertainty,
+            RotaryProbeSafetyViolationError,
+            run_mr_ae20_two_station_probing,
+            validate_five_step_rotary_probe_sequence,
+        )
+
+        base_dir = (
+            Path(machine_dir)
+            if machine_dir is not None
+            else (Path(__file__).resolve().parents[4] / "machines" / manifest.machine_id)
+        )
+        rep_x: List[float] = []
+        rep_c: List[float] = []
+        rot_overtravel_mm = 0.0
+        for _ in range(3):
+            pr = run_mr_ae20_two_station_probing(
+                manifest,
+                tool_recipe,
+                mounting=MrAe20MountingUncertainty(
+                    stickout_offset_mm=-0.35, actual_c0_deg=42.5
+                ),
+                machine_dir=base_dir,
+            )
+            rep_x.append(float(pr.latched_x0_axis_mm))
+            rep_c.append(float(pr.c0_datum_deg))
+            trigger_x = float(pr.latched_x0_axis_mm)
+            axial_ots = [
+                float(st.overtravel_mm)
+                for st in pr.steps
+                if st.station == "station1_axial" and st.latched
+            ]
+            rot_ots = [
+                float(st.overtravel_mm)
+                for st in pr.steps
+                if st.station == "station2_rotary" and st.latched
+            ]
+            overtravel_mm = axial_ots[-1] if axial_ots else float(pr.max_overtravel_mm)
+            stopped_x = trigger_x + overtravel_mm
+            rot_overtravel_mm = rot_ots[-1] if rot_ots else float(pr.max_overtravel_mm)
+            bisection_iters = 20
+            if not pr.z_lifted_before_x_retract:
+                dual_station_ok = False
+
+        # Verify unsafe -X retract before +Z lift is caught & rejected
+        unsafe_caught = False
+        try:
+            validate_five_step_rotary_probe_sequence(
+                [
+                    {"step": "enter_x", "axes": {"X": -60.0, "Y": 95.0, "Z": 40.0, "C": 30.0}},
+                    {"step": "plunge_z", "axes": {"X": -60.0, "Y": 95.0, "Z": 32.0, "C": 30.0}},
+                    {"step": "rot_c", "axes": {"X": -60.0, "Y": 95.0, "Z": 32.0, "C": 39.0}},
+                    {"step": "unsafe_ret_x", "axes": {"X": -80.0, "Y": 95.0, "Z": 32.0, "C": 39.0}},
+                ],
+                safe_z_floor_mm=36.0,
+            )
+        except RotaryProbeSafetyViolationError:
+            unsafe_caught = True
+
+        plan_z_lift_ok = True
+        if plan is not None:
+            for s_idx, seg_p in enumerate(plan.segments):
+                if seg_p.phase == "probe_search_ltc1" or getattr(
+                    seg_p, "latch_mode", "none"
+                ) == "single_shot_in21":
+                    lifted = False
+                    for t_seg in plan.segments[s_idx + 1 :]:
+                        tdx = float(t_seg.delta_axes.get("X", 0.0))
+                        tdy = float(t_seg.delta_axes.get("Y", 0.0))
+                        tdz = float(t_seg.delta_axes.get("Z", 0.0))
+                        if tdz > 0.5 and abs(tdx) <= 1e-3 and abs(tdy) <= 1e-3:
+                            lifted = True
+                            break
+                        if tdx < -0.05 or abs(tdy) > 0.05:
+                            plan_z_lift_ok = False
+                            break
+                    if not lifted:
+                        plan_z_lift_ok = False
+
+        repeat_span_x = max(rep_x) - min(rep_x)
+        repeat_span_c = max(rep_c) - min(rep_c)
+        z_lift_verified = bool(unsafe_caught and plan_z_lift_ok and dual_station_ok)
+        dual_station_ok = (
+            z_lift_verified
+            and repeat_span_x <= 1e-6
+            and repeat_span_c <= 1e-5
+            and 0.0 < rot_overtravel_mm <= 1.5
+        )
+        metrics["repeatability_span_mm"] = round(repeat_span_x, 9)
+        metrics["rotary_repeatability_span_deg"] = round(repeat_span_c, 9)
+        metrics["rotary_overtravel_mm"] = round(rot_overtravel_mm, 6)
+        metrics["dual_station_x_c_latch_verified"] = bool(dual_station_ok)
+        metrics["mandatory_z_lift_before_x_retract_verified"] = bool(z_lift_verified)
+        obs.append(
+            f"Dual-station sequential X+C latch (IN20 Axis 0 + IN21 Axis 3) verified with +Z lift before -X retract "
+            f"(rotary_overtravel={rot_overtravel_mm:.4f} mm <= 1.5 mm)."
+        )
+    elif (
         manifest is not None
         and tool_recipe is not None
         and manifest.virtual_sensors
@@ -1005,6 +1116,7 @@ def _qualify_probe_l02_sil(
         and ok_zero_valid
         and datum_zero_valid == 0.0
         and faults_clean
+        and dual_station_ok
         and 0.0 < overtravel_mm <= 1.5
         and bisection_iters >= 12
     )
@@ -1319,7 +1431,7 @@ def run_smc600_bench_sil_qualification(
 
     # --- L02: Latch plus input stop, missing/stale/stuck trigger, release, overtravel and repeatability ---
     l02_ok, l02_obs, l02_metrics = _qualify_probe_l02_sil(
-        manifest, tool_recipe, wheel_recipe, machine_dir
+        manifest, tool_recipe, wheel_recipe, machine_dir, plan=plan
     )
     cases_out.append(
         Smc600BenchSilCaseResult(

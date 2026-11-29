@@ -2087,8 +2087,13 @@ class GrindingSubtractivePlugin:
             else self._initial_z_max
         )
         origin = np.array([radius_mm * c_phi, radius_mm * s_phi, z_tip], dtype=np.float64)
-        normal = np.array([c_phi, s_phi, 0.0], dtype=np.float64)
-        u_axis = np.array([-s_phi, c_phi, 0.0], dtype=np.float64)
+        trailing_sign = -1.0 if int(query.get("trailing_sign", 1)) < 0 else 1.0
+        if trailing_sign < 0.0:
+            u_axis = np.array([s_phi, -c_phi, 0.0], dtype=np.float64)
+            normal = np.array([-c_phi, -s_phi, 0.0], dtype=np.float64)
+        else:
+            normal = np.array([c_phi, s_phi, 0.0], dtype=np.float64)
+            u_axis = np.array([-s_phi, c_phi, 0.0], dtype=np.float64)
         v_axis = np.array([0.0, 0.0, 1.0], dtype=np.float64)
         return origin, normal, u_axis, v_axis
 

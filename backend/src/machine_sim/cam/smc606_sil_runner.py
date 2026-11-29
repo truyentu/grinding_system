@@ -37,7 +37,7 @@ from machine_sim.certification.workspace_catalog import (
     GrinderWheelRecipe,
     wheel_recipe_to_tool_definition,
 )
-from machine_sim.core.geometry_builder import build_workpiece_blank_solid
+from machine_sim.core.geometry_builder import LinkSolid, build_workpiece_blank_solid
 from machine_sim.core.kinematic_tree import KinematicTreeSolver
 from machine_sim.core.manifest_schema import MachineManifest
 from machine_sim.drivers.plc_config_mapper import (
@@ -69,6 +69,7 @@ class Smc606SilVerificationReport(BaseModel):
     total_segments_executed: int
     total_plc_scans: int
     probe_in20_latched: bool
+    probe_in21_latched: bool = False
     probe_input_released_after_retract: bool
     probe_latched_axes: Dict[str, float] = Field(default_factory=dict)
     probe_stopped_axes: Dict[str, float] = Field(default_factory=dict)
@@ -183,6 +184,7 @@ def run_smc606_closed_loop_sil(
     steps_per_probe_segment: int = 12,
     steps_per_cut_segment: int = 2,
     steps_per_rapid_segment: int = 2,
+    initial_workpiece_solid: Optional[LinkSolid] = None,
 ) -> Smc606SilVerificationReport:
     """Execute `plan` over local `127.0.0.1` Modbus TCP SoftPLC into `SimSession.apply_plc_step`."""
     safe_host = _enforce_sil_loopback_only(host, allow_live_hardware)
@@ -214,10 +216,14 @@ def run_smc606_closed_loop_sil(
     session._plc_headless_sil_mode = True  # type: ignore[attr-defined]
     session.load_machine(load_mid)
 
-    wp_solid = build_workpiece_blank_solid(
-        diameter_mm=tool_recipe.effective_diameter_mm,
-        length_mm=tool_recipe.effective_length_mm,
-        stickout_mm=tool_recipe.effective_stickout_mm,
+    wp_solid = (
+        initial_workpiece_solid
+        if initial_workpiece_solid is not None
+        else build_workpiece_blank_solid(
+            diameter_mm=tool_recipe.effective_diameter_mm,
+            length_mm=tool_recipe.effective_length_mm,
+            stickout_mm=tool_recipe.effective_stickout_mm,
+        )
     )
     assert session.bundle is not None
     session.bundle.workpiece_solid = wp_solid
@@ -263,7 +269,12 @@ def run_smc606_closed_loop_sil(
             {
                 "diameter_mm": tool_recipe.effective_diameter_mm,
                 "length_mm": tool_recipe.effective_length_mm,
-                "stickout_mm": tool_recipe.effective_stickout_mm,
+                "stickout_mm": (
+                    float(wp_solid.local_bounds[1, 2])
+                    if initial_workpiece_solid is not None
+                    else tool_recipe.effective_stickout_mm
+                ),
+                "workpiece_solid": initial_workpiece_solid,
             }
         )
         session.plugin = sil_plugin
@@ -282,10 +293,17 @@ def run_smc606_closed_loop_sil(
     sync_engine: Optional[PlcLiveSyncEngine] = None
 
     total_scans = 0
-    probe_expected = any(s.phase == "probe_search_ltc0" for s in plan.segments)
+    ltc0_expected = any(s.phase == "probe_search_ltc0" for s in plan.segments)
+    ltc1_expected = any(s.phase == "probe_search_ltc1" for s in plan.segments)
+    probe_expected = ltc0_expected or ltc1_expected
+    ltc0_latched = False
+    ltc1_latched = False
     probe_latched = False
     probe_released = not probe_expected
     saw_retract_after_latch = False
+    active_station_waiting_release: Optional[str] = None
+    ltc0_released = not ltc0_expected
+    ltc1_released = not ltc1_expected
     probe_latched_axes: Dict[str, float] = {}
     probe_stopped_axes: Dict[str, float] = {}
     probe_overtravel_mm = 0.0
@@ -350,7 +368,7 @@ def run_smc606_closed_loop_sil(
                 active_sil_pocket = seg_pkt
 
             is_multiwheel_plan = len(pocket_wheel_assets) >= 2
-            if seg.phase == "probe_search_ltc0":
+            if seg.phase in ("probe_search_ltc0", "probe_search_ltc1"):
                 n_sub = max(4, int(steps_per_probe_segment))
             elif seg.is_rapid:
                 n_sub = (
@@ -433,17 +451,34 @@ def run_smc606_closed_loop_sil(
                         )
                     )
 
-                if seg.phase == "probe_search_ltc0" and coils_now["IN20_Probe"]:
+                if seg.phase in ("probe_search_ltc0", "probe_search_ltc1") and coils_now["IN20_Probe"]:
                     probe_latched = True
+                    probe_released = False
+                    if seg.phase == "probe_search_ltc0":
+                        ltc0_latched = True
+                        ltc0_released = False
+                        active_station_waiting_release = "ltc0"
+                    else:
+                        ltc1_latched = True
+                        ltc1_released = False
+                        active_station_waiting_release = "ltc1"
                     probe_stopped_axes = {k: round(float(v), 6) for k, v in cmd_axes.items()}
                     ev = session._plc_last_latch
                     if ev is not None:
                         probe_latched_axes = {
                             k: round(float(v), 6) for k, v in ev.latched_axes.items()
                         }
-                        probe_overtravel_mm = round(float(ev.overtravel_mm), 6)
-                        probe_overtravel_ok = (not ev.overtravel_exceeded) and (
-                            not coils_now["setter_overtravel_broken"]
+                        curr_actual_axes = {
+                            ax: float(ev.latched_axes.get(ax, cmd_axes.get(ax, 0.0)))
+                            for ax in manifest.axis_mapping
+                        }
+                        probe_overtravel_mm = max(
+                            probe_overtravel_mm, round(float(ev.overtravel_mm), 6)
+                        )
+                        probe_overtravel_ok = (
+                            probe_overtravel_ok
+                            and (not ev.overtravel_exceeded)
+                            and (not coils_now["setter_overtravel_broken"])
                         )
                     # Single-shot DSTP Input-Stop: halt remaining probe forward steps immediately!
                     break
@@ -451,7 +486,13 @@ def run_smc606_closed_loop_sil(
                 if probe_latched and seg.phase == "probe_retract":
                     saw_retract_after_latch = True
                     if not coils_now["IN20_Probe"]:
-                        probe_released = True
+                        if active_station_waiting_release == "ltc0":
+                            ltc0_released = True
+                            active_station_waiting_release = None
+                        elif active_station_waiting_release == "ltc1":
+                            ltc1_released = True
+                            active_station_waiting_release = None
+                        probe_released = ltc0_released and ltc1_released
         session.flush_plc_sil_stroke()
     finally:
         if sync_engine is not None:
@@ -504,9 +545,13 @@ def run_smc606_closed_loop_sil(
     flute_results: List[FluteCertificationResult] = []
     if resolved_targets.check_endface_metrology:
         ef_u_max = (
-            round(2.15 * float(resolved_targets.target_land_width_mm), 4)
-            if resolved_targets.check_radial_metrology
-            else None
+            float(resolved_targets.endface_u_max_mm)
+            if resolved_targets.endface_u_max_mm is not None
+            else (
+                round(2.15 * float(resolved_targets.target_land_width_mm), 4)
+                if resolved_targets.check_radial_metrology
+                else None
+            )
         )
         for idx_f, c_cmd in enumerate(c_cmd_list, start=1):
             phi_deg = round((phi_wh_ref - c_joint_sign * float(c_cmd)) % 360.0, 5)
@@ -515,6 +560,7 @@ def run_smc606_closed_loop_sil(
                 "flute_angle_deg": phi_deg,
                 "min_land_width_mm": resolved_targets.min_land_width_mm,
                 "max_apex_drop_mm": resolved_targets.max_apex_drop_mm,
+                "trailing_sign": int(resolved_targets.trailing_relief_sign),
             }
             if ef_u_max is not None:
                 ef_q["u_max"] = ef_u_max
@@ -655,10 +701,12 @@ def run_smc606_closed_loop_sil(
     failure_reasons: List[str] = []
     if unsafe_sil_tool_change:
         failure_reasons.append("SIL multi-wheel swap executed while spindle_on=True.")
-    if probe_expected and (not probe_latched):
+    if ltc0_expected and (not ltc0_latched):
         failure_reasons.append("IN20 setter probe failed to latch during probe_search_ltc0.")
-    if probe_expected and (not probe_released):
-        failure_reasons.append("IN20 setter probe coil failed to release after probe_retract.")
+    if ltc1_expected and (not ltc1_latched):
+        failure_reasons.append("IN21 rotary setter probe failed to latch during probe_search_ltc1.")
+    if probe_expected and (not (ltc0_released and ltc1_released)):
+        failure_reasons.append("Setter probe coil failed to release after probe_retract.")
     if not probe_overtravel_ok:
         failure_reasons.append(f"Setter probe overtravel exceeded ({probe_overtravel_mm:.4f} mm).")
     if critical_crash_count > 0 or group_stop_triggered:
@@ -699,8 +747,9 @@ def run_smc606_closed_loop_sil(
         program_name=plan.program_name,
         total_segments_executed=len(plan.segments),
         total_plc_scans=total_scans,
-        probe_in20_latched=probe_latched,
-        probe_input_released_after_retract=probe_released,
+        probe_in20_latched=(ltc0_latched if ltc0_expected else probe_latched),
+        probe_in21_latched=ltc1_latched,
+        probe_input_released_after_retract=(ltc0_released and ltc1_released),
         probe_latched_axes=probe_latched_axes,
         probe_stopped_axes=probe_stopped_axes,
         probe_overtravel_mm=probe_overtravel_mm,

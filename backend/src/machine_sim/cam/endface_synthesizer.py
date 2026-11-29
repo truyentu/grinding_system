@@ -69,6 +69,7 @@ SegmentPhase = Literal[
     "home",
     "probe_approach",
     "probe_search_ltc0",
+    "probe_search_ltc1",
     "probe_retract",
     "tool_change",
     "rotary_index",
@@ -163,7 +164,9 @@ class Smc606MotionSegment(BaseModel):
     spindle_on: bool
     is_rapid: bool
     arm_probe: bool
-    latch_mode: Optional[Literal["single_shot_in20"]] = None
+    latch_mode: Optional[
+        Literal["single_shot_in20", "single_shot_in21", "dual_station_in20_in21"]
+    ] = None
     gcode_line: Optional[int] = None
 
 
@@ -177,7 +180,9 @@ class Smc606MotionPlan(BaseModel):
     machine_id: str
     program_name: str
     allow_live_hardware: Literal[False] = False
-    latch_mode: Literal["single_shot_in20"] = "single_shot_in20"
+    latch_mode: Literal[
+        "single_shot_in20", "single_shot_in21", "dual_station_in20_in21"
+    ] = "single_shot_in20"
     feed_metric_policy: Literal[
         "per_domain_no_mixed_mm_deg",
         "helical_contact_arc_mm_pvt",

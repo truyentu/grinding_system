@@ -84,6 +84,8 @@ class CertificationTargets(BaseModel):
     min_land_width_mm: float = Field(default=0.30, gt=0.0)
     max_apex_drop_mm: float = Field(default=0.25, gt=0.0)
     slice_radius_mm: Optional[float] = Field(default=None, gt=0.0)
+    endface_u_max_mm: Optional[float] = Field(default=None, gt=0.0)
+    trailing_relief_sign: int = 1
 
     # M13.2 Transverse Radial 2D Cross-Section Metrology Targets (`Z_work = z_slice`)
     check_radial_metrology: bool = False
@@ -498,6 +500,16 @@ def _infer_workhead_reference_azimuth_deg(
         else solver.solve(best_f.axes, enforce_limits=False)
     )
     z_col = kin_st.work_to_tool[:3, 2]
+    if abs(float(z_col[2])) < 0.25:
+        horiz_sp = math.hypot(float(z_col[0]), float(z_col[1]))
+        phi_frame = (
+            math.degrees(math.atan2(float(z_col[1]), float(z_col[0]))) % 360.0
+            if horiz_sp > 1e-4
+            else 90.0
+        )
+        c_actual = float(best_f.axes.get("C", commanded_c1_deg))
+        return (phi_frame + c_joint_sign * c_actual) % 360.0
+
     n_f = z_col if float(z_col[2]) >= 0.0 else -z_col
     horiz = math.hypot(float(n_f[0]), float(n_f[1]))
     if horiz <= 1e-4:
@@ -1353,6 +1365,7 @@ def run_grinder_cam_certification(
     max_steps_per_block: int = 4,
     output_dir: Optional[Union[str, Path]] = None,
     wheel_library_dir: Path = DEFAULT_WORKSPACE_WHEEL_LIB_DIR,
+    initial_workpiece_solid: Optional[LinkSolid] = None,
 ) -> Tuple[GrinderCertificationReport, bytes, str, List[FrameRecord], GrindingSubtractivePlugin]:
     """Execute the complete closed-loop Grinder CAM Certification Gate (`allow_live_hardware=False`)."""
     t_start = time.perf_counter()
@@ -1404,10 +1417,14 @@ def run_grinder_cam_certification(
         solids["grinding_wheel"] = build_tool_link_solid(w_def)
         active_wheel_tool_id = w_def.tool_id
 
-    workpiece_solid = build_workpiece_blank_solid(
-        diameter_mm=tool_recipe.effective_diameter_mm,
-        length_mm=tool_recipe.effective_length_mm,
-        stickout_mm=tool_recipe.effective_stickout_mm,
+    workpiece_solid = (
+        initial_workpiece_solid
+        if initial_workpiece_solid is not None
+        else build_workpiece_blank_solid(
+            diameter_mm=tool_recipe.effective_diameter_mm,
+            length_mm=tool_recipe.effective_length_mm,
+            stickout_mm=tool_recipe.effective_stickout_mm,
+        )
     )
 
     solver = KinematicTreeSolver(manifest)
@@ -1509,7 +1526,12 @@ def run_grinder_cam_certification(
         {
             "diameter_mm": tool_recipe.effective_diameter_mm,
             "length_mm": tool_recipe.effective_length_mm,
-            "stickout_mm": tool_recipe.effective_stickout_mm,
+            "stickout_mm": (
+                float(workpiece_solid.local_bounds[1, 2])
+                if initial_workpiece_solid is not None
+                else tool_recipe.effective_stickout_mm
+            ),
+            "workpiece_solid": initial_workpiece_solid,
         }
     )
 
@@ -1761,9 +1783,13 @@ def run_grinder_cam_certification(
     flute_results: List[FluteCertificationResult] = []
     if resolved_targets.check_endface_metrology:
         ef_u_max = (
-            round(2.15 * float(resolved_targets.target_land_width_mm), 4)
-            if resolved_targets.check_radial_metrology
-            else None
+            float(resolved_targets.endface_u_max_mm)
+            if resolved_targets.endface_u_max_mm is not None
+            else (
+                round(2.15 * float(resolved_targets.target_land_width_mm), 4)
+                if resolved_targets.check_radial_metrology
+                else None
+            )
         )
         for idx_f, c_cmd in enumerate(c_cmd_list, start=1):
             phi_deg = round((phi_wh_ref - c_joint_sign * float(c_cmd)) % 360.0, 5)
@@ -1772,6 +1798,7 @@ def run_grinder_cam_certification(
                 "flute_angle_deg": phi_deg,
                 "min_land_width_mm": resolved_targets.min_land_width_mm,
                 "max_apex_drop_mm": resolved_targets.max_apex_drop_mm,
+                "trailing_sign": int(resolved_targets.trailing_relief_sign),
             }
             if ef_u_max is not None:
                 ef_q["u_max"] = ef_u_max

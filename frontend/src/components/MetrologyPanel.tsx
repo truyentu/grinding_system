@@ -12,9 +12,12 @@ import {
   buildCertificationArtifactUrl,
   buildSmc600PackageArtifactUrl,
   buildSmc600PvtArtifactUrl,
+  formatMrAe20DualWheelMetrics,
+  formatMrAe20ProbingSummary,
   formatSignedDelta,
   formatSmc600PackageBadge,
   formatSmc600PvtBadge,
+  isMrAe20DualWheelMachine,
   isSmc600PackageReadyForExport,
   isSmc600PvtReadyForExport,
   resolveSliceModeKpiDeltas,
@@ -111,6 +114,16 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
       null,
     [certificationReport, selectedFluteIndex],
   );
+
+  useEffect(() => {
+    if (effectiveSliceMode === "endface") {
+      if (activeCertFlute) {
+        setFluteAngleInput(String(activeCertFlute.slice_azimuth_deg));
+      } else if (isMrAe20DualWheelMachine(machineId)) {
+        setFluteAngleInput("90.0");
+      }
+    }
+  }, [activeCertFlute, effectiveSliceMode, machineId]);
 
   const activeRadialFlute = useMemo(
     () =>
@@ -244,11 +257,18 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
     const radiusMm =
       Number.isFinite(parsedRadius) && parsedRadius > 0 ? parsedRadius : 4.5;
 
+    const useTransverseSign =
+      certificationReport?.targets.trailing_relief_sign === -1 ||
+      isMrAe20DualWheelMachine(machineId);
+    const efUMax = certificationReport?.targets.endface_u_max_mm ?? null;
+
     onInspectMetrology({
       slice_mode: "endface",
       radius_mm: radiusMm,
       flute_angle_deg: fluteAngleDeg,
       min_land_width_mm: 0.3,
+      ...(useTransverseSign ? { trailing_sign: -1 as const } : {}),
+      ...(typeof efUMax === "number" && efUMax > 0 ? { u_max: efUMax } : {}),
       plane_origin: null,
       plane_normal: null,
     });
@@ -409,6 +429,54 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
                 {certificationReport.tool_recipe.pitch_mode.toUpperCase()}
               </span>
             </div>
+
+            {(certificationReport.probing_summary ||
+              certificationReport.dualwheel_summary) && (
+              <div
+                style={{
+                  padding: "5px 7px",
+                  borderRadius: 5,
+                  background: "rgba(15, 23, 42, 0.72)",
+                  border: "1px solid #0284c7",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 2.5,
+                  fontSize: 9.5,
+                  fontFamily:
+                    "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  color: "#e2e8f0",
+                }}
+              >
+                {certificationReport.probing_summary && (() => {
+                  const pView = formatMrAe20ProbingSummary(
+                    certificationReport.probing_summary,
+                  );
+                  return (
+                    <>
+                      <strong style={{ color: "#6ee7b7" }}>
+                        {pView.accuracyBadge}
+                      </strong>
+                      <div>{pView.latchedX0Label}</div>
+                      <div>{pView.recoveredFlutesLabel}</div>
+                    </>
+                  );
+                })()}
+                {certificationReport.dualwheel_summary && (() => {
+                  const dView = formatMrAe20DualWheelMetrics(
+                    certificationReport.dualwheel_summary,
+                  );
+                  return (
+                    <>
+                      <div style={{ color: "#7dd3fc" }}>{dView.gashLabel}</div>
+                      <div>{dView.secondaryPrimaryZLabel}</div>
+                      <div style={{ color: "#94a3b8" }}>
+                        {dView.wheelRadiiLabel}
+                      </div>
+                    </>
+                  );
+                })()}
+              </div>
+            )}
 
             {/* M13.3 + M14.3 Slice Mode Switcher: End-Face vs Radial OD vs Ball/Corner Profile */}
             {(radialSlices.length > 0 || ballResults.length > 0) && (

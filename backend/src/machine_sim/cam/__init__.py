@@ -1,4 +1,4 @@
-"""Parametric End-Face, Helical, Fluting-from-Solid & 5-Axis CAM Synthesizers, SMC600 Posts & SIL Suite (M11..M15)."""
+"""Parametric End-Face, Helical, Fluting-from-Solid, 5-Axis & Real MR-AE20 Dual-Wheel CAM, SMC600 Posts & SIL Suite (M11..M16)."""
 
 from machine_sim.cam.ballnose_5axis_synthesizer import (
     BallNoseCamParams,
@@ -33,6 +33,23 @@ from machine_sim.cam.helical_flute_synthesizer import (
     HelicalRegrindSynthesisResult,
     compute_helical_delta_c_deg,
     synthesize_helical_regrind_cam,
+)
+from machine_sim.cam.mr_ae20_dualwheel_synthesizer import (
+    MrAe20DualWheelCamParams,
+    MrAe20DualWheelSynthesisResult,
+    compute_secant_midpoint_wheel_z_mm,
+    run_mr_ae20_dualwheel_sil,
+    synthesize_mr_ae20_dualwheel_cam,
+)
+from machine_sim.cam.mr_ae20_probing import (
+    MrAe20MountingUncertainty,
+    MrAe20ProbingConfig,
+    MrAe20ProbingResult,
+    RotaryProbeSafetyViolationError,
+    apply_setter_offset_to_manifest,
+    build_prefluted_endmill_solid,
+    run_mr_ae20_two_station_probing,
+    validate_five_step_rotary_probe_sequence,
 )
 from machine_sim.cam.smc600_basic_post import (
     Smc600BasicStaticAuditReport,
@@ -87,6 +104,12 @@ __all__ = [
     "HelicalCycleMode",
     "HelicalRegrindParams",
     "HelicalRegrindSynthesisResult",
+    "MrAe20DualWheelCamParams",
+    "MrAe20DualWheelSynthesisResult",
+    "MrAe20MountingUncertainty",
+    "MrAe20ProbingConfig",
+    "MrAe20ProbingResult",
+    "RotaryProbeSafetyViolationError",
     "Smc600BasicStaticAuditReport",
     "Smc600BenchSilCaseResult",
     "Smc600BenchSilReport",
@@ -110,16 +133,21 @@ __all__ = [
     "Smc606MotionSegment",
     "Smc606SilVerificationReport",
     "TProfileTiming",
+    "apply_setter_offset_to_manifest",
+    "build_prefluted_endmill_solid",
     "compile_smc600_basic_package",
     "compile_smc600_pvt_package",
     "compute_helical_delta_c_deg",
     "compute_helical_t_profile_timing",
+    "compute_secant_midpoint_wheel_z_mm",
     "compute_swept_5axis_t_profile_timing",
     "compute_t_profile_timing",
     "default_axis_limits_for_manifest",
     "load_smc600_sdk_symbol_index",
     "render_smc600_bench_sil_markdown",
     "render_smc600_pvt_bench_sil_markdown",
+    "run_mr_ae20_dualwheel_sil",
+    "run_mr_ae20_two_station_probing",
     "run_smc600_bench_sil_qualification",
     "run_smc600_pvt_bench_sil",
     "run_smc606_closed_loop_sil",
@@ -127,7 +155,9 @@ __all__ = [
     "synthesize_endface_cam",
     "synthesize_fluting_from_solid_cam",
     "synthesize_helical_regrind_cam",
+    "synthesize_mr_ae20_dualwheel_cam",
     "unwrap_flute_c_angles_deg",
+    "validate_five_step_rotary_probe_sequence",
     "verify_pvt_table_kinematics",
     "verify_smc600_basic_source",
 ]

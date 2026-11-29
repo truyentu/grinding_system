@@ -855,6 +855,8 @@ export interface MetrologyQueryDTO {
   radius_mm?: number;
   flute_angle_deg?: number;
   min_land_width_mm?: number;
+  u_max?: number | null;
+  trailing_sign?: -1 | 1;
   plane_origin?: Vec3 | null;
   plane_normal?: Vec3 | null;
 }
@@ -1338,6 +1340,8 @@ export interface CertificationTargetsDTO {
   min_web_thickness_ratio?: number;
   max_web_thickness_ratio?: number;
   max_rake_hook_deg?: number;
+  endface_u_max_mm?: number | null;
+  trailing_relief_sign?: -1 | 1;
 }
 
 export interface DatumCertificationSummaryDTO {
@@ -1530,6 +1534,8 @@ export interface GrinderCertificationReportDTO {
   smc600_package?: Smc600PackageSummaryDTO | null;
   pvt_package?: Smc600PvtPackageSummaryDTO | null;
   pvt_bench_sil?: Smc600PvtBenchSilSummaryDTO | null;
+  probing_summary?: MrAe20ProbingSummaryDTO | null;
+  dualwheel_summary?: MrAe20DualWheelSummaryDTO | null;
 }
 
 export interface GrinderCertificationRunRequestDTO {
@@ -1604,13 +1610,58 @@ export const FLUTING_END_GEOMETRY_MODES = [
 export type FlutingEndGeometryMode =
   (typeof FLUTING_END_GEOMETRY_MODES)[number];
 
+export const MR_AE20_DUALWHEEL_CYCLE_MODES = [
+  "mr_ae20_dualwheel_m16",
+] as const;
+export type MrAe20DualWheelCycleMode =
+  (typeof MR_AE20_DUALWHEEL_CYCLE_MODES)[number];
+
 export type CamSynthesisMode =
   | "endface_m11"
   | HelicalCycleMode
   | BallNoseCycleMode
-  | FlutingFromSolidCycleMode;
+  | FlutingFromSolidCycleMode
+  | MrAe20DualWheelCycleMode;
 
 export type Smc600LatchFamily = "channel_20170308" | "legacy_axis";
+
+export interface MrAe20ProbingSummaryDTO {
+  latched_x0_mm: number;
+  measured_stickout_mm: number;
+  nominal_stickout_mm: number;
+  stickout_offset_measured_mm?: number;
+  stickout_error_um: number;
+  c0_datum_deg: number;
+  c0_error_deg: number;
+  symmetry_period_deg?: number;
+  latched_c_raw_deg: number[];
+  flute_c_angles_deg: number[];
+  recovered_commanded_c_deg: number[];
+  helix_twist_comp_deg: number;
+  elevation_comp_deg: number;
+  axial_overtravel_mm: number;
+  rotary_overtravel_mm: number;
+  max_peripheral_sweep_mm?: number;
+  safe_z_lift_verified: boolean;
+}
+
+export interface MrAe20DualWheelSummaryDTO {
+  wheel1_wear_mm: number;
+  wheel2_wear_mm: number;
+  wheel1_effective_radius_mm: number;
+  wheel2_effective_radius_mm: number;
+  wheel2_width_mm: number;
+  z_wheel_primary_world_mm: number;
+  z_wheel_secondary_world_mm: number;
+  z_axis_primary_mm: number;
+  z_axis_secondary_mm: number;
+  x_axis_primary_finish_mm: number;
+  x_axis_secondary_finish_mm: number;
+  min_y_inner_edge_mm: number;
+  used_y_step_traverse: boolean;
+  gash_removed_volume_mm3: number;
+  secondary_land_span_mm: number;
+}
 
 export interface Smc600PvtPackageSummaryDTO {
   controller_family: "SMC604-BAS" | "SMC606-BAS";
@@ -1636,6 +1687,7 @@ export interface Smc600PackageSummaryDTO {
   allow_live_hardware: false;
   hardware_connected: false;
   latch_family: Smc600LatchFamily;
+  dual_station_latch?: boolean;
   basic_sha256: string;
   static_audit_pass: boolean;
   sdk_export_count: number;
@@ -1689,6 +1741,15 @@ export interface FlutingFromSolidParamsDTO extends EndfaceCamParamsDTO {
   helix_angle_deg?: number | null;
 }
 
+export interface MrAe20DualWheelParamsDTO extends EndfaceCamParamsDTO {
+  stickout_offset_mm: number;
+  actual_c0_deg: number;
+  wheel1_wear_mm: number;
+  wheel2_wear_mm: number;
+  wheel2_width_mm: number;
+  helix_angle_deg?: number | null;
+}
+
 export interface Smc606MotionSegmentDTO {
   segment_index: number;
   phase: string;
@@ -1712,7 +1773,7 @@ export interface Smc606MotionSegmentDTO {
   spindle_on: boolean;
   is_rapid: boolean;
   arm_probe: boolean;
-  latch_mode?: "single_shot_in20" | null;
+  latch_mode?: "single_shot_in20" | "single_shot_in21" | null;
   gcode_line?: number | null;
   [key: string]: unknown;
 }
@@ -1723,7 +1784,7 @@ export interface Smc606MotionPlanDTO {
   machine_id: string;
   program_name: string;
   allow_live_hardware: false;
-  latch_mode: "single_shot_in20";
+  latch_mode: "single_shot_in20" | "dual_station_in20_in21";
   feed_metric_policy:
     | "per_domain_no_mixed_mm_deg"
     | "helical_contact_arc_mm_pvt"
@@ -1743,6 +1804,11 @@ export interface GrinderCamSynthesizeRequestDTO {
   flute_c_angles_deg?: number[] | null;
   c0_datum_deg?: number | null;
   helix_angle_deg?: number | null;
+  stickout_offset_mm?: number;
+  actual_c0_deg?: number;
+  wheel1_wear_mm?: number;
+  wheel2_wear_mm?: number;
+  wheel2_width_mm?: number;
   wheel_recipe_id?: string | null;
   wheel_wear_mm?: number | null;
   relief_wheel_recipe_id?: string | null;
@@ -1790,9 +1856,12 @@ export interface GrinderCamSynthesizeResponseDTO
     | EndfaceCamParamsDTO
     | HelicalRegrindParamsDTO
     | BallNoseCamParamsDTO
-    | FlutingFromSolidParamsDTO;
+    | FlutingFromSolidParamsDTO
+    | MrAe20DualWheelParamsDTO;
   smc600_package?: Smc600PackageSummaryDTO | null;
   pvt_package?: Smc600PvtPackageSummaryDTO | null;
   pvt_bench_sil?: Smc600PvtBenchSilSummaryDTO | null;
+  probing_summary?: MrAe20ProbingSummaryDTO | null;
+  dualwheel_summary?: MrAe20DualWheelSummaryDTO | null;
   sil_report?: Record<string, unknown>;
 }

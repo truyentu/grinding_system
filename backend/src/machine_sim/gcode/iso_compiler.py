@@ -940,8 +940,14 @@ def _parse_gcode_core(
                         duration_s = max(0.05, 60.0 * rot_max / 7200.0)
                 elif active_motion == "G38.2":
                     action_type = "probe_latch"
-                    f_mm_min = max(feed_value * unit_scale, 1e-6) if feed_value > 0.0 else 50.0
-                    duration_s = 60.0 * lin_dist / f_mm_min if lin_dist > 1e-9 else 0.0
+                    if lin_dist > 1e-9:
+                        f_mm_min = max(feed_value * unit_scale, 1e-6) if feed_value > 0.0 else 50.0
+                        duration_s = 60.0 * lin_dist / f_mm_min
+                    elif rot_max > 1e-9:
+                        f_deg_min = max(feed_value, 1e-6) if feed_value > 0.0 else 180.0
+                        duration_s = 60.0 * rot_max / f_deg_min
+                    else:
+                        duration_s = 0.0
                 else:
                     action_type = "linear_cut"
                     if feed_mode == "G93":
