@@ -36,18 +36,22 @@ from machine_sim.cam.helical_flute_synthesizer import (
 )
 from machine_sim.cam.mr_ae20_dualwheel_synthesizer import (
     MrAe20DualWheelCamParams,
+    MrAe20DualWheelCycleMode,
     MrAe20DualWheelSynthesisResult,
     compute_secant_midpoint_wheel_z_mm,
     run_mr_ae20_dualwheel_sil,
     synthesize_mr_ae20_dualwheel_cam,
 )
 from machine_sim.cam.mr_ae20_probing import (
+    DualWheelCalibrationResult,
+    DualWheelDressingCalibration,
     MrAe20MountingUncertainty,
     MrAe20ProbingConfig,
     MrAe20ProbingResult,
     RotaryProbeSafetyViolationError,
     apply_setter_offset_to_manifest,
     build_prefluted_endmill_solid,
+    calibrate_dualwheel_pack,
     run_mr_ae20_two_station_probing,
     validate_five_step_rotary_probe_sequence,
 )
@@ -95,6 +99,8 @@ __all__ = [
     "BallNoseCamParams",
     "BallNoseCamSynthesisResult",
     "BallNoseCycleMode",
+    "DualWheelCalibrationResult",
+    "DualWheelDressingCalibration",
     "EndGeometryMode",
     "EndfaceCamParams",
     "EndfaceCamSynthesisResult",
@@ -105,6 +111,7 @@ __all__ = [
     "HelicalRegrindParams",
     "HelicalRegrindSynthesisResult",
     "MrAe20DualWheelCamParams",
+    "MrAe20DualWheelCycleMode",
     "MrAe20DualWheelSynthesisResult",
     "MrAe20MountingUncertainty",
     "MrAe20ProbingConfig",
@@ -135,6 +142,7 @@ __all__ = [
     "TProfileTiming",
     "apply_setter_offset_to_manifest",
     "build_prefluted_endmill_solid",
+    "calibrate_dualwheel_pack",
     "compile_smc600_basic_package",
     "compile_smc600_pvt_package",
     "compute_helical_delta_c_deg",

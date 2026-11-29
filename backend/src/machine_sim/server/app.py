@@ -60,6 +60,7 @@ from machine_sim.builder import (
 from machine_sim.cam import (
     BallNoseCamParams,
     BallNoseCycleMode,
+    DualWheelDressingCalibration,
     EndfaceCamParams,
     EndGeometryMode,
     FlutingCycleMode,
@@ -67,6 +68,7 @@ from machine_sim.cam import (
     HelicalCycleMode,
     HelicalRegrindParams,
     MrAe20DualWheelCamParams,
+    MrAe20DualWheelCycleMode,
     MrAe20MountingUncertainty,
     Smc606MotionPlan,
     compile_smc600_basic_package,
@@ -535,6 +537,14 @@ class MrAe20DualWheelSynthesizeRequest(BaseModel):
     flute_c_angles_deg: Optional[List[float]] = None
     c0_datum_deg: Optional[float] = None
     helix_angle_deg: Optional[float] = Field(default=None, gt=-85.0, lt=85.0)
+    cycle_mode: MrAe20DualWheelCycleMode = "endface_only"
+    verify_all_flutes_integrity: bool = False
+    max_radial_runout_mm: float = Field(default=0.06, gt=0.002, le=1.0)
+    max_radial_chip_mm: float = Field(default=0.08, gt=0.002, le=1.5)
+    dressing_calibration: Optional[Dict[str, Any]] = None
+    include_corner_chamfer: bool = False
+    chamfer_width_mm: float = Field(default=0.35, gt=0.05, le=4.0)
+    chamfer_angle_deg: float = Field(default=45.0, ge=15.0, le=75.0)
     stickout_offset_mm: float = Field(default=0.0, ge=-1.5, le=1.5)
     actual_c0_deg: float = Field(default=0.0, ge=-720.0, le=720.0)
     wheel1_wear_mm: float = Field(default=0.0, ge=0.0, le=12.0)
@@ -558,6 +568,7 @@ class MrAe20DualWheelSynthesizeRequest(BaseModel):
     sync_to_session: bool = True
     run_sil_verification: bool = False
     include_smc600_package: bool = True
+    include_pvt_package: bool = True
     latch_family: LatchFamily = "channel_20170308"
     allow_live_hardware: bool = False
 
@@ -6661,7 +6672,20 @@ def create_app(
                 if body.plunge_feed_mm_min is not None
                 else max(25.0, round(0.55 * float(body.cut_feed_mm_min), 3))
             )
+            dress_cal_opt = (
+                DualWheelDressingCalibration.model_validate(body.dressing_calibration)
+                if body.dressing_calibration is not None
+                else None
+            )
             dw_params = MrAe20DualWheelCamParams(
+                cycle_mode=body.cycle_mode,
+                verify_all_flutes_integrity=body.verify_all_flutes_integrity,
+                max_radial_runout_mm=body.max_radial_runout_mm,
+                max_radial_chip_mm=body.max_radial_chip_mm,
+                dressing_calibration=dress_cal_opt,
+                include_corner_chamfer=body.include_corner_chamfer,
+                chamfer_width_mm=body.chamfer_width_mm,
+                chamfer_angle_deg=body.chamfer_angle_deg,
                 wheel1_nominal_diameter_mm=body.wheel1_nominal_diameter_mm,
                 wheel2_nominal_diameter_mm=body.wheel2_nominal_diameter_mm,
                 wheel1_wear_mm=body.wheel1_wear_mm,
@@ -6686,15 +6710,23 @@ def create_app(
         except (ValidationError, ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+        prog_prefix = (
+            "m16_dualwheel"
+            if body.cycle_mode == "endface_only"
+            else f"m17_{body.cycle_mode}"
+        )
         resolved_prog_name = (
             (body.program_name or "").strip()
-            or f"m16_dualwheel_{bundle.machine_id}_{resolved_tool.recipe_id}.nc"
+            or f"{prog_prefix}_{bundle.machine_id}_{resolved_tool.recipe_id}.nc"
         )
 
         def _exec_dualwheel_synthesize() -> Tuple[
             Any,
             Any,
             Optional[Any],
+            Optional[Any],
+            Optional[Any],
+            str,
             Optional[Any],
             Optional[Any],
             str,
@@ -6738,29 +6770,53 @@ def create_app(
                 if body.run_sil_verification
                 else None
             )
+            has_helical_pvt = any(
+                seg.motion_domain in ("xyz_c_helical", "xyz_b_c_swept")
+                for seg in syn_res.motion_plan.segments
+            )
             smc_pkg_opt: Optional[Any] = None
             bench_sil_opt: Optional[Any] = None
             bench_sil_md_str = ""
+            pvt_pkg_opt: Optional[Any] = None
+            pvt_bench_opt: Optional[Any] = None
+            pvt_bench_md_str = ""
             if (
-                body.include_smc600_package
-                and syn_res.certification.verdict == "PASS"
+                syn_res.certification.verdict == "PASS"
                 and syn_res.certification.smc604_606_release_authorized
             ):
-                smc_pkg_opt = compile_smc600_basic_package(
-                    syn_res.motion_plan,
-                    syn_res.certification,
-                    latch_family=body.latch_family,
-                    allow_live_hardware=False,
-                )
-                bench_sil_opt = run_smc600_bench_sil_qualification(
-                    plan=syn_res.motion_plan,
-                    manifest=syn_res.effective_manifest,
-                    tool_recipe=syn_res.tool_recipe,
-                    host="127.0.0.1",
-                    allow_live_hardware=False,
-                    machine_dir=bundle.machine_dir,
-                )
-                bench_sil_md_str = render_smc600_bench_sil_markdown(bench_sil_opt)
+                if has_helical_pvt and body.include_pvt_package:
+                    pvt_pkg_opt = compile_smc600_pvt_package(
+                        syn_res.motion_plan,
+                        syn_res.certification,
+                        latch_family=body.latch_family,
+                        allow_live_hardware=False,
+                    )
+                    pvt_bench_opt = run_smc600_pvt_bench_sil(
+                        pvt_pkg_opt,
+                        plan=syn_res.motion_plan,
+                        manifest=syn_res.effective_manifest,
+                        tool_recipe=syn_res.tool_recipe,
+                        host="127.0.0.1",
+                        allow_live_hardware=False,
+                        machine_dir=bundle.machine_dir,
+                    )
+                    pvt_bench_md_str = render_smc600_pvt_bench_sil_markdown(pvt_bench_opt)
+                elif (not has_helical_pvt) and body.include_smc600_package:
+                    smc_pkg_opt = compile_smc600_basic_package(
+                        syn_res.motion_plan,
+                        syn_res.certification,
+                        latch_family=body.latch_family,
+                        allow_live_hardware=False,
+                    )
+                    bench_sil_opt = run_smc600_bench_sil_qualification(
+                        plan=syn_res.motion_plan,
+                        manifest=syn_res.effective_manifest,
+                        tool_recipe=syn_res.tool_recipe,
+                        host="127.0.0.1",
+                        allow_live_hardware=False,
+                        machine_dir=bundle.machine_dir,
+                    )
+                    bench_sil_md_str = render_smc600_bench_sil_markdown(bench_sil_opt)
             return (
                 syn_res,
                 compile_res_obj,
@@ -6768,6 +6824,9 @@ def create_app(
                 smc_pkg_opt,
                 bench_sil_opt,
                 bench_sil_md_str,
+                pvt_pkg_opt,
+                pvt_bench_opt,
+                pvt_bench_md_str,
             )
 
         try:
@@ -6778,6 +6837,9 @@ def create_app(
                 smc_pkg_opt,
                 bench_sil_opt,
                 bench_sil_md_str,
+                pvt_pkg_opt,
+                pvt_bench_opt,
+                pvt_bench_md_str,
             ) = await asyncio.to_thread(_exec_dualwheel_synthesize)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -6793,19 +6855,34 @@ def create_app(
             stl_bytes=syn_res.stl_bytes,
             nc_bytes=syn_res.gcode_text.encode("utf-8"),
             smc606_bytes=syn_res.motion_plan.model_dump_json(indent=2).encode("utf-8"),
-            bas_bytes=smc_pkg_opt.basic_source.encode("utf-8") if smc_pkg_opt is not None else b"",
+            pvt_bytes=(
+                pvt_pkg_opt.pvt_json_text.encode("utf-8") if pvt_pkg_opt is not None else b""
+            ),
+            bas_bytes=(
+                pvt_pkg_opt.basic_source.encode("utf-8")
+                if pvt_pkg_opt is not None
+                else (
+                    smc_pkg_opt.basic_source.encode("utf-8") if smc_pkg_opt is not None else b""
+                )
+            ),
             hmi_recipe_bytes=(
                 smc_pkg_opt.hmi_recipe.model_dump_json(indent=2).encode("utf-8")
                 if smc_pkg_opt is not None
                 else b""
             ),
             bench_sil_json_bytes=(
-                bench_sil_opt.model_dump_json(indent=2).encode("utf-8")
-                if bench_sil_opt is not None
-                else b""
+                pvt_bench_opt.model_dump_json(indent=2).encode("utf-8")
+                if pvt_bench_opt is not None
+                else (
+                    bench_sil_opt.model_dump_json(indent=2).encode("utf-8")
+                    if bench_sil_opt is not None
+                    else b""
+                )
             ),
             bench_sil_md_bytes=(
-                bench_sil_md_str.encode("utf-8") if bench_sil_opt is not None else b""
+                pvt_bench_md_str.encode("utf-8")
+                if pvt_bench_opt is not None
+                else (bench_sil_md_str.encode("utf-8") if bench_sil_opt is not None else b"")
             ),
         )
 
@@ -6931,13 +7008,19 @@ def create_app(
             "rotary_overtravel_mm": rot_ots[-1] if rot_ots else syn_res.probing.max_overtravel_mm,
             "max_peripheral_sweep_mm": syn_res.probing.max_peripheral_sweep_mm,
             "safe_z_lift_verified": syn_res.probing.z_lifted_before_x_retract,
+            "all_flutes_integrity_verified": syn_res.probing.all_flutes_integrity_verified,
+            "detected_flute_count": syn_res.probing.detected_flute_count,
+            "radial_runout_est_mm": syn_res.probing.radial_runout_est_mm,
+            "max_flute_pitch_residual_deg": syn_res.probing.max_flute_pitch_residual_deg,
         }
         payload["dualwheel_summary"] = {
+            "cycle_mode": syn_res.cycle_mode,
             "wheel1_wear_mm": syn_res.params.wheel1_wear_mm,
             "wheel2_wear_mm": syn_res.params.wheel2_wear_mm,
             "wheel1_effective_radius_mm": syn_res.wheel1_effective_radius_mm,
             "wheel2_effective_radius_mm": syn_res.wheel2_effective_radius_mm,
             "wheel2_width_mm": syn_res.wheel2_width_mm,
+            "wheel1_spacer_clearance_mm": syn_res.wheel1_spacer_clearance_mm,
             "z_wheel_primary_world_mm": syn_res.z_wheel_primary_world_mm,
             "z_wheel_secondary_world_mm": syn_res.z_wheel_secondary_world_mm,
             "z_axis_primary_mm": syn_res.z_axis_primary_mm,
@@ -6947,6 +7030,8 @@ def create_app(
             "min_y_inner_edge_mm": syn_res.min_y_inner_edge_mm,
             "used_y_step_traverse": syn_res.used_y_step_traverse,
             "gash_removed_volume_mm3": syn_res.gash_removed_volume_mm3,
+            "od_removed_volume_mm3": syn_res.od_removed_volume_mm3,
+            "chamfer_removed_volume_mm3": syn_res.chamfer_removed_volume_mm3,
             "secondary_land_span_mm": syn_res.secondary_land_span_mm,
         }
         payload["smc600_package"] = (
@@ -6968,6 +7053,12 @@ def create_app(
             }
             if (smc_pkg_opt is not None and bench_sil_opt is not None)
             else None
+        )
+        payload["pvt_package"] = (
+            pvt_pkg_opt.to_summary_dict() if pvt_pkg_opt is not None else None
+        )
+        payload["pvt_bench_sil"] = (
+            pvt_bench_opt.to_summary_dict() if pvt_bench_opt is not None else None
         )
         if sil_rep is not None:
             payload["sil_report"] = sil_rep.model_dump()

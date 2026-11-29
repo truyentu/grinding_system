@@ -1322,17 +1322,32 @@ export const App: React.FC = () => {
         const synResp = (await res.json()) as GrinderCamSynthesizeResponseDTO;
         setCertificationReport(synResp);
         setHasSynthesizedCam(true);
-        setSelectedSliceMode("endface");
-        setSelectedRadialZIndex(0);
-        const firstFlute = synResp.flute_results[0] ?? null;
-        setSelectedCertFluteIndex(firstFlute?.flute_index ?? 1);
-        if (firstFlute) {
+        const radialSlices = synResp.radial_slice_results ?? [];
+        if (synResp.flute_results.length > 0) {
+          setSelectedSliceMode("endface");
+          setSelectedRadialZIndex(0);
+          const firstFlute = synResp.flute_results[0];
+          setSelectedCertFluteIndex(firstFlute.flute_index);
           setMetrologyReport(
             fluteResultToMetrologyReport(
               firstFlute,
               synResp.subtractive_summary,
             ),
           );
+        } else if (radialSlices.length > 0) {
+          setSelectedSliceMode("radial_od");
+          setSelectedRadialZIndex(0);
+          const firstRFlute = radialSlices[0].flute_results[0] ?? null;
+          setSelectedCertFluteIndex(firstRFlute?.flute_index ?? 1);
+          if (firstRFlute) {
+            setMetrologyReport(
+              radialFluteResultToMetrologyReport(
+                radialSlices[0],
+                firstRFlute,
+                synResp.subtractive_summary,
+              ),
+            );
+          }
         }
         setMetrologyInspecting(false);
         return synResp;

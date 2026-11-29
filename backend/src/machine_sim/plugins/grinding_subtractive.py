@@ -2158,18 +2158,19 @@ class GrindingSubtractivePlugin:
                 / (math.pi * nominal_d)
             )
 
+        t_sgn = -1 if int(query.get("trailing_sign", 1)) < 0 else 1
         phi = math.radians(flute_deg)
         c_phi = math.cos(phi)
         s_phi = math.sin(phi)
 
         # Right-handed transverse basis `(u_axis, v_axis, normal)`:
         # - `v_axis`: outward radial along expected cutting edge `[cos(phi), sin(phi), 0]`
-        # - `u_axis`: trailing `+theta` relief tangent `[-sin(phi), cos(phi), 0]`
-        # - `normal`: `u_axis x v_axis = [0, 0, -1]`
+        # - `u_axis`: trailing relief tangent `t_sgn * [-sin(phi), cos(phi), 0]`
+        # - `normal`: `u_axis x v_axis = [0, 0, -t_sgn]`
         origin = np.array([0.0, 0.0, z_slice_mm], dtype=np.float64)
-        u_axis = np.array([-s_phi, c_phi, 0.0], dtype=np.float64)
+        u_axis = np.array([-float(t_sgn) * s_phi, float(t_sgn) * c_phi, 0.0], dtype=np.float64)
         v_axis = np.array([c_phi, s_phi, 0.0], dtype=np.float64)
-        normal = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+        normal = np.array([0.0, 0.0, -float(t_sgn)], dtype=np.float64)
 
         slice_plane_dto = {
             "origin": [round(float(x), 6) for x in origin],
@@ -2268,7 +2269,10 @@ class GrindingSubtractivePlugin:
 
         transverse_xy = _simplify_collinear_profile(
             [
-                (pt[0] * (-s_phi) + pt[1] * c_phi, pt[0] * c_phi + pt[1] * s_phi)
+                (
+                    pt[0] * float(u_axis[0]) + pt[1] * c_phi,
+                    pt[0] * float(u_axis[1]) + pt[1] * s_phi,
+                )
                 for pt in cw_loop
             ],
             tol_mm=2e-4,
@@ -2425,13 +2429,31 @@ class GrindingSubtractivePlugin:
             dv_f = float(rf["p_end"][1]) - float(rf["p_start"][1])
             if du_f > 1e-6:
                 rf["angle_deg"] = round(math.degrees(math.atan2(-dv_f, du_f)), 4)
-        if (
+        raw_f0_w = float(raw_facets[0]["width_mm"]) if raw_facets else 0.0
+        raw_f0_ang = float(raw_facets[0]["angle_deg"]) if raw_facets else 0.0
+        raw_f0_dv = (
+            float(raw_facets[0]["p_end"][1]) - float(raw_facets[0]["p_start"][1])
+            if raw_facets
+            else 0.0
+        )
+        is_apex_64gon_sliver = (
             len(raw_facets) >= 2
-            and float(raw_facets[0]["width_mm"]) < min(0.12, 0.55 * max(0.15, min_land_width_mm))
-            and abs(float(raw_facets[0]["angle_deg"])) < 3.5
+            and not undercut_reasons
+            and (
+                (
+                    raw_f0_w < min(0.12, 0.55 * max(0.15, min_land_width_mm))
+                    and abs(raw_f0_ang) < 3.5
+                )
+                or (
+                    raw_f0_w <= 0.045
+                    and abs(raw_f0_ang) < 6.5
+                    and raw_f0_dv <= max(4e-3, 1.2 * sagitta_64)
+                )
+            )
             and float(raw_facets[1]["angle_deg"]) >= 4.0
             and float(raw_facets[1]["width_mm"]) >= min_land_width_mm
-        ):
+        )
+        if is_apex_64gon_sliver:
             raw_facets = raw_facets[1:]
             for idx_rf, rf in enumerate(raw_facets):
                 rf["kind"] = (
@@ -2440,24 +2462,32 @@ class GrindingSubtractivePlugin:
 
         # Merge 96-gon wheel-sector sub-facets (`360/96 = 3.75 deg`) splitting primary or secondary lands
         for idx_m in (0, 1):
-            for _ in range(2):
+            for iter_m in range(2):
                 if len(raw_facets) < idx_m + 2:
                     break
                 wa_f = float(raw_facets[idx_m]["width_mm"])
                 wb_f = float(raw_facets[idx_m + 1]["width_mm"])
                 aa_f = float(raw_facets[idx_m]["angle_deg"])
                 ab_f = float(raw_facets[idx_m + 1]["angle_deg"])
+                sec_min_sub_w = 0.65 if t_sgn < 0 else 0.50
                 width_ok = (
                     (wa_f + wb_f) >= min_land_width_mm and (wa_f + wb_f) <= 2.8
                     if idx_m == 0
-                    else (min(wa_f, wb_f) <= 0.50 and (wa_f + wb_f) <= 2.8)
+                    else (min(wa_f, wb_f) <= sec_min_sub_w and (wa_f + wb_f) <= 2.8)
+                )
+                min_sub_ang = 3.0 if (t_sgn < 0 and idx_m == 0 and iter_m == 0) else 4.5
+                max_upper_ang = (
+                    (15.8 if idx_m == 0 else 22.8) if t_sgn < 0 else 89.0
                 )
                 max_subfacet_diff = (
-                    5.8 if (idx_m == 0 and wb_f <= 0.30 and ab_f < aa_f) else 4.5
+                    ((8.8 if iter_m == 0 else 6.5) if idx_m == 0 else 5.2)
+                    if t_sgn < 0
+                    else (5.8 if (idx_m == 0 and wb_f <= 0.30 and ab_f < aa_f) else 4.5)
                 )
                 if not (
-                    aa_f >= 4.5
-                    and ab_f >= 4.5
+                    aa_f >= min_sub_ang
+                    and ab_f >= min_sub_ang
+                    and ab_f <= max_upper_ang
                     and abs(aa_f - ab_f) <= max_subfacet_diff
                     and width_ok
                 ):
@@ -2482,7 +2512,11 @@ class GrindingSubtractivePlugin:
                     if sp_len > 1e-9
                     else 1.0
                 )
-                max_sag = 0.022 if idx_m == 0 else 0.020
+                max_sag = (
+                    (0.032 if idx_m == 0 else 0.028)
+                    if t_sgn < 0
+                    else (0.022 if idx_m == 0 else 0.020)
+                )
                 if sag_join > max_sag or sp_u <= 1e-6:
                     break
                 merged_fm = {
@@ -2579,7 +2613,10 @@ class GrindingSubtractivePlugin:
 
         loops_xy_rot: List[List[Tuple[float, float]]] = [
             [
-                (pt[0] * (-s_phi) + pt[1] * c_phi, pt[0] * c_phi + pt[1] * s_phi)
+                (
+                    pt[0] * float(u_axis[0]) + pt[1] * c_phi,
+                    pt[0] * float(u_axis[1]) + pt[1] * s_phi,
+                )
                 for pt in lp_item
             ]
             for lp_item in loops
@@ -2588,9 +2625,20 @@ class GrindingSubtractivePlugin:
         delta_shift_rad = min(
             math.radians(20.0), 0.24 * math.radians(max(20.0, min_flute_pitch_deg))
         )
-        alpha_span_rad = math.radians(sector_span_deg)
-        alpha_end_rad = math.radians(cur_fl_deg) + delta_shift_rad
-        alpha_start_rad = alpha_end_rad - alpha_span_rad
+        if t_sgn < 0:
+            if len(sorted_flutes) >= 2:
+                next_fl_deg = sorted_flutes[(idx_cur_fl + 1) % len(sorted_flutes)]
+                gul_span_deg = (next_fl_deg - cur_fl_deg) % 360.0
+                if gul_span_deg <= 1e-6:
+                    gul_span_deg = 360.0
+            else:
+                gul_span_deg = sector_span_deg
+            alpha_span_rad = math.radians(gul_span_deg)
+            alpha_start_rad = math.radians(cur_fl_deg) - delta_shift_rad
+        else:
+            alpha_span_rad = math.radians(sector_span_deg)
+            alpha_end_rad = math.radians(cur_fl_deg) + delta_shift_rad
+            alpha_start_rad = alpha_end_rad - alpha_span_rad
         solid_in_sector = _compute_sector_loops_area_2d(
             loops_xy_rot, alpha_start_rad, alpha_span_rad
         )

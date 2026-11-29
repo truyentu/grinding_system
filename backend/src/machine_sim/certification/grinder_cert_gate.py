@@ -975,6 +975,7 @@ def evaluate_radial_slices_for_plugin(
                     "max_rake_hook_deg": eff_max_hook_deg,
                     "min_core_diameter_mm": resolved_targets.min_web_thickness_ratio * tgt_od,
                     "pitch_span_deg": min_pitch_deg,
+                    "trailing_sign": int(resolved_targets.trailing_relief_sign),
                 }
             )
             m_od = float(met.get("measured_outer_diameter_mm", 0.0))

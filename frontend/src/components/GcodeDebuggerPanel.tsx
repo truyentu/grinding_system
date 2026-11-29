@@ -17,6 +17,7 @@ import type {
   MachineCategory,
   MrAe20DualWheelSummaryDTO,
   MrAe20ProbingSummaryDTO,
+  MrAe20RegrindSubMode,
   SimStateFrame,
   Smc600PackageSummaryDTO,
   Smc600PvtPackageSummaryDTO,
@@ -267,6 +268,13 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
   const [wheel1WearInput, setWheel1WearInput] = useState<string>("0.0");
   const [wheel2WearInput, setWheel2WearInput] = useState<string>("0.0");
   const [wheel2WidthInput, setWheel2WidthInput] = useState<string>("10.0");
+  const [mrAe20SubMode, setMrAe20SubMode] = useState<MrAe20RegrindSubMode>(
+    "complete_single_setup_regrind",
+  );
+  const [verifyAllFlutesIntegrity, setVerifyAllFlutesIntegrity] =
+    useState<boolean>(true);
+  const [includeDualWheelChamfer, setIncludeDualWheelChamfer] =
+    useState<boolean>(false);
   const [camSynthesisMode, setCamSynthesisMode] = useState<CamSynthesisMode>(
     isMrAe20DualWheelMachine(machineId) ? "mr_ae20_dualwheel_m16" : "endface_m11",
   );
@@ -880,6 +888,11 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
 
     const dualWheelTech = isDualWheel
       ? normalizeMrAe20DualWheelInputs({
+          regrindSubModeRaw: mrAe20SubMode,
+          verifyAllFlutesIntegrity,
+          includeCornerChamfer: includeDualWheelChamfer,
+          chamferWidthRaw: chamferWidthInput,
+          chamferAngleRaw: chamferAngleInput,
           stickoutOffsetRaw: stickoutOffsetInput,
           actualC0Raw: actualC0Input,
           wheel1WearRaw: wheel1WearInput,
@@ -958,6 +971,16 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
       wheel_recipe_id: selectedWheelRecipeId || null,
       ...(dualWheelTech
         ? {
+            cycle_mode: dualWheelTech.cycle_mode,
+            verify_all_flutes_integrity:
+              dualWheelTech.verify_all_flutes_integrity,
+            include_corner_chamfer: dualWheelTech.include_corner_chamfer,
+            ...(typeof dualWheelTech.chamfer_width_mm === "number"
+              ? { chamfer_width_mm: dualWheelTech.chamfer_width_mm }
+              : {}),
+            ...(typeof dualWheelTech.chamfer_angle_deg === "number"
+              ? { chamfer_angle_deg: dualWheelTech.chamfer_angle_deg }
+              : {}),
             helix_angle_deg:
               typeof dualWheelTech.helix_angle_deg === "number"
                 ? dualWheelTech.helix_angle_deg
@@ -967,6 +990,7 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
             wheel1_wear_mm: dualWheelTech.wheel1_wear_mm,
             wheel2_wear_mm: dualWheelTech.wheel2_wear_mm,
             wheel2_width_mm: dualWheelTech.wheel2_width_mm,
+            include_pvt_package: dualWheelTech.cycle_mode !== "endface_only",
           }
         : fluteTech
         ? {
@@ -1029,7 +1053,11 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
       targets: targetsPayload,
       max_steps_per_block: 4,
       sync_to_session: true,
-      include_smc600_package: !isHelical && !isBallNose && !isFluting,
+      include_smc600_package:
+        !isHelical &&
+        !isBallNose &&
+        !isFluting &&
+        (!dualWheelTech || dualWheelTech.cycle_mode === "endface_only"),
       allow_live_hardware: false,
     };
 
@@ -1088,7 +1116,9 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
     endGeometryMode,
     finishPassesInput,
     helixAngleInput,
+    includeDualWheelChamfer,
     machineId,
+    mrAe20SubMode,
     onSynthesizeBallNoseCam,
     onSynthesizeCam,
     onSynthesizeFlutingFromSolidCam,
@@ -1104,6 +1134,7 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
     targetLandInput,
     targetPrimaryInput,
     targetSecondaryInput,
+    verifyAllFlutesIntegrity,
     wheel1WearInput,
     wheel2WearInput,
     wheel2WidthInput,
@@ -1834,7 +1865,7 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
                         5-Axis Complete Tool from Solid: Multi-Wheel T1/T2 M6 (M15 · XYZ+B+C PVT)
                       </option>
                       <option value="mr_ae20_dualwheel_m16">
-                        MR-AE20 Real Dual-Wheel: 2-Station Probe + Gash → Sec → Prim (M16 · SMC604-BAS)
+                        MR-AE20 Real Dual-Wheel: 2-Station Probe + Complete Regrind / Helical OD / End-Face (M16–M17 · SMC604-BAS)
                       </option>
                     </select>
                   </label>
@@ -1851,6 +1882,86 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
                         border: "1px solid #0284c7",
                       }}
                     >
+                      <label
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 2,
+                          fontSize: 10,
+                          color: "#94a3b8",
+                        }}
+                      >
+                        <span>MR-AE20 Cycle Mode (M16–M17)</span>
+                        <select
+                          aria-label="MR-AE20 Dual-Wheel Cycle Mode"
+                          value={mrAe20SubMode}
+                          disabled={busy || certifying || synthesizing}
+                          onChange={(e) =>
+                            setMrAe20SubMode(
+                              e.target.value as MrAe20RegrindSubMode,
+                            )
+                          }
+                          style={COMPACT_INPUT_STYLE}
+                        >
+                          <option value="endface_only">
+                            End-Face Only (Gash → Sec → Prim · SMC604 BASIC)
+                          </option>
+                          <option value="helical_od_only">
+                            Helical OD (Wheel #2 1A1 Sec → Prim · XYZ+C PVT)
+                          </option>
+                          <option value="complete_single_setup_regrind">
+                            Complete Regrind + Corner-Chamfer (1-Setup · Dual-Latch + XYZ+C PVT)
+                          </option>
+                        </select>
+                      </label>
+                      <div
+                        style={{
+                          display: "flex",
+                          gap: 10,
+                          flexWrap: "wrap",
+                          fontSize: 10,
+                          color: "#cbd5e1",
+                        }}
+                      >
+                        <label
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 4,
+                            cursor: "pointer",
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={verifyAllFlutesIntegrity}
+                            disabled={busy || certifying || synthesizing}
+                            onChange={(e) =>
+                              setVerifyAllFlutesIntegrity(e.target.checked)
+                            }
+                          />
+                          <span>All-Flute Integrity (1..Z TIR &amp; Pitch)</span>
+                        </label>
+                        {mrAe20SubMode === "complete_single_setup_regrind" && (
+                          <label
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 4,
+                              cursor: "pointer",
+                            }}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={includeDualWheelChamfer}
+                              disabled={busy || certifying || synthesizing}
+                              onChange={(e) =>
+                                setIncludeDualWheelChamfer(e.target.checked)
+                              }
+                            />
+                            <span>4-Axis Corner-Chamfer</span>
+                          </label>
+                        )}
+                      </div>
                       <div
                         style={{
                           display: "grid",
@@ -2129,7 +2240,10 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
 
                   {(camSynthesisMode === "corner_chamfer" ||
                     (camSynthesisMode === "complete_tool_multiwheel" &&
-                      endGeometryMode === "corner_chamfer")) && (
+                      endGeometryMode === "corner_chamfer") ||
+                    (isMrAe20DualWheelSynthesisMode(camSynthesisMode) &&
+                      mrAe20SubMode === "complete_single_setup_regrind" &&
+                      includeDualWheelChamfer)) && (
                     <div
                       style={{
                         display: "grid",
@@ -2352,6 +2466,11 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
                               </strong>
                               <div>{pView.latchedX0Label}</div>
                               <div>{pView.recoveredFlutesLabel}</div>
+                              {pView.integrityLabel && (
+                                <div style={{ color: "#86efac" }}>
+                                  {pView.integrityLabel}
+                                </div>
+                              )}
                             </>
                           );
                         })()}
@@ -2364,6 +2483,11 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
                               <div style={{ color: "#a5f3fc" }}>
                                 {dView.gashLabel}
                               </div>
+                              {dView.odChamferLabel && (
+                                <div style={{ color: "#c4b5fd" }}>
+                                  {dView.odChamferLabel}
+                                </div>
+                              )}
                               <div>{dView.secondaryPrimaryZLabel}</div>
                               <div style={{ color: "#94a3b8" }}>
                                 {dView.wheelRadiiLabel}

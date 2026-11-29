@@ -115,16 +115,6 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
     [certificationReport, selectedFluteIndex],
   );
 
-  useEffect(() => {
-    if (effectiveSliceMode === "endface") {
-      if (activeCertFlute) {
-        setFluteAngleInput(String(activeCertFlute.slice_azimuth_deg));
-      } else if (isMrAe20DualWheelMachine(machineId)) {
-        setFluteAngleInput("90.0");
-      }
-    }
-  }, [activeCertFlute, effectiveSliceMode, machineId]);
-
   const activeRadialFlute = useMemo(
     () =>
       activeRadialSlice?.flute_results.find(
@@ -134,6 +124,22 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
       null,
     [activeRadialSlice, selectedFluteIndex],
   );
+
+  useEffect(() => {
+    if (effectiveSliceMode === "endface") {
+      if (activeCertFlute) {
+        setFluteAngleInput(String(activeCertFlute.slice_azimuth_deg));
+      } else if (isMrAe20DualWheelMachine(machineId)) {
+        setFluteAngleInput("90.0");
+      }
+    } else if (
+      (effectiveSliceMode === "radial_od" ||
+        effectiveSliceMode === "flute_gullet") &&
+      activeRadialFlute
+    ) {
+      setFluteAngleInput(String(activeRadialFlute.slice_azimuth_deg));
+    }
+  }, [activeCertFlute, activeRadialFlute, effectiveSliceMode, machineId]);
 
   const activeBallFlute = useMemo(
     () =>
@@ -240,15 +246,24 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
       return;
     }
 
+    const useTransverseSign =
+      certificationReport?.targets.trailing_relief_sign === -1 ||
+      isMrAe20DualWheelMachine(machineId);
+
     if (effectiveSliceMode === "radial_od") {
       const parsedZ = parseFloat(zSliceInput);
       const zSliceMm =
         Number.isFinite(parsedZ) && parsedZ > 0 ? parsedZ : 18.0;
+      const toolDiam = certificationReport?.tool_recipe.diameter_mm ?? null;
       onInspectMetrology({
         slice_mode: "radial_od",
         z_slice_mm: zSliceMm,
         flute_angle_deg: fluteAngleDeg,
         min_land_width_mm: 0.25,
+        ...(typeof toolDiam === "number"
+          ? { nominal_diameter_mm: toolDiam }
+          : {}),
+        ...(useTransverseSign ? { trailing_sign: -1 as const } : {}),
       });
       return;
     }
@@ -257,9 +272,6 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
     const radiusMm =
       Number.isFinite(parsedRadius) && parsedRadius > 0 ? parsedRadius : 4.5;
 
-    const useTransverseSign =
-      certificationReport?.targets.trailing_relief_sign === -1 ||
-      isMrAe20DualWheelMachine(machineId);
     const efUMax = certificationReport?.targets.endface_u_max_mm ?? null;
 
     onInspectMetrology({
@@ -458,6 +470,11 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
                       </strong>
                       <div>{pView.latchedX0Label}</div>
                       <div>{pView.recoveredFlutesLabel}</div>
+                      {pView.integrityLabel && (
+                        <div style={{ color: "#86efac" }}>
+                          {pView.integrityLabel}
+                        </div>
+                      )}
                     </>
                   );
                 })()}
@@ -468,6 +485,11 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
                   return (
                     <>
                       <div style={{ color: "#7dd3fc" }}>{dView.gashLabel}</div>
+                      {dView.odChamferLabel && (
+                        <div style={{ color: "#c4b5fd" }}>
+                          {dView.odChamferLabel}
+                        </div>
+                      )}
                       <div>{dView.secondaryPrimaryZLabel}</div>
                       <div style={{ color: "#94a3b8" }}>
                         {dView.wheelRadiiLabel}

@@ -1,9 +1,9 @@
 # 02 — Project Status & Environment Baseline
 
 - **Last Updated:** 2026-11-29
-- **Active Milestone:** `M16` — Verified Real `MR-AE20` Dual-Wheel `Y`-Spindle Digital Twin, Closed-Loop 2-Station `Z`-Mounted Probing (`X0 + 5-Step C0`) & `Gash -> Secondary -> Primary` CAM + `SMC604-BAS` (`ReviewOnly=1`) (`PASSED`)
-- **Current State:** `M16_ALL_GATES_PASSED_REAL_MR_AE20_DUALWHEEL_PROBING_AND_ENDFACE_CAM_VERIFIED`
-- **Active Milestone Plan:** *(None — `M0` through `M16` completed & verified)*
+- **Active Milestone:** `M17` — Complete Single-Setup Real `MR-AE20` Helical Peripheral OD Relief, 4-Axis Corner-Chamfer, All-Flute Runout/Integrity Probing & Unified Dual-Latch `XYZ+C PVT` (`SMC604-BAS`, `ReviewOnly=1`) (`PASSED`)
+- **Current State:** `M17_ALL_GATES_PASSED_REAL_MR_AE20_COMPLETE_REGRIND_HELICAL_OD_AND_PVT_VERIFIED`
+- **Active Milestone Plan:** *(None — `M0` through `M17` completed & verified)*
 - **Completed Milestone Plans:**
   - `docs/plans/M1-CORE-ENGINE-PLAN.md`
   - `docs/plans/M2-STUDIO-AND-GRINDERS-PLAN.md`
@@ -21,7 +21,8 @@
   - `docs/plans/M14-BALLNOSE-CORNER-5AXIS-CAM-AND-PVT-BENCH-SIL-PLAN.md`
   - `docs/plans/M15-FLUTING-FROM-SOLID-RAKE-METROLOGY-AND-MULTIWHEEL-CAM-PLAN.md`
   - `docs/plans/M16-REAL-MR-AE20-DUALWHEEL-PROBING-AND-ENDFACE-CAM-PLAN.md`
-- **Next Action:** Synthesize `M17` Complete Single-Setup Real `MR-AE20` Helical OD Peripheral Relief + Corner-Chamfer / Fluting-from-Solid on the Transverse `Y`-Spindle Coaxial Dual-Wheel Twin (`XYZ+C` `PVT` + Dual-Station `IN20+IN21` Probing + In-Process Dual-Wheel Dressing/Runout Calibration, `ReviewOnly=1`).
+  - `docs/plans/M17-REAL-MR-AE20-COMPLETE-REGRIND-HELICAL-OD-AND-PVT-PLAN.md`
+- **Next Action:** Synthesize `M18` Real `MR-AE20` On-Machine Coaxial Dual-Wheel Dressing Cycle (`Wheel #1 12V9/1V1 + Wheel #2 1A1`), Closed-Loop Multi-Cycle Adaptive Regrind Compensation & Physical `SMC604-BAS` Bench Commissioning Pack (`F01..P02` Dry-Run Readiness, `ReviewOnly=1`).
 
 ---
 
@@ -47,6 +48,7 @@
 | **M14** | Parametric 5-Axis Ball-Nose & Corner-Radius (`Toroidal`) Swept-Envelope CAM (`XYZ+B+C`), Meridional Profile Metrology & `SMC606` Multi-Axis `PVT` Bench SIL (`ReviewOnly=1`) | `PASSED` *(Verified)* | `verify_gate.ps1 -Milestone All -CheckGitCleanOutsideStudio` (`415/415`, `180/180 pytest`, `76/76` FE tests, `npm run build` 0 errors, 5-axis `XYZ+B+C` `Ø4–20 mm` `R_ball=2..10 mm` & `R_corner=0.5..4.0 mm` + left-hand helix + 4-axis parametric `corner_chamfer`, equal & unequal flutes + `C1` nose-to-helix join + `127.0.0.1` 4/5-axis `PVT` Bench SIL `SIL_SIMULATED_PASS` & `1,014` SDK arities verified, `2,483` outside-studio files intact) |
 | **M15** | Parametric Fluting-from-Solid & Core-Taper Gullet CAM (`1A1`/`11V9`/`12V9` Rake & Chip-Flute), Radial Rake / Core-Taper Metrology & Multi-Wheel Complete Tool Manufacturing (`ReviewOnly=1`) | `PASSED` *(Verified & Hardened)* | `verify_gate.ps1 -Milestone All -CheckGitCleanOutsideStudio` (`430/430`, `200/200 pytest`, `80/80` FE tests, `npm run build` 0 errors, 4-axis/5-axis `Ø4–20 mm` `target_radial_rake_deg=-5°..+18°` + axial `core_taper_pass` + right/left-hand helix + `2..5+` equal & unequal flutes + `complete_tool_multiwheel` `T1->T2 M6` across `flat_end`/`ball_nose`/`corner_radius`/`corner_chamfer` + mandatory `StepKind=5` safe swap `PVT` post & `127.0.0.1` SIL/Bench SIL `SIL_SIMULATED_PASS` + `1,014` SDK arities verified, `2,483` outside-studio files intact) |
 | **M16** | Verified Real `MR-AE20` Dual-Wheel `Y`-Spindle Digital Twin, Closed-Loop 2-Station `Z`-Mounted Probing (`X0 + 5-Step C0`) & `Gash -> Secondary -> Primary` CAM + `SMC604-BAS` (`ReviewOnly=1`) | `PASSED` *(Verified & Hardened)* | `verify_gate.ps1 -Milestone All -CheckGitCleanOutsideStudio` (`448/448`, `229/229 pytest`, `83/83` FE tests, `npm run build` 0 errors, `mr_ae20_dualwheel_grinder` `XY+C / Z` + `IN20` `<= 2 µm` & `IN21` 5-step `<= 0.05°` adaptive-corridor & chipped-pitch-guarded probing + `Gash -> Secondary -> Primary` Secant Midpoint CAM across `Ø4–20 mm` equal & unequal flutes + independent dual-wheel wear + `SMC604-BAS` `ReviewOnly=1` sequential `X+C` latch with rotary peripheral overtravel guard & `9/9 SIL_SIMULATED_PASS` on `127.0.0.1`, `2,483` outside-studio files intact) |
+| **M17** | Complete Single-Setup Real `MR-AE20` Helical Peripheral OD Relief, 4-Axis Corner-Chamfer, All-Flute Runout/Integrity Probing & Unified Dual-Latch `XYZ+C PVT` (`SMC604-BAS`, `ReviewOnly=1`) | `PASSED` *(Verified)* | `verify_gate.ps1 -Milestone All -CheckGitCleanOutsideStudio` (`465/465`, `251/251 pytest`, `86/86` FE tests, `npm run build` 0 errors, all-flute `1..Z` TIR/pitch integrity + `DualWheelDressingCalibration` + 3-mode `endface_only` / `helical_od_only` / `complete_single_setup_regrind` + 4-axis `corner_chamfer` across `Ø4–20 mm`, `β = ±(25°..42°)`, `2/3/4` equal & unequal flutes passing simultaneous End-Face & Multi-Height Radial Slice Metrology + `127.0.0.1` SIL + unified `SMC604-BAS` Dual-Latch `IN20+IN21` + `XYZ+C PVT` `11/11 SIL_SIMULATED_PASS` & `1,014` SDK symbols verified, `2,483` outside-studio files intact) |
 
 ---
 

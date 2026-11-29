@@ -38,17 +38,22 @@ from machine_sim.cam.endface_synthesizer import (
     _bounded_limits_map,
     _build_multipass_schedule,
     _clamp_within_limits,
+    compute_helical_t_profile_timing,
     compute_t_profile_timing,
     default_axis_limits_for_manifest,
     unwrap_flute_c_angles_deg,
 )
 from machine_sim.cam.mr_ae20_probing import (
+    DualWheelCalibrationResult,
+    DualWheelDressingCalibration,
     MrAe20MountingUncertainty,
     MrAe20ProbingConfig,
     MrAe20ProbingResult,
     apply_setter_offset_to_manifest,
     build_prefluted_endmill_solid,
+    calibrate_dualwheel_pack,
     compute_rotary_pad_left_offset_ratio,
+    get_cached_link_solid,
     run_mr_ae20_two_station_probing,
 )
 from machine_sim.cam.smc606_sil_runner import (
@@ -67,18 +72,36 @@ from machine_sim.core.manifest_schema import MachineManifest, RevolvedProfileGeo
 from machine_sim.drivers.trajectory_player import home_axes_for_manifest
 from machine_sim.plugins.grinding_subtractive import GrindingSubtractivePlugin
 
+MrAe20DualWheelCycleMode = Literal[
+    "endface_only",
+    "helical_od_only",
+    "complete_single_setup_regrind",
+]
+
 
 class MrAe20DualWheelCamParams(BaseModel):
     """Process, dual-wheel wear & calibration parameters for `MR-AE20` single-setup CAM."""
 
     model_config = ConfigDict(extra="ignore")
 
+    cycle_mode: MrAe20DualWheelCycleMode = "endface_only"
+    verify_all_flutes_integrity: bool = False
+    max_radial_runout_mm: float = Field(default=0.06, gt=0.002, le=1.0)
+    max_radial_chip_mm: float = Field(default=0.08, gt=0.002, le=1.5)
+    dressing_calibration: Optional[DualWheelDressingCalibration] = None
+
+    include_corner_chamfer: bool = False
+    chamfer_width_mm: float = Field(default=0.35, gt=0.05, le=4.0)
+    chamfer_angle_deg: float = Field(default=45.0, ge=15.0, le=75.0)
+    max_helical_block_c_deg: float = Field(default=1.0, gt=0.25, le=15.0)
+
     wheel1_nominal_diameter_mm: float = Field(default=120.0, gt=50.0, le=250.0)
     wheel2_nominal_diameter_mm: float = Field(default=125.0, gt=50.0, le=250.0)
     wheel1_wear_mm: float = Field(default=0.0, ge=0.0, le=12.0)
     wheel2_wear_mm: float = Field(default=0.0, ge=0.0, le=12.0)
     wheel2_width_mm: float = Field(default=10.0, gt=3.0, le=25.0)
-    spacer_width_mm: float = Field(default=4.5, ge=2.0, le=15.0)
+    wheel1_bevel_angle_deg: float = Field(default=44.53, ge=15.0, le=75.0)
+    spacer_width_mm: float = Field(default=4.5, ge=1.0, le=20.0)
     wheel1_width_mm: float = Field(default=7.3, gt=3.0, le=15.0)
     setter_offset_xyz_mm: Tuple[float, float, float] = (0.0, 0.0, 0.0)
 
@@ -133,6 +156,11 @@ class MrAe20DualWheelSynthesisResult(BaseModel):
     used_y_step_traverse: bool
     gash_removed_volume_mm3: float
     secondary_land_span_mm: float
+    cycle_mode: MrAe20DualWheelCycleMode = "endface_only"
+    wheel1_spacer_clearance_mm: float = 0.0
+    od_removed_volume_mm3: float = 0.0
+    chamfer_removed_volume_mm3: float = 0.0
+    dressing_calibration_result: Optional[DualWheelCalibrationResult] = None
 
 
 def compute_secant_midpoint_wheel_z_mm(
@@ -225,6 +253,121 @@ def _unwrap_above_floor(target_c_mod_360: float, floor_c: float) -> float:
     return round(cand, 6)
 
 
+def _solve_helical_od_pass_on_wheel2(
+    *,
+    r_tool_mm: float,
+    beta_deg: float,
+    r_wheel2_mm: float,
+    w_wheel2_mm: float,
+    spacer_width_mm: float,
+    alpha_target_deg: float,
+    u_a_mm: float,
+    v_a_mm: float,
+    u_b_mm: float,
+    v_b_mm: float,
+    x_w0_mm: float,
+    y_w0_mm: float,
+) -> Tuple[float, float, float, float]:
+    """Solve exact 3D helical cylindrical-wheel envelope `(y_wp_world, q_z_axis, c_base_deg, x0_world)`
+    on `Y`-spindle Wheel #2 (`1A1`, `Y in [y_w0, y_w0 + w_wheel2]`) in `< 1 ms`.
+    """
+    if abs(beta_deg) < 1e-4:
+        a_r0 = math.radians(alpha_target_deg)
+        y_t0 = u_a_mm * math.cos(a_r0) - v_a_mm * math.sin(a_r0)
+        z_t0 = u_a_mm * math.sin(a_r0) + v_a_mm * math.cos(a_r0)
+        y_contact0 = min(
+            2.0,
+            max(0.85, 0.22 * w_wheel2_mm),
+            max(0.85, w_wheel2_mm + spacer_width_mm - r_tool_mm - 1.1),
+        )
+        return (
+            y_w0_mm + y_contact0 - y_t0,
+            z_t0 + r_wheel2_mm,
+            90.0 + alpha_target_deg,
+            x_w0_mm,
+        )
+
+    k_h = math.tan(math.radians(beta_deg)) / max(0.5, r_tool_mm)
+    span_factor = 1.025 if u_a_mm <= 1e-4 else 1.03
+    u_b_eval = min(0.92 * r_tool_mm, u_a_mm + span_factor * (u_b_mm - u_a_mm))
+    u_m = 0.5 * (u_a_mm + u_b_eval)
+    v_m = v_a_mm - 0.5 * (u_b_eval - u_a_mm) * math.tan(math.radians(alpha_target_deg))
+    dxs = np.linspace(-32.0, 32.0, 641, dtype=np.float64)[:, None]
+    us_2 = np.array([[u_a_mm, u_b_eval]], dtype=np.float64)
+    y_contact = min(
+        2.0,
+        max(0.90, 0.22 * w_wheel2_mm),
+        max(0.90, w_wheel2_mm + spacer_width_mm - r_tool_mm - 1.1),
+    )
+
+    ac_cur = float(alpha_target_deg)
+    dx_s = 0.0
+    q_z0 = v_m + r_wheel2_mm
+    y_t = 0.0
+    va_m = v_a_mm
+    for _ in range(10):
+        a_r = math.radians(ac_cur)
+        y_t = u_m * math.cos(a_r) - v_m * math.sin(a_r)
+        z_t = u_m * math.sin(a_r) + v_m * math.cos(a_r)
+        m_t = k_h * y_t
+        dx_s = r_wheel2_mm * m_t / math.sqrt(1.0 + m_t * m_t)
+        q_z0 = z_t + math.sqrt(max(1.0, r_wheel2_mm * r_wheel2_mm - dx_s * dx_s))
+        y_wp_local = y_contact - y_t
+
+        cs = a_r + k_h * (dxs - dx_s)
+        sin_c = np.sin(cs)
+        cos_c = np.cos(cs)
+        z_bot = q_z0 - np.sqrt(np.maximum(0.0, r_wheel2_mm * r_wheel2_mm - dxs * dxs))
+        valid_c = cos_c > 0.25
+        v_cand = np.where(valid_c, (z_bot - us_2 * sin_c) / np.maximum(0.25, cos_c), 999.0)
+        y_at = y_wp_local + us_2 * cos_c - v_cand * sin_c
+        ok = valid_c & (y_at >= 0.0) & (y_at <= w_wheel2_mm) & (v_cand > 0.0)
+        mins = np.min(np.where(ok, v_cand, 999.0), axis=0)
+        va_m = float(mins[0])
+        vb_m = float(mins[1])
+        if va_m < 900.0 and vb_m < 900.0 and (u_b_eval - u_a_mm) > 1e-6:
+            ang_meas = math.degrees(math.atan2(-(vb_m - va_m), u_b_eval - u_a_mm))
+            ac_cur = max(0.5, min(68.0, ac_cur + 0.90 * (alpha_target_deg - ang_meas)))
+
+    q_z_exact = q_z0 + (v_a_mm - va_m) * math.cos(math.radians(ac_cur))
+    y_wp_world = y_w0_mm + (y_contact - y_t)
+    return y_wp_world, float(q_z_exact), 90.0 + ac_cur, x_w0_mm + dx_s
+
+
+def _compute_wheel1_spacer_clearance_mm(
+    *,
+    eff_manifest: MachineManifest,
+    y_w0_mm: float,
+    z_w0_mm: float,
+    z_wp_center_mm: float,
+    y_wp_world_mm: float,
+    q_z_od_mm: float,
+    r_tool_mm: float,
+) -> float:
+    """Compute exact 3D minimum clearance (`mm`) between tool cylinder and outer `+Y` Wheel #1 across spacer."""
+    gw = eff_manifest.get_link("grinding_wheel")
+    pts = list(getattr(gw.geometry, "profile_rz", []))
+    if len(pts) < 8:
+        return 0.0
+    # Indices 5..7 define outer Wheel #1 profile beyond the spacer (`z_local >= w2 + spacer`)
+    min_clr = float("inf")
+    z_wc = z_w0_mm + q_z_od_mm
+    for seg_i in (5, 6, 7):
+        if seg_i + 1 >= len(pts):
+            break
+        r_a, y_a = float(pts[seg_i][0]), y_w0_mm + float(pts[seg_i][1])
+        r_b, y_b = float(pts[seg_i + 1][0]), y_w0_mm + float(pts[seg_i + 1][1])
+        for frac in np.linspace(0.0, 1.0, 25):
+            r_s = r_a + float(frac) * (r_b - r_a)
+            y_s = y_a + float(frac) * (y_b - y_a)
+            dy = max(0.0, y_s - y_wp_world_mm)
+            dz = max(0.0, (z_wc - r_s) - z_wp_center_mm)
+            clr = math.hypot(dy, dz) - r_tool_mm
+            if clr < min_clr:
+                min_clr = clr
+    return round(float(min_clr if math.isfinite(min_clr) else 0.0), 6)
+
+
 def synthesize_mr_ae20_dualwheel_cam(
     manifest: MachineManifest,
     tool_recipe: GrinderToolRecipe,
@@ -236,6 +379,7 @@ def synthesize_mr_ae20_dualwheel_cam(
     program_name: Optional[str] = None,
     max_steps_per_block: int = 4,
     output_dir: Optional[Union[str, Path]] = None,
+    workpiece_solid: Optional[LinkSolid] = None,
 ) -> MrAe20DualWheelSynthesisResult:
     """Synthesize & certify single-setup `Probe (X0+C0) -> Gash -> Secondary -> Primary` CAM on `MR-AE20`."""
     if manifest.machine_category != "grinder" or "B" in manifest.axis_mapping:
@@ -260,10 +404,76 @@ def synthesize_mr_ae20_dualwheel_cam(
         or f"m16_{manifest.machine_id}_{tool_recipe.recipe_id}.nc"
     )
 
-    # 1. Apply independent dual-wheel wear / dressing width & setter offsets
-    eff_manifest, r_eff1, r_eff2 = apply_dualwheel_wear_and_setter_to_manifest(manifest, cfg)
+    do_endface = cfg.cycle_mode in ("endface_only", "complete_single_setup_regrind")
+    do_helical_od = cfg.cycle_mode in ("helical_od_only", "complete_single_setup_regrind")
+    do_chamfer = bool(cfg.include_corner_chamfer) and do_endface
+
+    # Determine safe setup clamping stickout when peripheral helical OD is active
+    eff_recipe = tool_recipe
+    if do_helical_od and workpiece_solid is None:
+        r_eff2_est = (
+            0.5
+            * (
+                float(cfg.dressing_calibration.wheel2_nominal_diameter_mm)
+                - 2.0 * float(cfg.dressing_calibration.wheel2_radial_dress_mm)
+            )
+            if cfg.dressing_calibration is not None
+            else max(28.0, 0.5 * float(cfg.wheel2_nominal_diameter_mm) - float(cfg.wheel2_wear_mm))
+        )
+        r_t_est = 0.5 * float(tool_recipe.effective_diameter_mm)
+        beta_est = float(tool_recipe.helix_angle_deg)
+        dx_s_pos_est = 0.0
+        if beta_est < 0.0:
+            m_sl_est = math.sin(math.radians(24.0)) * abs(math.tan(math.radians(beta_est)))
+            dx_s_pos_est = r_eff2_est * m_sl_est / math.sqrt(1.0 + m_sl_est * m_sl_est)
+        qz_est = r_t_est + r_eff2_est
+        dz_col_est = max(0.0, qz_est - 25.0)
+        z_col_safe = (
+            math.sqrt(max(16.0, (r_eff2_est + 4.5) ** 2 - dz_col_est**2))
+            + dx_s_pos_est
+            + 3.5
+        )
+        hel_span_req = min(max(9.5, 0.65 * float(tool_recipe.flute_length_mm)), 14.0)
+        min_safe_stickout = math.ceil(z_col_safe + hel_span_req)
+        if float(tool_recipe.effective_stickout_mm) < min_safe_stickout:
+            eff_recipe = tool_recipe.model_copy(
+                update={
+                    "stickout_mm": float(min_safe_stickout),
+                    "overall_length_mm": max(
+                        float(tool_recipe.overall_length_mm), float(min_safe_stickout) + 18.0
+                    ),
+                }
+            )
+
+    # 1. Apply independent dual-wheel wear / dressing calibration & setter offsets
+    cal_res: Optional[DualWheelCalibrationResult] = None
+    if cfg.dressing_calibration is not None:
+        cal_res = calibrate_dualwheel_pack(
+            apply_setter_offset_to_manifest(manifest, cfg.setter_offset_xyz_mm),
+            cfg.dressing_calibration,
+            tool_recipe=eff_recipe,
+            check_helical_od_envelope=do_helical_od,
+            machine_dir=base_dir,
+        )
+        eff_manifest = cal_res.effective_manifest
+        r_eff1 = cal_res.wheel1_effective_radius_mm
+        r_eff2 = cal_res.wheel2_effective_radius_mm
+        cfg = cfg.model_copy(
+            update={
+                "wheel1_nominal_diameter_mm": cfg.dressing_calibration.wheel1_nominal_diameter_mm,
+                "wheel2_nominal_diameter_mm": cfg.dressing_calibration.wheel2_nominal_diameter_mm,
+                "wheel1_wear_mm": cfg.dressing_calibration.wheel1_radial_dress_mm,
+                "wheel2_wear_mm": cfg.dressing_calibration.wheel2_radial_dress_mm,
+                "wheel2_width_mm": cfg.dressing_calibration.wheel2_width_mm,
+                "wheel1_bevel_angle_deg": cfg.dressing_calibration.wheel1_bevel_angle_deg,
+                "spacer_width_mm": cfg.dressing_calibration.spacer_width_mm,
+            }
+        )
+    else:
+        eff_manifest, r_eff1, r_eff2 = apply_dualwheel_wear_and_setter_to_manifest(manifest, cfg)
+
     solids: Dict[str, LinkSolid] = {
-        lk.id: build_link_solid(lk, base_dir=base_dir) for lk in eff_manifest.links
+        lk.id: get_cached_link_solid(lk, base_dir=base_dir) for lk in eff_manifest.links
     }
     solver = KinematicTreeSolver(eff_manifest)
     bounds_map = _bounded_limits_map(eff_manifest)
@@ -271,20 +481,27 @@ def synthesize_mr_ae20_dualwheel_cam(
     home = home_axes_for_manifest(eff_manifest)
 
     # 2. Construct physical pre-fluted helical workpiece with unknown mounting error & run blind probing
-    actual_stickout = float(tool_recipe.effective_stickout_mm) + float(mnt.stickout_offset_mm)
-    initial_wp_solid = build_prefluted_endmill_solid(
-        tool_recipe,
-        actual_stickout_mm=actual_stickout,
-        actual_c0_deg=float(mnt.actual_c0_deg),
+    actual_stickout = float(eff_recipe.effective_stickout_mm) + float(mnt.stickout_offset_mm)
+    initial_wp_solid = (
+        workpiece_solid
+        if workpiece_solid is not None
+        else build_prefluted_endmill_solid(
+            eff_recipe,
+            actual_stickout_mm=actual_stickout,
+            actual_c0_deg=float(mnt.actual_c0_deg),
+        )
     )
-    is_unequal = tool_recipe.pitch_mode == "unequal"
+    is_unequal = eff_recipe.pitch_mode == "unequal"
     probe_cfg = MrAe20ProbingConfig(
-        probe_all_flutes=is_unequal,
+        probe_all_flutes=(is_unequal or bool(cfg.verify_all_flutes_integrity)),
+        verify_all_flutes_integrity=bool(cfg.verify_all_flutes_integrity),
+        max_radial_runout_mm=float(cfg.max_radial_runout_mm),
+        max_radial_chip_mm=float(cfg.max_radial_chip_mm),
         setter_offset_xyz_mm=cfg.setter_offset_xyz_mm,
     )
     probe_res = run_mr_ae20_two_station_probing(
         manifest,
-        tool_recipe,
+        eff_recipe,
         mounting=mnt,
         config=probe_cfg,
         machine_dir=base_dir,
@@ -323,35 +540,45 @@ def synthesize_mr_ae20_dualwheel_cam(
     y_s2_left = float(s2_c[1] - s2_he[1])
     z_s2_bot_0 = float(s2_c[2] - s2_he[2])
 
-    d_eff = float(tool_recipe.effective_diameter_mm)
+    d_eff = float(eff_recipe.effective_diameter_mm)
     r_tool = 0.5 * d_eff
     n_sec_wheel = 256
     r_ap1 = r_eff1 * math.cos(math.pi / float(n_sec_wheel))
     r_ap2 = r_eff2 * math.cos(math.pi / float(n_sec_wheel))
 
-    # 3. Secant Midpoint Compensation for Phase 2B (Secondary) & Phase 2C (Primary)
+    # 3. Secant Midpoint Compensation for End-Face Relief & Chamfer-Aware Slice Radius
     alpha1 = float(
         targets.target_primary_clearance_deg
         if targets is not None
-        else tool_recipe.primary_clearance_deg
+        else eff_recipe.primary_clearance_deg
     )
     alpha2 = float(
-        (targets.target_secondary_clearance_deg if targets is not None else tool_recipe.secondary_clearance_deg)
+        (
+            targets.target_secondary_clearance_deg
+            if targets is not None
+            else eff_recipe.secondary_clearance_deg
+        )
         or 20.0
     )
-    w1 = float(
+    w1_recipe = float(
         targets.target_land_width_mm
         if targets is not None
-        else tool_recipe.primary_land_width_mm
+        else eff_recipe.primary_land_width_mm
     )
+    w_ch = min(float(cfg.chamfer_width_mm), 0.36 * r_tool) if do_chamfer else 0.0
+    ch_deg = float(cfg.chamfer_angle_deg)
+    h_ch = w_ch * math.tan(math.radians(ch_deg)) if do_chamfer else 0.0
 
-    # Available solid tooth land chord at r_slice = 0.375 * D_eff before back gullet wall
-    r_slice = (
-        float(targets.slice_radius_mm)
-        if (targets is not None and targets.slice_radius_mm is not None)
-        else 0.375 * d_eff
-    )
-    sorted_rel = sorted(float(a) % 360.0 for a in tool_recipe.flute_c_angles_deg)
+    # Available solid tooth land chord at r_slice before back gullet wall
+    if targets is not None and targets.slice_radius_mm is not None:
+        r_slice = float(targets.slice_radius_mm)
+    elif do_chamfer:
+        r_flat_inner = max(0.35, r_tool - w_ch - 0.06)
+        r_slice = round(min(0.375 * d_eff, max(0.28, 0.68 * r_flat_inner)), 5)
+    else:
+        r_slice = 0.375 * d_eff
+
+    sorted_rel = sorted(float(a) % 360.0 for a in eff_recipe.flute_c_angles_deg)
     min_pitch = (
         min(
             (sorted_rel[(i + 1) % len(sorted_rel)] - sorted_rel[i]) % 360.0
@@ -364,6 +591,7 @@ def synthesize_mr_ae20_dualwheel_cam(
     tooth_land_deg = max(25.0, min_pitch - gullet_span_deg)
     u_cyl_max = math.sqrt(max(0.2, r_tool * r_tool - r_slice * r_slice))
     u_tooth_avail = min(u_cyl_max, r_slice * math.sin(math.radians(min(82.0, tooth_land_deg - 4.0))))
+    w1 = w1_recipe
     w2 = max(0.35, min(1.25, 1.15 * w1, max(0.38, u_tooth_avail - w1 - 0.08)))
 
     z_edge = z_wp_center
@@ -453,9 +681,10 @@ def synthesize_mr_ae20_dualwheel_cam(
 
     # 5. Emit unified G-code & Smc606MotionPlan segments
     segments: List[Smc606MotionSegment] = []
+    hdr_tag = "M16" if cfg.cycle_mode == "endface_only" else "M17"
     nc_lines: List[str] = [
-        f"(M16 REAL MR-AE20 DUAL-WHEEL CAM - {eff_manifest.machine_id})",
-        f"(RECIPE={tool_recipe.recipe_id} D={d_eff:.3f}MM FLUTES={tool_recipe.num_flutes} PITCH={tool_recipe.pitch_mode})",
+        f"({hdr_tag} REAL MR-AE20 DUAL-WHEEL CAM [{cfg.cycle_mode}] - {eff_manifest.machine_id})",
+        f"(RECIPE={eff_recipe.recipe_id} D={d_eff:.3f}MM FLUTES={eff_recipe.num_flutes} PITCH={eff_recipe.pitch_mode})",
         f"(WHEEL1_WEAR={cfg.wheel1_wear_mm:.3f}MM WHEEL2_WEAR={cfg.wheel2_wear_mm:.3f}MM W2={w_w2:.2f}MM)",
         "G90 G21 G94 G54",
     ]
@@ -484,7 +713,9 @@ def synthesize_mr_ae20_dualwheel_cam(
         lin_speed_s: float = v_cut_s,
         rot_speed_s: float = w_index_s,
         flute_index: Optional[int] = None,
-        facet_kind: Optional[Literal["primary", "secondary", "gullet", "gash", "rake_flute"]] = None,
+        facet_kind: Optional[
+            Literal["primary", "secondary", "gullet", "gash", "rake_flute", "corner_chamfer"]
+        ] = None,
         pass_index: Optional[int] = None,
         active_wheel_id: Optional[str] = None,
         nc_override_target: Optional[Mapping[str, float]] = None,
@@ -492,6 +723,7 @@ def synthesize_mr_ae20_dualwheel_cam(
         seg_latch_mode: Optional[
             Literal["single_shot_in20", "single_shot_in21"]
         ] = None,
+        helical_coupled: bool = False,
     ) -> None:
         nonlocal curr_q, spindle_state
         nxt_q = {ax: round(float(target_q.get(ax, curr_q[ax])), 6) for ax in eff_manifest.axis_mapping}
@@ -510,7 +742,10 @@ def synthesize_mr_ae20_dualwheel_cam(
             ax: round(float((nc_override_target or nxt_q).get(ax, nxt_q[ax])), 6)
             for ax in eff_manifest.axis_mapping
         }
-        coord_str = f"X{nc_t['X']:.4f} Y{nc_t['Y']:.4f} Z{nc_t['Z']:.4f} C{nc_t['C']:.4f}"
+        if helical_coupled:
+            coord_str = f"X{nc_t['X']:.6f} Y{nc_t['Y']:.6f} Z{nc_t['Z']:.6f} C{nc_t['C']:.6f}"
+        else:
+            coord_str = f"X{nc_t['X']:.4f} Y{nc_t['Y']:.4f} Z{nc_t['Z']:.4f} C{nc_t['C']:.4f}"
         if arm_probe:
             f_cmd = nc_feed_val if nc_feed_val is not None else float(cfg.probe_feed_mm_min)
             nc_lines.append(f"G38.2 {coord_str} F{f_cmd:.1f}")
@@ -523,14 +758,24 @@ def synthesize_mr_ae20_dualwheel_cam(
         seg_deltas_for_plan = {
             ax: round(nc_t[ax] - curr_q[ax], 6) for ax in eff_manifest.axis_mapping
         }
-        timing = compute_t_profile_timing(
-            seg_deltas_for_plan,
-            requested_linear_speed_mm_s=(v_rapid_s if is_rapid else lin_speed_s),
-            requested_rotary_speed_deg_s=rot_speed_s,
-            axis_limits=axis_limits,
-            tacc_s=float(cfg.tacc_s),
-            tdec_s=float(cfg.tdec_s),
-        )
+        if helical_coupled and (not is_rapid) and (not arm_probe):
+            timing = compute_helical_t_profile_timing(
+                seg_deltas_for_plan,
+                effective_diameter_mm=d_eff,
+                requested_contact_speed_mm_s=lin_speed_s,
+                axis_limits=axis_limits,
+                tacc_s=float(cfg.tacc_s),
+                tdec_s=float(cfg.tdec_s),
+            )
+        else:
+            timing = compute_t_profile_timing(
+                seg_deltas_for_plan,
+                requested_linear_speed_mm_s=(v_rapid_s if is_rapid else lin_speed_s),
+                requested_rotary_speed_deg_s=rot_speed_s,
+                axis_limits=axis_limits,
+                tacc_s=float(cfg.tacc_s),
+                tdec_s=float(cfg.tdec_s),
+            )
         segments.append(
             Smc606MotionSegment(
                 segment_index=len(segments),
@@ -600,7 +845,7 @@ def synthesize_mr_ae20_dualwheel_cam(
     blade_half_x = float(s2_he[0])
     axial_depth_center = (
         float(probe_res.axial_probe_depth_mm) + blade_half_x
-        if float(tool_recipe.helix_angle_deg) >= 0.0
+        if float(eff_recipe.helix_angle_deg) >= 0.0
         else float(probe_res.axial_probe_depth_mm) - blade_half_x
     )
     x_s2_pocket = _clamp_ax(
@@ -668,278 +913,709 @@ def synthesize_mr_ae20_dualwheel_cam(
         is_rapid=True,
     )
 
+    min_post_probe_c_advance = max(6.0, dc_overtravel_deg + 3.5)
+    c_floor = float(curr_q["C"]) + min_post_probe_c_advance
+    gash_line_start = -1
+    gash_line_end = -2
+    od_line_start = -1
+    od_line_end = -2
+    chamfer_line_start = -1
+    chamfer_line_end = -2
+
     # ------------------------------------------------------------------
     # PHASE 2A: End-Face Center Gash on Wheel #1 Outer (+Y, Lower Quadrant)
     # ------------------------------------------------------------------
-    nc_lines.append("(PHASE 2A: WHEEL #1 OUTER +Y LOWER-QUADRANT END-FACE GASH)")
-    gash_line_start = len(nc_lines) + 1
-    x_gash_safe = _clamp_ax("X", x_axis_gash_fin - float(cfg.safe_retract_mm), bounds_map)
-    x_gash_pre = _clamp_ax("X", x_axis_gash_fin - 1.5, bounds_map)
+    if do_endface:
+        nc_lines.append("(PHASE 2A: WHEEL #1 OUTER +Y LOWER-QUADRANT END-FACE GASH)")
+        gash_line_start = len(nc_lines) + 1
+        x_gash_safe = _clamp_ax("X", x_axis_gash_fin - float(cfg.safe_retract_mm), bounds_map)
+        x_gash_pre = _clamp_ax("X", x_axis_gash_fin - 1.5, bounds_map)
 
-    min_post_probe_c_advance = max(6.0, dc_overtravel_deg + 3.5)
-    c_floor = float(curr_q["C"]) + min_post_probe_c_advance
-    raw_gash_candidates = sorted(
-        [
-            (orig_idx, _unwrap_above_floor((c_mod + 68.0) % 360.0, c_floor))
-            for orig_idx, c_mod in enumerate(rec_c_cmds_mod, start=1)
-        ],
-        key=lambda item: item[1],
-    )
-    gash_schedule: List[Tuple[int, float]] = []
-    for orig_idx, c_cand in raw_gash_candidates:
-        c_gash_k = _unwrap_above_floor(c_cand % 360.0, c_floor)
-        gash_schedule.append((orig_idx, c_gash_k))
-        c_floor = c_gash_k
+        raw_gash_candidates = sorted(
+            [
+                (orig_idx, _unwrap_above_floor((c_mod + 68.0) % 360.0, c_floor))
+                for orig_idx, c_mod in enumerate(rec_c_cmds_mod, start=1)
+            ],
+            key=lambda item: item[1],
+        )
+        gash_schedule: List[Tuple[int, float]] = []
+        for orig_idx, c_cand in raw_gash_candidates:
+            c_gash_k = _unwrap_above_floor(c_cand % 360.0, c_floor)
+            gash_schedule.append((orig_idx, c_gash_k))
+            c_floor = c_gash_k
 
-    # Transit safely from Setter Y=+95 to Wheel #1 Y at retracted X first
-    _emit_seg(
-        "pre_approach",
-        {"X": min(float(curr_q["X"]), x_gash_safe), "Y": y_axis_gash, "Z": z_axis_gash, "C": curr_q["C"]},
-        is_rapid=True,
-        spindle_on=True,
-        active_wheel_id="wheel1_outer_gash",
-    )
-
-    for f_idx, c_gash in gash_schedule:
+        # Transit safely from Setter Y=+95 to Wheel #1 Y at retracted X first
         _emit_seg(
-            "rotary_index",
-            {"X": x_gash_safe, "Y": y_axis_gash, "Z": z_axis_gash, "C": c_gash},
+            "pre_approach",
+            {
+                "X": min(float(curr_q["X"]), x_gash_safe),
+                "Y": y_axis_gash,
+                "Z": z_axis_gash,
+                "C": curr_q["C"],
+            },
             is_rapid=True,
             spindle_on=True,
-            flute_index=f_idx,
-            active_wheel_id="wheel1_outer_gash",
-        )
-        _emit_seg(
-            "plunge_approach",
-            {"X": x_gash_pre, "Y": y_axis_gash, "Z": z_axis_gash, "C": c_gash},
-            is_rapid=False,
-            spindle_on=True,
-            lin_speed_s=v_cut_s,
-            flute_index=f_idx,
-            active_wheel_id="wheel1_outer_gash",
-        )
-        _emit_seg(
-            "gash_pass",
-            {"X": x_axis_gash_fin, "Y": y_axis_gash, "Z": z_axis_gash, "C": c_gash},
-            is_rapid=False,
-            spindle_on=True,
-            lin_speed_s=v_plunge_s,
-            flute_index=f_idx,
-            facet_kind="gash",
-            pass_index=1,
-            active_wheel_id="wheel1_outer_gash",
-        )
-        # Feed backoff clear of Wheel #1 BEFORE rapid index!
-        _emit_seg(
-            "retract",
-            {"X": x_gash_safe, "Y": y_axis_gash, "Z": z_axis_gash, "C": c_gash},
-            is_rapid=False,
-            spindle_on=True,
-            lin_speed_s=v_cut_s,
-            flute_index=f_idx,
             active_wheel_id="wheel1_outer_gash",
         )
 
-    gash_line_end = len(nc_lines)
-
-    # ------------------------------------------------------------------
-    # PHASE 2B: Secondary Clearance on Wheel #2 Inner 1A1 (`Low-Z = z_axis_sec`)
-    # ------------------------------------------------------------------
-    nc_lines.append("(PHASE 2B: WHEEL #2 INNER -Y 1A1 SECONDARY CLEARANCE LOW-Z)")
-    feed_backoff_w2 = max(1.8, 0.48 * r_tool)
-    x_w2_safe = _clamp_ax(
-        "X",
-        min(x_axis_sec_fin, x_axis_prim_fin) - max(float(cfg.safe_retract_mm), feed_backoff_w2 + 3.0),
-        bounds_map,
-    )
-
-    c_floor = float(curr_q["C"])
-    sec_c_list: List[float] = []
-    for c_mod in rec_c_cmds_mod:
-        c_sec_k = _unwrap_above_floor(c_mod, c_floor)
-        sec_c_list.append(c_sec_k)
-        c_floor = c_sec_k
-
-    # Safe retracted shift from Wheel #1 (+Y) to Wheel #2 (-Y, Low-Z)
-    _emit_seg(
-        "pre_approach",
-        {"X": x_w2_safe, "Y": curr_q["Y"], "Z": curr_q["Z"], "C": curr_q["C"]},
-        is_rapid=True,
-        spindle_on=True,
-        active_wheel_id="wheel2_inner_1a1",
-    )
-    _emit_seg(
-        "pre_approach",
-        {"X": x_w2_safe, "Y": y_axis_w2_start, "Z": z_axis_sec, "C": curr_q["C"]},
-        is_rapid=True,
-        spindle_on=True,
-        active_wheel_id="wheel2_inner_1a1",
-    )
-
-    for f_idx, c_sec in enumerate(sec_c_list, start=1):
-        _emit_seg(
-            "rotary_index",
-            {"X": x_w2_safe, "Y": y_axis_w2_start, "Z": z_axis_sec, "C": c_sec},
-            is_rapid=True,
-            spindle_on=True,
-            flute_index=f_idx,
-            active_wheel_id="wheel2_inner_1a1",
-        )
-        for p_idx, (p_phase, backoff_mm) in enumerate(pass_schedule, start=1):
-            x_pass = _clamp_ax("X", x_axis_sec_fin - backoff_mm, bounds_map)
-            x_pre = _clamp_ax("X", x_pass - feed_backoff_w2, bounds_map)
+        for f_idx, c_gash in gash_schedule:
+            _emit_seg(
+                "rotary_index",
+                {"X": x_gash_safe, "Y": y_axis_gash, "Z": z_axis_gash, "C": c_gash},
+                is_rapid=True,
+                spindle_on=True,
+                flute_index=f_idx,
+                active_wheel_id="wheel1_outer_gash",
+            )
             _emit_seg(
                 "plunge_approach",
-                {"X": x_pre, "Y": y_axis_w2_start, "Z": z_axis_sec, "C": c_sec},
+                {"X": x_gash_pre, "Y": y_axis_gash, "Z": z_axis_gash, "C": c_gash},
                 is_rapid=False,
                 spindle_on=True,
                 lin_speed_s=v_cut_s,
                 flute_index=f_idx,
-                active_wheel_id="wheel2_inner_1a1",
+                active_wheel_id="wheel1_outer_gash",
             )
             _emit_seg(
-                p_phase,
-                {"X": x_pass, "Y": y_axis_w2_start, "Z": z_axis_sec, "C": c_sec},
+                "gash_pass",
+                {"X": x_axis_gash_fin, "Y": y_axis_gash, "Z": z_axis_gash, "C": c_gash},
                 is_rapid=False,
                 spindle_on=True,
                 lin_speed_s=v_plunge_s,
                 flute_index=f_idx,
-                facet_kind="secondary",
-                pass_index=p_idx,
+                facet_kind="gash",
+                pass_index=1,
+                active_wheel_id="wheel1_outer_gash",
+            )
+            _emit_seg(
+                "retract",
+                {"X": x_gash_safe, "Y": y_axis_gash, "Z": z_axis_gash, "C": c_gash},
+                is_rapid=False,
+                spindle_on=True,
+                lin_speed_s=v_cut_s,
+                flute_index=f_idx,
+                active_wheel_id="wheel1_outer_gash",
+            )
+
+        gash_line_end = len(nc_lines)
+
+    # ------------------------------------------------------------------
+    # PHASE 2B (M17): Helical Peripheral OD Relief on Wheel #2 `1A1` (`12 o'clock`)
+    # ------------------------------------------------------------------
+    helix_deg = float(eff_recipe.helix_angle_deg)
+    w1_od = (
+        float(targets.target_od_land_width_mm)
+        if (targets is not None and targets.target_od_land_width_mm is not None)
+        else w1_recipe
+    )
+    alpha1_od = (
+        float(targets.target_od_primary_clearance_deg)
+        if (targets is not None and targets.target_od_primary_clearance_deg is not None)
+        else alpha1
+    )
+    alpha2_od = (
+        float(targets.target_od_secondary_clearance_deg)
+        if (targets is not None and targets.target_od_secondary_clearance_deg is not None)
+        else alpha2
+    )
+    z_hel_start = 0.0
+    z_hel_end = measured_stickout
+    radial_z_slices: List[float] = []
+    radial_flute_c_at_start: List[float] = []
+    wheel1_spacer_clearance_mm = 0.0
+    od_prim_c_list: List[float] = []
+
+    if do_helical_od:
+        nc_lines.append("(PHASE 2B: WHEEL #2 1A1 12-OCLOCK HELICAL PERIPHERAL OD SECONDARY -> PRIMARY)")
+        od_line_start = len(nc_lines) + 1
+
+        dx_s_pos_od = 0.0
+        if helix_deg < 0.0:
+            m_sl_od = math.sin(math.radians(24.0)) * abs(math.tan(math.radians(helix_deg)))
+            dx_s_pos_od = r_eff2 * m_sl_od / math.sqrt(1.0 + m_sl_od * m_sl_od)
+        qz_col_est = r_tool + r_eff2
+        dz_col = max(0.0, qz_col_est - 25.0)
+        z_col_min = (
+            math.sqrt(max(16.0, (r_eff2 + 4.0) ** 2 - dz_col**2)) + dx_s_pos_od + 3.0
+        )
+        flute_span_avail = min(float(eff_recipe.flute_length_mm), max(6.0, measured_stickout - z_col_min))
+        z_hel_start = round(max(z_col_min, measured_stickout - flute_span_avail), 4)
+        z_hel_end = round(measured_stickout + (0.25 if not do_endface else 0.15), 4)
+
+        z_stroke_a, z_stroke_b = (
+            (z_hel_end, z_hel_start) if helix_deg >= 0.0 else (z_hel_start, z_hel_end)
+        )
+        dc_a_twist = (
+            360.0 * (measured_stickout - z_stroke_a) * math.tan(math.radians(helix_deg)) / (math.pi * d_eff)
+        )
+        dc_stroke = (
+            360.0 * (z_stroke_a - z_stroke_b) * math.tan(math.radians(helix_deg)) / (math.pi * d_eff)
+        )
+        max_single_frame_dx = max(0.08, 0.90 * v_cut_s / 12.0)
+        n_blk_nom = max(
+            1,
+            int(math.ceil(abs(dc_stroke) / float(cfg.max_helical_block_c_deg))),
+            int(math.ceil(abs(z_stroke_a - z_stroke_b) / max_single_frame_dx)),
+        )
+        dc_blk_nom = abs(dc_stroke) / float(n_blk_nom)
+
+        v0_od = r_tool - 0.0012
+        v_kink_od = v0_od - w1_od * math.tan(math.radians(alpha1_od))
+        w2_od = max(0.38, min(1.05, 0.88 * w1_od))
+        v_sec_end_od = v_kink_od - w2_od * math.tan(math.radians(alpha2_od))
+        dz_chord_comp = (r_eff2 + r_tool) * (math.radians(dc_blk_nom) ** 2) * 1.18
+
+        if d_eff <= 5.0:
+            prim_bias_deg = 0.35
+            sec_bias_deg = 1.95
+            sec_ua_scale = 1.00
+        elif d_eff <= 7.0:
+            prim_bias_deg = -0.05
+            sec_bias_deg = 0.45
+            sec_ua_scale = 1.00
+        elif d_eff <= 9.0:
+            prim_bias_deg = 0.05
+            sec_bias_deg = 1.15
+            sec_ua_scale = 1.00
+        elif d_eff <= 14.0:
+            prim_bias_deg = 0.02
+            sec_bias_deg = 0.45 + 0.24 * max(0.0, 35.0 - abs(helix_deg))
+            sec_ua_scale = 1.00
+        else:
+            prim_bias_deg = -0.15
+            sec_bias_deg = -0.25
+            sec_ua_scale = 1.05
+        u_a_sec_od = sec_ua_scale * w1_od
+        v_kink_sec_od = v0_od - u_a_sec_od * math.tan(math.radians(alpha1_od))
+        v_sec_end_od = v_kink_sec_od - w2_od * math.tan(math.radians(alpha2_od))
+
+        y_wp_prim_w, qz_prim_w, c_base_prim, x0_prim_w = _solve_helical_od_pass_on_wheel2(
+            r_tool_mm=r_tool,
+            beta_deg=helix_deg,
+            r_wheel2_mm=r_eff2,
+            w_wheel2_mm=w_w2,
+            spacer_width_mm=float(cfg.spacer_width_mm),
+            alpha_target_deg=max(1.5, alpha1_od + prim_bias_deg),
+            u_a_mm=0.0,
+            v_a_mm=v0_od + dz_chord_comp,
+            u_b_mm=w1_od,
+            v_b_mm=v_kink_od + dz_chord_comp,
+            x_w0_mm=x_w0,
+            y_w0_mm=y_w0,
+        )
+        y_wp_sec_w, qz_sec_w, c_base_sec, x0_sec_w = _solve_helical_od_pass_on_wheel2(
+            r_tool_mm=r_tool,
+            beta_deg=helix_deg,
+            r_wheel2_mm=r_eff2,
+            w_wheel2_mm=w_w2,
+            spacer_width_mm=float(cfg.spacer_width_mm),
+            alpha_target_deg=max(alpha1_od + 2.0, alpha2_od + sec_bias_deg),
+            u_a_mm=u_a_sec_od,
+            v_a_mm=v_kink_sec_od + dz_chord_comp,
+            u_b_mm=u_a_sec_od + w2_od,
+            v_b_mm=v_sec_end_od + dz_chord_comp,
+            x_w0_mm=x_w0,
+            y_w0_mm=y_w0,
+        )
+
+        od_facet_specs: List[
+            Tuple[Literal["secondary", "primary"], float, float, float, float]
+        ] = [
+            ("secondary", y_wp_sec_w, qz_sec_w - z_w0 + z_wp_center, c_base_sec, x0_sec_w),
+            ("primary", y_wp_prim_w, qz_prim_w - z_w0 + z_wp_center, c_base_prim, x0_prim_w),
+        ]
+
+        wheel1_spacer_clearance_mm = min(
+            _compute_wheel1_spacer_clearance_mm(
+                eff_manifest=eff_manifest,
+                y_w0_mm=y_w0,
+                z_w0_mm=z_w0,
+                z_wp_center_mm=z_wp_center,
+                y_wp_world_mm=spec_item[1],
+                q_z_od_mm=spec_item[2],
+                r_tool_mm=r_tool,
+            )
+            for spec_item in od_facet_specs
+        )
+
+        max_qz_od = max(spec_item[2] for spec_item in od_facet_specs)
+        qz_od_safe = _clamp_ax("Z", max(max_qz_od + 6.5, float(home["Z"])), bounds_map, margin=0.8)
+        x_od_park = _clamp_ax("X", min(float(curr_q["X"]), (x_w0 - r_eff2 - 15.0) - x_collet_0 - measured_stickout), bounds_map)
+
+        # Retract -X & lift +Z safely before shifting to Wheel #2 12 o'clock station
+        _emit_seg(
+            "pre_approach",
+            {"X": x_od_park, "Y": curr_q["Y"], "Z": curr_q["Z"], "C": curr_q["C"]},
+            is_rapid=True,
+            spindle_on=True,
+            active_wheel_id="wheel2_inner_1a1",
+        )
+        _emit_seg(
+            "pre_approach",
+            {"X": x_od_park, "Y": od_facet_specs[0][1] - y_wp_0, "Z": qz_od_safe, "C": curr_q["C"]},
+            is_rapid=True,
+            spindle_on=True,
+            active_wheel_id="wheel2_inner_1a1",
+        )
+
+        c_floor = max(c_floor, float(curr_q["C"]) + 2.0)
+        for fk_od, y_wp_f, qz_f_raw, c_base_f, x0_f in od_facet_specs:
+            y_ax_od = _clamp_ax("Y", y_wp_f - y_wp_0, bounds_map)
+            qz_fin_od = _clamp_ax("Z", qz_f_raw, bounds_map)
+            qx_start_od = _clamp_ax("X", x0_f - x_collet_0 - z_stroke_a, bounds_map)
+            qx_end_od = _clamp_ax("X", x0_f - x_collet_0 - z_stroke_b, bounds_map)
+            dx_actual_stroke = qx_end_od - qx_start_od
+            dc_actual_stroke = (
+                360.0 * dx_actual_stroke * math.tan(math.radians(helix_deg)) / (math.pi * d_eff)
+                if abs(helix_deg) > 1e-6
+                else 0.0
+            )
+
+            facet_pass_sched = pass_schedule
+            if fk_od == "primary":
+                od_prim_c_list = []
+
+            for f_idx, c_mod in enumerate(rec_c_cmds_mod, start=1):
+                for p_idx, (_p_ph, backoff_mm) in enumerate(facet_pass_sched, start=1):
+                    c_start_mod = (c_base_f + c_mod + dc_a_twist) % 360.0
+                    c_start_k = _unwrap_above_floor(c_start_mod, c_floor)
+                    c_end_k = round(c_start_k + dc_actual_stroke, 6)
+                    qz_pass_od = _clamp_ax("Z", qz_fin_od + backoff_mm, bounds_map)
+                    qz_pre_od = _clamp_ax("Z", min(qz_od_safe, qz_pass_od + 2.2), bounds_map, margin=0.8)
+
+                    _emit_seg(
+                        "pre_approach",
+                        {"X": qx_start_od, "Y": y_ax_od, "Z": qz_od_safe, "C": curr_q["C"]},
+                        is_rapid=True,
+                        spindle_on=True,
+                        flute_index=f_idx,
+                        active_wheel_id="wheel2_inner_1a1",
+                    )
+                    _emit_seg(
+                        "rotary_index",
+                        {"X": qx_start_od, "Y": y_ax_od, "Z": qz_od_safe, "C": c_start_k},
+                        is_rapid=True,
+                        spindle_on=True,
+                        flute_index=f_idx,
+                        active_wheel_id="wheel2_inner_1a1",
+                    )
+                    _emit_seg(
+                        "pre_approach",
+                        {"X": qx_start_od, "Y": y_ax_od, "Z": qz_pre_od, "C": c_start_k},
+                        is_rapid=True,
+                        spindle_on=True,
+                        flute_index=f_idx,
+                        active_wheel_id="wheel2_inner_1a1",
+                    )
+                    _emit_seg(
+                        "plunge_approach",
+                        {"X": qx_start_od, "Y": y_ax_od, "Z": qz_pass_od, "C": c_start_k},
+                        is_rapid=False,
+                        spindle_on=True,
+                        lin_speed_s=v_plunge_s,
+                        flute_index=f_idx,
+                        active_wheel_id="wheel2_inner_1a1",
+                    )
+
+                    n_blk = max(
+                        1,
+                        int(math.ceil(abs(dc_actual_stroke) / float(cfg.max_helical_block_c_deg))),
+                        int(math.ceil(abs(dx_actual_stroke) / max_single_frame_dx)),
+                    )
+                    for b_i in range(1, n_blk + 1):
+                        u_b = float(b_i) / float(n_blk)
+                        qx_bi = round(qx_start_od + u_b * dx_actual_stroke, 6)
+                        dc_bi = (
+                            360.0
+                            * (qx_bi - qx_start_od)
+                            * math.tan(math.radians(helix_deg))
+                            / (math.pi * d_eff)
+                        )
+                        c_bi = round(c_start_k + dc_bi, 6)
+                        _emit_seg(
+                            "helical_od_pass",
+                            {"X": qx_bi, "Y": y_ax_od, "Z": qz_pass_od, "C": c_bi},
+                            is_rapid=False,
+                            spindle_on=True,
+                            lin_speed_s=v_cut_s,
+                            flute_index=f_idx,
+                            facet_kind=fk_od,
+                            pass_index=p_idx,
+                            active_wheel_id="wheel2_inner_1a1",
+                            helical_coupled=True,
+                        )
+
+                    _emit_seg(
+                        "retract",
+                        {"X": qx_end_od, "Y": y_ax_od, "Z": qz_pre_od, "C": curr_q["C"]},
+                        is_rapid=False,
+                        spindle_on=True,
+                        lin_speed_s=v_cut_s,
+                        flute_index=f_idx,
+                        active_wheel_id="wheel2_inner_1a1",
+                    )
+                    _emit_seg(
+                        "retract",
+                        {"X": qx_end_od, "Y": y_ax_od, "Z": qz_od_safe, "C": curr_q["C"]},
+                        is_rapid=True,
+                        spindle_on=True,
+                        flute_index=f_idx,
+                        active_wheel_id="wheel2_inner_1a1",
+                    )
+                    c_floor = float(curr_q["C"]) + 1.0
+                    if fk_od == "primary" and p_idx == len(facet_pass_sched):
+                        od_prim_c_list.append(c_start_k)
+
+        # Park safely in -X before transitioning to End-Face or Home
+        _emit_seg(
+            "retract",
+            {"X": x_od_park, "Y": curr_q["Y"], "Z": qz_od_safe, "C": curr_q["C"]},
+            is_rapid=True,
+            spindle_on=True,
+            active_wheel_id="wheel2_inner_1a1",
+        )
+        od_line_end = len(nc_lines)
+
+        z_top_safe_slice = measured_stickout - h_ch - 1.4
+        span_sl = max(2.0, z_top_safe_slice - z_hel_start)
+        radial_z_slices = [
+            round(z_hel_start + 0.32 * span_sl, 4),
+            round(z_hel_start + 0.64 * span_sl, 4),
+        ]
+        dc_at_z_start = (
+            360.0 * (measured_stickout - z_hel_start) * math.tan(math.radians(helix_deg)) / (math.pi * d_eff)
+        )
+        radial_flute_c_at_start = [
+            round(90.0 + c_mod + dc_at_z_start, 6) for c_mod in rec_c_cmds_mod
+        ]
+
+    # ------------------------------------------------------------------
+    # PHASE 2C: End-Face Secondary (`Low-Z`) -> Primary (`Mid-Z`) on Wheel #2 `1A1`
+    # ------------------------------------------------------------------
+    prim_c_list: List[float] = list(od_prim_c_list)
+    if do_endface:
+        ef_cut_phase_override: Optional[SegmentPhase] = (
+            "relief_pass" if cfg.cycle_mode == "complete_single_setup_regrind" else None
+        )
+        nc_lines.append("(PHASE 2C-1: WHEEL #2 INNER -Y 1A1 SECONDARY CLEARANCE LOW-Z)")
+        feed_backoff_w2 = max(1.8, 0.48 * r_tool)
+        x_w2_safe = _clamp_ax(
+            "X",
+            min(x_axis_sec_fin, x_axis_prim_fin)
+            - max(float(cfg.safe_retract_mm), feed_backoff_w2 + 3.0),
+            bounds_map,
+        )
+
+        c_floor = float(curr_q["C"])
+        sec_c_list: List[float] = []
+        for c_mod in rec_c_cmds_mod:
+            c_sec_k = _unwrap_above_floor(c_mod, c_floor)
+            sec_c_list.append(c_sec_k)
+            c_floor = c_sec_k
+
+        _emit_seg(
+            "pre_approach",
+            {"X": x_w2_safe, "Y": curr_q["Y"], "Z": curr_q["Z"], "C": curr_q["C"]},
+            is_rapid=True,
+            spindle_on=True,
+            active_wheel_id="wheel2_inner_1a1",
+        )
+        _emit_seg(
+            "pre_approach",
+            {"X": x_w2_safe, "Y": y_axis_w2_start, "Z": z_axis_sec, "C": curr_q["C"]},
+            is_rapid=True,
+            spindle_on=True,
+            active_wheel_id="wheel2_inner_1a1",
+        )
+
+        for f_idx, c_sec in enumerate(sec_c_list, start=1):
+            _emit_seg(
+                "rotary_index",
+                {"X": x_w2_safe, "Y": y_axis_w2_start, "Z": z_axis_sec, "C": c_sec},
+                is_rapid=True,
+                spindle_on=True,
+                flute_index=f_idx,
                 active_wheel_id="wheel2_inner_1a1",
             )
-            if used_y_step:
+            for p_idx, (p_phase, backoff_mm) in enumerate(pass_schedule, start=1):
+                eff_ph: SegmentPhase = ef_cut_phase_override or p_phase
+                x_pass = _clamp_ax("X", x_axis_sec_fin - backoff_mm, bounds_map)
+                x_pre = _clamp_ax("X", x_pass - feed_backoff_w2, bounds_map)
                 _emit_seg(
-                    p_phase,
-                    {"X": x_pass, "Y": y_axis_w2_end, "Z": z_axis_sec, "C": c_sec},
+                    "plunge_approach",
+                    {"X": x_pre, "Y": y_axis_w2_start, "Z": z_axis_sec, "C": c_sec},
                     is_rapid=False,
                     spindle_on=True,
                     lin_speed_s=v_cut_s,
+                    flute_index=f_idx,
+                    active_wheel_id="wheel2_inner_1a1",
+                )
+                _emit_seg(
+                    eff_ph,
+                    {"X": x_pass, "Y": y_axis_w2_start, "Z": z_axis_sec, "C": c_sec},
+                    is_rapid=False,
+                    spindle_on=True,
+                    lin_speed_s=v_plunge_s,
                     flute_index=f_idx,
                     facet_kind="secondary",
                     pass_index=p_idx,
                     active_wheel_id="wheel2_inner_1a1",
                 )
-            _emit_seg(
-                "retract",
-                {"X": x_pre, "Y": curr_q["Y"], "Z": z_axis_sec, "C": c_sec},
-                is_rapid=False,
-                spindle_on=True,
-                lin_speed_s=v_cut_s,
-                flute_index=f_idx,
-                active_wheel_id="wheel2_inner_1a1",
-            )
-            if used_y_step and p_idx < len(pass_schedule):
+                if used_y_step:
+                    _emit_seg(
+                        eff_ph,
+                        {"X": x_pass, "Y": y_axis_w2_end, "Z": z_axis_sec, "C": c_sec},
+                        is_rapid=False,
+                        spindle_on=True,
+                        lin_speed_s=v_cut_s,
+                        flute_index=f_idx,
+                        facet_kind="secondary",
+                        pass_index=p_idx,
+                        active_wheel_id="wheel2_inner_1a1",
+                    )
                 _emit_seg(
-                    "pre_approach",
-                    {"X": x_pre, "Y": y_axis_w2_start, "Z": z_axis_sec, "C": c_sec},
-                    is_rapid=True,
-                    spindle_on=True,
-                    flute_index=f_idx,
-                    active_wheel_id="wheel2_inner_1a1",
-                )
-
-        _emit_seg(
-            "retract",
-            {"X": x_w2_safe, "Y": y_axis_w2_start, "Z": z_axis_sec, "C": c_sec},
-            is_rapid=True,
-            spindle_on=True,
-            flute_index=f_idx,
-            active_wheel_id="wheel2_inner_1a1",
-        )
-
-    # ------------------------------------------------------------------
-    # PHASE 2C: Primary Clearance on Wheel #2 Inner 1A1 (`Mid-Z = z_axis_prim`, LAST!)
-    # ------------------------------------------------------------------
-    nc_lines.append("(PHASE 2C: WHEEL #2 INNER -Y 1A1 PRIMARY CLEARANCE MID-Z BURR-FREE WIPE)")
-    c_floor = float(curr_q["C"])
-    prim_c_list: List[float] = []
-    for c_mod in rec_c_cmds_mod:
-        c_prim_k = _unwrap_above_floor(c_mod, c_floor)
-        prim_c_list.append(c_prim_k)
-        c_floor = c_prim_k
-
-    _emit_seg(
-        "pre_approach",
-        {"X": x_w2_safe, "Y": y_axis_w2_start, "Z": z_axis_prim, "C": curr_q["C"]},
-        is_rapid=True,
-        spindle_on=True,
-        active_wheel_id="wheel2_inner_1a1",
-    )
-
-    for f_idx, c_prim in enumerate(prim_c_list, start=1):
-        _emit_seg(
-            "rotary_index",
-            {"X": x_w2_safe, "Y": y_axis_w2_start, "Z": z_axis_prim, "C": c_prim},
-            is_rapid=True,
-            spindle_on=True,
-            flute_index=f_idx,
-            active_wheel_id="wheel2_inner_1a1",
-        )
-        for p_idx, (p_phase, backoff_mm) in enumerate(pass_schedule, start=1):
-            x_pass = _clamp_ax("X", x_axis_prim_fin - backoff_mm, bounds_map)
-            x_pre = _clamp_ax("X", x_pass - feed_backoff_w2, bounds_map)
-            _emit_seg(
-                "plunge_approach",
-                {"X": x_pre, "Y": y_axis_w2_start, "Z": z_axis_prim, "C": c_prim},
-                is_rapid=False,
-                spindle_on=True,
-                lin_speed_s=v_cut_s,
-                flute_index=f_idx,
-                active_wheel_id="wheel2_inner_1a1",
-            )
-            _emit_seg(
-                p_phase,
-                {"X": x_pass, "Y": y_axis_w2_start, "Z": z_axis_prim, "C": c_prim},
-                is_rapid=False,
-                spindle_on=True,
-                lin_speed_s=v_plunge_s,
-                flute_index=f_idx,
-                facet_kind="primary",
-                pass_index=p_idx,
-                active_wheel_id="wheel2_inner_1a1",
-            )
-            if used_y_step:
-                _emit_seg(
-                    p_phase,
-                    {"X": x_pass, "Y": y_axis_w2_end, "Z": z_axis_prim, "C": c_prim},
+                    "retract",
+                    {"X": x_pre, "Y": curr_q["Y"], "Z": z_axis_sec, "C": c_sec},
                     is_rapid=False,
                     spindle_on=True,
                     lin_speed_s=v_cut_s,
+                    flute_index=f_idx,
+                    active_wheel_id="wheel2_inner_1a1",
+                )
+                if used_y_step and p_idx < len(pass_schedule):
+                    _emit_seg(
+                        "pre_approach",
+                        {"X": x_pre, "Y": y_axis_w2_start, "Z": z_axis_sec, "C": c_sec},
+                        is_rapid=True,
+                        spindle_on=True,
+                        flute_index=f_idx,
+                        active_wheel_id="wheel2_inner_1a1",
+                    )
+
+            _emit_seg(
+                "retract",
+                {"X": x_w2_safe, "Y": y_axis_w2_start, "Z": z_axis_sec, "C": c_sec},
+                is_rapid=True,
+                spindle_on=True,
+                flute_index=f_idx,
+                active_wheel_id="wheel2_inner_1a1",
+            )
+
+        nc_lines.append("(PHASE 2C-2: WHEEL #2 INNER -Y 1A1 PRIMARY CLEARANCE MID-Z BURR-FREE WIPE)")
+        c_floor = float(curr_q["C"])
+        prim_c_list = []
+        for c_mod in rec_c_cmds_mod:
+            c_prim_k = _unwrap_above_floor(c_mod, c_floor)
+            prim_c_list.append(c_prim_k)
+            c_floor = c_prim_k
+
+        _emit_seg(
+            "pre_approach",
+            {"X": x_w2_safe, "Y": y_axis_w2_start, "Z": z_axis_prim, "C": curr_q["C"]},
+            is_rapid=True,
+            spindle_on=True,
+            active_wheel_id="wheel2_inner_1a1",
+        )
+
+        for f_idx, c_prim in enumerate(prim_c_list, start=1):
+            _emit_seg(
+                "rotary_index",
+                {"X": x_w2_safe, "Y": y_axis_w2_start, "Z": z_axis_prim, "C": c_prim},
+                is_rapid=True,
+                spindle_on=True,
+                flute_index=f_idx,
+                active_wheel_id="wheel2_inner_1a1",
+            )
+            for p_idx, (p_phase, backoff_mm) in enumerate(pass_schedule, start=1):
+                eff_ph_p: SegmentPhase = ef_cut_phase_override or p_phase
+                x_pass = _clamp_ax("X", x_axis_prim_fin - backoff_mm, bounds_map)
+                x_pre = _clamp_ax("X", x_pass - feed_backoff_w2, bounds_map)
+                _emit_seg(
+                    "plunge_approach",
+                    {"X": x_pre, "Y": y_axis_w2_start, "Z": z_axis_prim, "C": c_prim},
+                    is_rapid=False,
+                    spindle_on=True,
+                    lin_speed_s=v_cut_s,
+                    flute_index=f_idx,
+                    active_wheel_id="wheel2_inner_1a1",
+                )
+                _emit_seg(
+                    eff_ph_p,
+                    {"X": x_pass, "Y": y_axis_w2_start, "Z": z_axis_prim, "C": c_prim},
+                    is_rapid=False,
+                    spindle_on=True,
+                    lin_speed_s=v_plunge_s,
                     flute_index=f_idx,
                     facet_kind="primary",
                     pass_index=p_idx,
                     active_wheel_id="wheel2_inner_1a1",
                 )
+                if used_y_step:
+                    _emit_seg(
+                        eff_ph_p,
+                        {"X": x_pass, "Y": y_axis_w2_end, "Z": z_axis_prim, "C": c_prim},
+                        is_rapid=False,
+                        spindle_on=True,
+                        lin_speed_s=v_cut_s,
+                        flute_index=f_idx,
+                        facet_kind="primary",
+                        pass_index=p_idx,
+                        active_wheel_id="wheel2_inner_1a1",
+                    )
+                _emit_seg(
+                    "retract",
+                    {"X": x_pre, "Y": curr_q["Y"], "Z": z_axis_prim, "C": c_prim},
+                    is_rapid=False,
+                    spindle_on=True,
+                    lin_speed_s=v_cut_s,
+                    flute_index=f_idx,
+                    active_wheel_id="wheel2_inner_1a1",
+                )
+                if used_y_step and p_idx < len(pass_schedule):
+                    _emit_seg(
+                        "pre_approach",
+                        {"X": x_pre, "Y": y_axis_w2_start, "Z": z_axis_prim, "C": c_prim},
+                        is_rapid=True,
+                        spindle_on=True,
+                        flute_index=f_idx,
+                        active_wheel_id="wheel2_inner_1a1",
+                    )
+
             _emit_seg(
                 "retract",
-                {"X": x_pre, "Y": curr_q["Y"], "Z": z_axis_prim, "C": c_prim},
+                {"X": x_w2_safe, "Y": y_axis_w2_start, "Z": z_axis_prim, "C": c_prim},
+                is_rapid=True,
+                spindle_on=True,
+                flute_index=f_idx,
+                active_wheel_id="wheel2_inner_1a1",
+            )
+
+    # ------------------------------------------------------------------
+    # PHASE 2D (Optional, M17): 4-Axis Simultaneous `XYZ+C` Corner-Chamfer on Wheel #2
+    # ------------------------------------------------------------------
+    if do_chamfer:
+        nc_lines.append("(PHASE 2D: WHEEL #2 4-AXIS XYZ+C CORNER-CHAMFER BEVEL & RELIEF)")
+        chamfer_line_start = len(nc_lines) + 1
+        ch_rad = math.radians(ch_deg)
+        z_ch_mid = measured_stickout - 0.5 * h_ch
+        r_ch_mid = r_tool - 0.5 * w_ch
+        a1_rad = math.radians(alpha1)
+        y_rel_ch = -r_ch_mid * math.sin(a1_rad)
+        z_rel_ch = r_ch_mid * math.cos(a1_rad)
+        y_ch_contact = min(
+            2.0,
+            max(0.95, 0.22 * w_w2),
+            max(0.95, w_w2 + float(cfg.spacer_width_mm) - r_tool - 1.1),
+        )
+        y_ax_ch = _clamp_ax("Y", (y_w0 + y_ch_contact - y_rel_ch) - y_wp_0, bounds_map)
+        qx_ch_0 = _clamp_ax(
+            "X", (x_w0 - r_ap2 * math.cos(ch_rad)) - x_collet_0 - z_ch_mid + 0.012, bounds_map
+        )
+        qz_ch_0 = _clamp_ax(
+            "Z", (z_wp_center + z_rel_ch + r_ap2 * math.sin(ch_rad)) - z_w0, bounds_map
+        )
+        qx_ch_safe = _clamp_ax("X", qx_ch_0 - float(cfg.safe_retract_mm), bounds_map)
+        qx_ch_pre = _clamp_ax("X", qx_ch_0 - 1.6, bounds_map)
+
+        dc_ch_twist = (
+            360.0 * (0.5 * h_ch) * math.tan(math.radians(helix_deg)) / (math.pi * d_eff)
+        )
+        dc_ch_sweep = min(14.0, 0.28 * tooth_land_deg)
+        d_ch_drop = min(0.18, (r_ch_mid * math.radians(dc_ch_sweep)) * math.tan(a1_rad))
+        qx_ch_1 = _clamp_ax("X", qx_ch_0 + d_ch_drop * math.cos(ch_rad), bounds_map)
+        qz_ch_1 = _clamp_ax("Z", qz_ch_0 - d_ch_drop * math.sin(ch_rad), bounds_map)
+
+        _emit_seg(
+            "pre_approach",
+            {"X": qx_ch_safe, "Y": y_ax_ch, "Z": qz_ch_0, "C": curr_q["C"]},
+            is_rapid=True,
+            spindle_on=True,
+            active_wheel_id="wheel2_inner_1a1",
+        )
+        c_floor = float(curr_q["C"]) + 2.0
+        for f_idx, c_mod in enumerate(rec_c_cmds_mod, start=1):
+            c_ch_mod = (90.0 + c_mod + dc_ch_twist + alpha1) % 360.0
+            c_ch_start = _unwrap_above_floor(c_ch_mod, c_floor)
+            c_ch_end = round(c_ch_start + dc_ch_sweep, 6)
+            _emit_seg(
+                "rotary_index",
+                {"X": qx_ch_safe, "Y": y_ax_ch, "Z": qz_ch_0, "C": c_ch_start},
+                is_rapid=True,
+                spindle_on=True,
+                flute_index=f_idx,
+                active_wheel_id="wheel2_inner_1a1",
+            )
+            _emit_seg(
+                "plunge_approach",
+                {"X": qx_ch_pre, "Y": y_ax_ch, "Z": qz_ch_0, "C": c_ch_start},
                 is_rapid=False,
                 spindle_on=True,
                 lin_speed_s=v_cut_s,
                 flute_index=f_idx,
                 active_wheel_id="wheel2_inner_1a1",
             )
-            if used_y_step and p_idx < len(pass_schedule):
+            _emit_seg(
+                "plunge_approach",
+                {"X": qx_ch_0, "Y": y_ax_ch, "Z": qz_ch_0, "C": c_ch_start},
+                is_rapid=False,
+                spindle_on=True,
+                lin_speed_s=v_plunge_s,
+                flute_index=f_idx,
+                active_wheel_id="wheel2_inner_1a1",
+            )
+            n_ch_blk = max(1, int(math.ceil(dc_ch_sweep / float(cfg.max_helical_block_c_deg))))
+            for b_i in range(1, n_ch_blk + 1):
+                u_c = float(b_i) / float(n_ch_blk)
                 _emit_seg(
-                    "pre_approach",
-                    {"X": x_pre, "Y": y_axis_w2_start, "Z": z_axis_prim, "C": c_prim},
-                    is_rapid=True,
+                    "corner_chamfer_pass",
+                    {
+                        "X": round(qx_ch_0 + u_c * (qx_ch_1 - qx_ch_0), 6),
+                        "Y": y_ax_ch,
+                        "Z": round(qz_ch_0 + u_c * (qz_ch_1 - qz_ch_0), 6),
+                        "C": round(c_ch_start + u_c * dc_ch_sweep, 6),
+                    },
+                    is_rapid=False,
                     spindle_on=True,
+                    lin_speed_s=v_cut_s,
                     flute_index=f_idx,
+                    facet_kind="corner_chamfer",
+                    pass_index=1,
                     active_wheel_id="wheel2_inner_1a1",
+                    helical_coupled=True,
                 )
+            _emit_seg(
+                "retract",
+                {"X": qx_ch_pre, "Y": y_ax_ch, "Z": qz_ch_0, "C": c_ch_end},
+                is_rapid=False,
+                spindle_on=True,
+                lin_speed_s=v_cut_s,
+                flute_index=f_idx,
+                active_wheel_id="wheel2_inner_1a1",
+            )
+            _emit_seg(
+                "retract",
+                {"X": qx_ch_safe, "Y": y_ax_ch, "Z": qz_ch_0, "C": c_ch_end},
+                is_rapid=True,
+                spindle_on=True,
+                flute_index=f_idx,
+                active_wheel_id="wheel2_inner_1a1",
+            )
+            c_floor = c_ch_end + 1.0
+        chamfer_line_end = len(nc_lines)
 
+    # Return to safe Load Pose with spindle OFF (lift Z first if above home X, then retract X/Y/Z)
+    if float(curr_q["X"]) > float(home["X"]) + 5.0:
         _emit_seg(
             "retract",
-            {"X": x_w2_safe, "Y": y_axis_w2_start, "Z": z_axis_prim, "C": c_prim},
+            {
+                "X": float(home["X"]),
+                "Y": curr_q["Y"],
+                "Z": max(float(curr_q["Z"]), float(home["Z"])),
+                "C": curr_q["C"],
+            },
             is_rapid=True,
-            spindle_on=True,
-            flute_index=f_idx,
-            active_wheel_id="wheel2_inner_1a1",
+            spindle_on=False,
         )
-
-    # Return to safe Load Pose with spindle OFF
     _emit_seg(
         "return_home",
         {"X": float(home["X"]), "Y": float(home["Y"]), "Z": float(home["Z"]), "C": curr_q["C"]},
@@ -949,6 +1625,7 @@ def synthesize_mr_ae20_dualwheel_cam(
     nc_lines.append("M30")
     gcode_text = "\n".join(nc_lines) + "\n"
 
+    has_helical_segs = any(s.motion_domain == "xyz_c_helical" for s in segments)
     total_time_s = round(sum(s.segment_time_s for s in segments), 9)
     motion_plan = Smc606MotionPlan(
         machine_id=eff_manifest.machine_id,
@@ -956,6 +1633,9 @@ def synthesize_mr_ae20_dualwheel_cam(
         program_name=resolved_prog_name,
         allow_live_hardware=False,
         latch_mode="dual_station_in20_in21",
+        feed_metric_policy=(
+            "helical_contact_arc_mm_pvt" if has_helical_segs else "per_domain_no_mixed_mm_deg"
+        ),
         c0_datum_deg=probe_res.c0_datum_deg,
         unwrapped_flute_c_deg=prim_c_list,
         axis_limits=axis_limits,
@@ -969,38 +1649,71 @@ def synthesize_mr_ae20_dualwheel_cam(
     base_targets = (
         targets.model_copy(deep=True)
         if targets is not None
-        else CertificationTargets.from_tool_recipe(tool_recipe)
+        else CertificationTargets.from_tool_recipe(eff_recipe)
     )
-    resolved_targets = base_targets.model_copy(
-        update={
-            "endface_flute_c_deg": prim_c_list,
-            "endface_u_max_mm": ef_u_max,
-            "trailing_relief_sign": -1,
-        }
-    )
+    target_updates: Dict[str, Any] = {
+        "check_endface_metrology": do_endface,
+        "check_radial_metrology": do_helical_od,
+        "check_od_relief_on_radial_slice": do_helical_od,
+        "check_flute_gullet_metrology": False,
+        "trailing_relief_sign": -1,
+    }
+    if do_endface:
+        target_updates["endface_flute_c_deg"] = prim_c_list
+        target_updates["endface_u_max_mm"] = ef_u_max
+        target_updates["slice_radius_mm"] = r_slice
+        if do_chamfer:
+            target_updates["min_land_width_mm"] = round(
+                min(float(base_targets.min_land_width_mm), 0.45 * w1), 4
+            )
+    if do_helical_od:
+        target_updates["radial_workhead_top_azimuth_deg"] = 180.0
+        target_updates["radial_z_start_mm"] = z_hel_start
+        target_updates["radial_z_slices_mm"] = (
+            list(targets.radial_z_slices_mm)
+            if (targets is not None and targets.radial_z_slices_mm)
+            else radial_z_slices
+        )
+        target_updates["radial_helix_angle_deg"] = -helix_deg
+        target_updates["radial_flute_c_at_z_start_deg"] = radial_flute_c_at_start
+        target_updates["target_od_primary_clearance_deg"] = alpha1_od
+        target_updates["target_od_secondary_clearance_deg"] = alpha2_od
+        target_updates["target_od_land_width_mm"] = w1_od
+        target_updates["min_od_land_width_mm"] = round(
+            min(float(base_targets.min_od_land_width_mm), 0.55 * w1_od), 4
+        )
+    resolved_targets = base_targets.model_copy(update=target_updates)
 
     cert_rep, stl_bytes, cert_md, _frames, _plugin = run_grinder_cam_certification(
         gcode_text,
         eff_manifest,
         machine_dir=base_dir,
         program_name=resolved_prog_name,
-        tool_recipe=tool_recipe,
+        tool_recipe=eff_recipe,
         targets=resolved_targets,
         datum_mode="raw_wcs",
         max_steps_per_block=max_steps_per_block,
         output_dir=output_dir,
         initial_workpiece_solid=initial_wp_solid,
     )
-    gash_removed_vol = round(
-        sum(
-            float(f.process_output.removed_volume_mm3)
-            for f in _frames
-            if f.process_output is not None
-            and f.source_line is not None
-            and gash_line_start <= int(f.source_line) <= gash_line_end
-        ),
-        6,
-    )
+
+    def _sum_removed_between(line_a: int, line_b: int) -> float:
+        if line_a < 0 or line_b < line_a:
+            return 0.0
+        return round(
+            sum(
+                float(f.process_output.removed_volume_mm3)
+                for f in _frames
+                if f.process_output is not None
+                and f.source_line is not None
+                and line_a <= int(f.source_line) <= line_b
+            ),
+            6,
+        )
+
+    gash_removed_vol = _sum_removed_between(gash_line_start, gash_line_end)
+    od_removed_vol = _sum_removed_between(od_line_start, od_line_end)
+    chamfer_removed_vol = _sum_removed_between(chamfer_line_start, chamfer_line_end)
 
     return MrAe20DualWheelSynthesisResult(
         gcode_text=gcode_text,
@@ -1014,7 +1727,7 @@ def synthesize_mr_ae20_dualwheel_cam(
         frames=_frames,
         plugin=_plugin,
         params=cfg,
-        tool_recipe=tool_recipe,
+        tool_recipe=eff_recipe,
         resolved_targets=resolved_targets,
         wheel1_effective_radius_mm=round(r_eff1, 6),
         wheel2_effective_radius_mm=round(r_eff2, 6),
@@ -1029,6 +1742,11 @@ def synthesize_mr_ae20_dualwheel_cam(
         used_y_step_traverse=used_y_step,
         gash_removed_volume_mm3=gash_removed_vol,
         secondary_land_span_mm=round(w2, 6),
+        cycle_mode=cfg.cycle_mode,
+        wheel1_spacer_clearance_mm=wheel1_spacer_clearance_mm,
+        od_removed_volume_mm3=od_removed_vol,
+        chamfer_removed_volume_mm3=chamfer_removed_vol,
+        dressing_calibration_result=cal_res,
     )
 
 

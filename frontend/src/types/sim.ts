@@ -1616,6 +1616,13 @@ export const MR_AE20_DUALWHEEL_CYCLE_MODES = [
 export type MrAe20DualWheelCycleMode =
   (typeof MR_AE20_DUALWHEEL_CYCLE_MODES)[number];
 
+export const MR_AE20_REGRIND_SUBMODES = [
+  "endface_only",
+  "helical_od_only",
+  "complete_single_setup_regrind",
+] as const;
+export type MrAe20RegrindSubMode = (typeof MR_AE20_REGRIND_SUBMODES)[number];
+
 export type CamSynthesisMode =
   | "endface_m11"
   | HelicalCycleMode
@@ -1643,14 +1650,20 @@ export interface MrAe20ProbingSummaryDTO {
   rotary_overtravel_mm: number;
   max_peripheral_sweep_mm?: number;
   safe_z_lift_verified: boolean;
+  all_flutes_integrity_verified?: boolean;
+  detected_flute_count?: number;
+  radial_runout_est_mm?: number;
+  max_flute_pitch_residual_deg?: number;
 }
 
 export interface MrAe20DualWheelSummaryDTO {
+  cycle_mode?: MrAe20RegrindSubMode;
   wheel1_wear_mm: number;
   wheel2_wear_mm: number;
   wheel1_effective_radius_mm: number;
   wheel2_effective_radius_mm: number;
   wheel2_width_mm: number;
+  wheel1_spacer_clearance_mm?: number;
   z_wheel_primary_world_mm: number;
   z_wheel_secondary_world_mm: number;
   z_axis_primary_mm: number;
@@ -1660,6 +1673,8 @@ export interface MrAe20DualWheelSummaryDTO {
   min_y_inner_edge_mm: number;
   used_y_step_traverse: boolean;
   gash_removed_volume_mm3: number;
+  od_removed_volume_mm3?: number;
+  chamfer_removed_volume_mm3?: number;
   secondary_land_span_mm: number;
 }
 
@@ -1667,6 +1682,7 @@ export interface Smc600PvtPackageSummaryDTO {
   controller_family: "SMC604-BAS" | "SMC606-BAS";
   review_only: 1;
   allow_live_hardware: false;
+  dual_station_latch?: boolean;
   total_pvt_tables: number;
   total_pvt_knots: number;
   tool_change_count?: number;
@@ -1742,6 +1758,11 @@ export interface FlutingFromSolidParamsDTO extends EndfaceCamParamsDTO {
 }
 
 export interface MrAe20DualWheelParamsDTO extends EndfaceCamParamsDTO {
+  cycle_mode: MrAe20RegrindSubMode;
+  verify_all_flutes_integrity: boolean;
+  include_corner_chamfer: boolean;
+  chamfer_width_mm?: number;
+  chamfer_angle_deg?: number;
   stickout_offset_mm: number;
   actual_c0_deg: number;
   wheel1_wear_mm: number;
@@ -1816,7 +1837,10 @@ export interface GrinderCamSynthesizeRequestDTO {
   cycle_mode?:
     | HelicalCycleMode
     | BallNoseCycleMode
-    | FlutingFromSolidCycleMode;
+    | FlutingFromSolidCycleMode
+    | MrAe20RegrindSubMode;
+  verify_all_flutes_integrity?: boolean;
+  include_corner_chamfer?: boolean;
   end_geometry_mode?: FlutingEndGeometryMode;
   target_radial_rake_deg?: number;
   core_diameter_start_mm?: number | null;

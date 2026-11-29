@@ -377,8 +377,17 @@ def run_smc606_closed_loop_sil(
                     else max(1, int(steps_per_rapid_segment))
                 )
             else:
+                is_pre_segmented_helix = (
+                    seg.motion_domain == "xyz_c_helical"
+                    and "B" not in manifest.axis_mapping
+                    and float(seg.rotary_span_deg) <= 2.2
+                )
                 rot_step_deg = 2.5 if is_multiwheel_plan else 2.0
-                base_cut_sub = 1 if is_multiwheel_plan else int(steps_per_cut_segment)
+                base_cut_sub = (
+                    1
+                    if (is_multiwheel_plan or is_pre_segmented_helix)
+                    else int(steps_per_cut_segment)
+                )
                 n_sub = max(
                     1,
                     base_cut_sub,

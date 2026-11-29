@@ -22,6 +22,7 @@ import type {
   MrAe20DualWheelParamsDTO,
   MrAe20DualWheelSummaryDTO,
   MrAe20ProbingSummaryDTO,
+  MrAe20RegrindSubMode,
   PitchMode,
   RadialFluteSliceResultDTO,
   RadialSliceCertificationSummaryDTO,
@@ -449,11 +450,12 @@ export function isSmc600PvtReadyForExport(
 }
 
 export function formatSmc600PvtBadge(pvt: Smc600PvtPackageSummaryDTO): string {
+  const dualSuffix = pvt.dual_station_latch ? " · Dual-Latch X+C" : "";
   const tcSuffix =
     typeof pvt.tool_change_count === "number" && pvt.tool_change_count > 0
       ? ` · ${pvt.tool_change_count} M6`
       : "";
-  return `${pvt.controller_family} PVT (ReviewOnly=${pvt.review_only}) · ${pvt.total_pvt_tables} tables / ${pvt.total_pvt_knots} knots${tcSuffix}`;
+  return `${pvt.controller_family} PVT (ReviewOnly=${pvt.review_only})${dualSuffix} · ${pvt.total_pvt_tables} tables / ${pvt.total_pvt_knots} knots${tcSuffix}`;
 }
 
 export function isSmc600PackageReadyForExport(
@@ -879,7 +881,22 @@ export function isMrAe20DualWheelSynthesisMode(
   return mode === "mr_ae20_dualwheel_m16";
 }
 
+export function isMrAe20RegrindSubMode(
+  mode: string,
+): mode is MrAe20RegrindSubMode {
+  return (
+    mode === "endface_only" ||
+    mode === "helical_od_only" ||
+    mode === "complete_single_setup_regrind"
+  );
+}
+
 export interface RawMrAe20DualWheelInputs extends RawEndfaceSynthesisInputs {
+  regrindSubModeRaw?: string;
+  verifyAllFlutesIntegrity?: boolean;
+  includeCornerChamfer?: boolean;
+  chamferWidthRaw?: string;
+  chamferAngleRaw?: string;
   stickoutOffsetRaw?: string;
   actualC0Raw?: string;
   wheel1WearRaw?: string;
@@ -896,6 +913,36 @@ export function normalizeMrAe20DualWheelInputs(
     safeRetractRaw: raw.safeRetractRaw ?? "8.0",
     roughStockRaw: raw.roughStockRaw ?? "0.08",
   });
+
+  const cycle_mode: MrAe20RegrindSubMode = isMrAe20RegrindSubMode(
+    raw.regrindSubModeRaw ?? "",
+  )
+    ? (raw.regrindSubModeRaw as MrAe20RegrindSubMode)
+    : "endface_only";
+
+  const verify_all_flutes_integrity = Boolean(raw.verifyAllFlutesIntegrity);
+  const include_corner_chamfer =
+    cycle_mode === "complete_single_setup_regrind" &&
+    Boolean(raw.includeCornerChamfer);
+
+  let chamfer_width_mm: number | undefined = undefined;
+  let chamfer_angle_deg: number | undefined = undefined;
+  if (include_corner_chamfer) {
+    const parsedCw =
+      raw.chamferWidthRaw !== undefined
+        ? Number.parseFloat(raw.chamferWidthRaw)
+        : 0.35;
+    chamfer_width_mm = Number.isFinite(parsedCw)
+      ? Math.round(Math.max(0.1, Math.min(3.5, parsedCw)) * 1000) / 1000
+      : 0.35;
+    const parsedCa =
+      raw.chamferAngleRaw !== undefined
+        ? Number.parseFloat(raw.chamferAngleRaw)
+        : 45.0;
+    chamfer_angle_deg = Number.isFinite(parsedCa)
+      ? Math.round(Math.max(15.0, Math.min(75.0, parsedCa)) * 100) / 100
+      : 45.0;
+  }
 
   const parsedStick =
     raw.stickoutOffsetRaw !== undefined
@@ -945,6 +992,11 @@ export function normalizeMrAe20DualWheelInputs(
 
   return {
     ...base,
+    cycle_mode,
+    verify_all_flutes_integrity,
+    include_corner_chamfer,
+    ...(chamfer_width_mm !== undefined ? { chamfer_width_mm } : {}),
+    ...(chamfer_angle_deg !== undefined ? { chamfer_angle_deg } : {}),
     stickout_offset_mm,
     actual_c0_deg,
     wheel1_wear_mm,
@@ -958,6 +1010,7 @@ export interface FormattedMrAe20ProbingView {
   latchedX0Label: string;
   recoveredFlutesLabel: string;
   accuracyBadge: string;
+  integrityLabel?: string;
 }
 
 export function formatMrAe20ProbingSummary(
@@ -971,10 +1024,14 @@ export function formatMrAe20ProbingSummary(
   const accuracyBadge = probing.safe_z_lift_verified
     ? "IN20 + IN21 · +Z Lift Verified ✓"
     : "IN20 + IN21 · Z-Lift Check FAILED ✕";
+  const integrityLabel = probing.all_flutes_integrity_verified
+    ? `${probing.detected_flute_count ?? probing.recovered_commanded_c_deg.length}F Integrity Verified · TIR=${(probing.radial_runout_est_mm ?? 0).toFixed(3)} mm · ΔPitch=${(probing.max_flute_pitch_residual_deg ?? 0).toFixed(3)}°`
+    : undefined;
   return {
     latchedX0Label,
     recoveredFlutesLabel,
     accuracyBadge,
+    ...(integrityLabel ? { integrityLabel } : {}),
   };
 }
 
@@ -982,6 +1039,7 @@ export interface FormattedMrAe20DualWheelView {
   gashLabel: string;
   secondaryPrimaryZLabel: string;
   wheelRadiiLabel: string;
+  odChamferLabel?: string;
 }
 
 export function formatMrAe20DualWheelMetrics(
@@ -992,9 +1050,19 @@ export function formatMrAe20DualWheelMetrics(
   } (y_in=${dw.min_y_inner_edge_mm.toFixed(2)} mm)`;
   const secondaryPrimaryZLabel = `Z_sec (Low-Z): ${dw.z_axis_secondary_mm.toFixed(2)} mm → Z_prim (Mid-Z): ${dw.z_axis_primary_mm.toFixed(2)} mm`;
   const wheelRadiiLabel = `R_eff1: ${dw.wheel1_effective_radius_mm.toFixed(2)} mm · R_eff2: ${dw.wheel2_effective_radius_mm.toFixed(2)} mm (W2=${dw.wheel2_width_mm.toFixed(1)} mm)`;
+  const odVol = dw.od_removed_volume_mm3 ?? 0;
+  const chVol = dw.chamfer_removed_volume_mm3 ?? 0;
+  const spClr = dw.wheel1_spacer_clearance_mm;
+  const odChamferLabel =
+    odVol > 0 || chVol > 0
+      ? `OD Vol: ${odVol.toFixed(2)} mm³${
+          chVol > 0 ? ` · Chamfer: ${chVol.toFixed(2)} mm³` : ""
+        }${typeof spClr === "number" ? ` · Spacer Clr: ${spClr.toFixed(2)} mm` : ""}`
+      : undefined;
   return {
     gashLabel,
     secondaryPrimaryZLabel,
     wheelRadiiLabel,
+    ...(odChamferLabel ? { odChamferLabel } : {}),
   };
 }

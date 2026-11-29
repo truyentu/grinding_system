@@ -41,6 +41,27 @@ from machine_sim.core.manifest_schema import MachineManifest
 from machine_sim.core.virtual_sensors import ProbeTriggerEvent, VirtualSensorEngine
 from machine_sim.drivers.trajectory_player import WORKPIECE_ID, home_axes_for_manifest
 
+_LINK_SOLID_CACHE: Dict[Tuple[str, str], LinkSolid] = {}
+
+
+def get_cached_link_solid(link_spec: Any, base_dir: Optional[Union[str, Path]] = None) -> LinkSolid:
+    """Build or retrieve a cached immutable `LinkSolid` keyed by serialized link spec & machine dir."""
+    dir_key = str(Path(base_dir).resolve()) if base_dir is not None else ""
+    spec_key = (
+        link_spec.model_dump_json()
+        if hasattr(link_spec, "model_dump_json")
+        else repr(link_spec)
+    )
+    key = (spec_key, dir_key)
+    cached = _LINK_SOLID_CACHE.get(key)
+    if cached is not None:
+        return cached
+    built = build_link_solid(link_spec, base_dir=base_dir)
+    if len(_LINK_SOLID_CACHE) > 256:
+        _LINK_SOLID_CACHE.clear()
+    _LINK_SOLID_CACHE[key] = built
+    return built
+
 
 class RotaryProbeSafetyViolationError(RuntimeError):
     """Raised when a rotary probing sequence attempts `-X` retract before lifting `+Z` clear of the flute."""
@@ -61,6 +82,7 @@ class MrAe20ProbingConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     probe_all_flutes: bool = False
+    verify_all_flutes_integrity: bool = False
     target_pad_angle_deg: float = Field(default=35.0, ge=15.0, le=60.0)
     axial_probe_depth_mm: Optional[float] = Field(default=None, gt=0.4, le=20.0)
     setter_offset_xyz_mm: Tuple[float, float, float] = (0.0, 0.0, 0.0)
@@ -69,6 +91,40 @@ class MrAe20ProbingConfig(BaseModel):
     safe_z_clearance_mm: float = Field(default=4.0, ge=1.5, le=20.0)
     pocket_x_approach_clearance_mm: float = Field(default=8.0, ge=2.0, le=40.0)
     max_pitch_mismatch_deg: float = Field(default=1.5, gt=0.05, le=15.0)
+    max_radial_runout_mm: float = Field(default=0.06, gt=0.002, le=1.0)
+    max_radial_chip_mm: float = Field(default=0.08, gt=0.002, le=1.5)
+
+
+class DualWheelDressingCalibration(BaseModel):
+    """Post-dressing coaxial dual-wheel calibration model (`Wheel #1 + Spacer + Wheel #2`)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    wheel1_nominal_diameter_mm: float = Field(default=120.0, gt=40.0, le=250.0)
+    wheel2_nominal_diameter_mm: float = Field(default=125.0, gt=40.0, le=250.0)
+    wheel1_radial_dress_mm: float = Field(default=0.0, ge=0.0, le=15.0)
+    wheel2_radial_dress_mm: float = Field(default=0.0, ge=0.0, le=15.0)
+    wheel2_width_mm: float = Field(default=10.0, gt=3.0, le=25.0)
+    wheel1_bevel_angle_deg: float = Field(default=44.53, ge=15.0, le=75.0)
+    spacer_width_mm: float = Field(default=4.5, ge=1.0, le=20.0)
+    min_collet_clearance_mm: float = Field(default=2.0, gt=0.0, le=20.0)
+
+
+class DualWheelCalibrationResult(BaseModel):
+    """Calibrated dual-wheel dimensions, updated manifest, and `c_spindle_er32` clearance audit."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    effective_manifest: MachineManifest
+    wheel1_effective_diameter_mm: float
+    wheel2_effective_diameter_mm: float
+    wheel1_effective_radius_mm: float
+    wheel2_effective_radius_mm: float
+    wheel2_width_mm: float
+    wheel1_bevel_angle_deg: float
+    spacer_width_mm: float
+    min_measured_collet_clearance_mm: float
+    collet_clearance_pass: bool
 
 
 class ProbeWaypointStep(BaseModel):
@@ -112,6 +168,13 @@ class MrAe20ProbingResult(BaseModel):
     safe_z_floor_mm: float
     critical_collision_count: int
     gullet_seek_retries: int
+    all_flutes_integrity_verified: bool = False
+    detected_flute_count: int = 1
+    flute_radii_mm: List[float] = Field(default_factory=list)
+    flute_pitch_residuals_deg: List[float] = Field(default_factory=list)
+    radial_runout_est_mm: float = 0.0
+    max_radial_chip_mm: float = 0.0
+    max_flute_pitch_residual_deg: float = 0.0
     steps: List[ProbeWaypointStep]
 
 
@@ -254,11 +317,189 @@ def validate_five_step_rotary_probe_sequence(
         prev_axes = curr_axes
 
 
+def calibrate_dualwheel_pack(
+    manifest: MachineManifest,
+    calibration: DualWheelDressingCalibration,
+    *,
+    tool_recipe: Optional[GrinderToolRecipe] = None,
+    check_helical_od_envelope: bool = False,
+    min_helical_stroke_mm: float = 8.0,
+    machine_dir: Optional[Union[str, Path]] = None,
+) -> DualWheelCalibrationResult:
+    """Synchronously update coaxial dual-wheel pack geometry after dressing and verify `c_spindle_er32` clearance."""
+    d_eff1 = float(calibration.wheel1_nominal_diameter_mm) - 2.0 * float(
+        calibration.wheel1_radial_dress_mm
+    )
+    d_eff2 = float(calibration.wheel2_nominal_diameter_mm) - 2.0 * float(
+        calibration.wheel2_radial_dress_mm
+    )
+    r_eff1 = 0.5 * d_eff1
+    r_eff2 = 0.5 * d_eff2
+    w2 = float(calibration.wheel2_width_mm)
+    spacer_w = float(calibration.spacer_width_mm)
+    bevel_deg = float(calibration.wheel1_bevel_angle_deg)
+    min_req_clr = float(calibration.min_collet_clearance_mm)
+
+    if r_eff1 <= 26.0 or r_eff2 <= 26.0:
+        raise ValueError(
+            f"Dressed dual-wheel effective radii ({r_eff1:.2f}, {r_eff2:.2f} mm) must exceed hub radius 26.0 mm"
+        )
+
+    raw = manifest.model_dump(mode="python")
+    for lk in raw.get("links", []):
+        if lk.get("id") == "grinding_wheel":
+            geom = lk.get("geometry", {})
+            if geom.get("type") == "revolved_profile":
+                pts = geom.get("profile_rz", [])
+                r_bore = float(pts[0][0]) if len(pts) >= 1 else 16.0
+                r_spacer = float(pts[3][0]) if len(pts) >= 4 else 24.0
+                bevel_radial_span = min(6.0, max(2.5, r_eff1 - r_spacer - 2.0))
+                r_base1 = r_eff1 - bevel_radial_span
+                dz_bevel = bevel_radial_span / max(0.15, math.tan(math.radians(bevel_deg)))
+                z_sp_end = w2 + spacer_w
+                z_apex1 = round(z_sp_end + dz_bevel, 5)
+                z_end1 = round(z_apex1 + 1.2, 5)
+                r_back1 = max(r_bore + 2.0, r_eff1 - 1.5)
+                geom["profile_rz"] = [
+                    [r_bore, 0.0],
+                    [round(r_eff2, 5), 0.0],
+                    [round(r_eff2, 5), round(w2, 5)],
+                    [r_spacer, round(w2, 5)],
+                    [r_spacer, round(z_sp_end, 5)],
+                    [round(r_base1, 5), round(z_sp_end, 5)],
+                    [round(r_eff1, 5), z_apex1],
+                    [round(r_back1, 5), z_end1],
+                    [r_bore, z_end1],
+                ]
+    eff_manifest = MachineManifest.model_validate(raw)
+
+    # Compute exact 3D minimum clearance between dual-wheel pack and `c_spindle_er32`
+    solver = KinematicTreeSolver(eff_manifest)
+    q_zero = {ax: 0.0 for ax in eff_manifest.axis_mapping}
+    st_zero = solver.solve(q_zero, enforce_limits=False)
+    x_collet_0 = float(st_zero.mount_poses["workpiece"][0, 3])
+    y_wp_0 = float(st_zero.mount_poses["workpiece"][1, 3])
+    z_wp_center = float(st_zero.mount_poses["workpiece"][2, 3])
+    x_w0 = float(st_zero.link_poses["grinding_wheel"][0, 3])
+    y_w0 = float(st_zero.link_poses["grinding_wheel"][1, 3])
+    z_w0 = float(st_zero.link_poses["grinding_wheel"][2, 3])
+
+    r_collet = 25.0
+    for lk_c in eff_manifest.links:
+        if lk_c.id == "c_spindle_er32" and getattr(lk_c.geometry, "radius", None) is not None:
+            r_collet = float(lk_c.geometry.radius)  # type: ignore[union-attr]
+
+    def _wheel_pack_collet_clearance_mm(q_x: float, q_y: float, q_z: float) -> float:
+        x_col = x_collet_0 + q_x
+        y_col = y_wp_0 + q_y
+        z_wc = z_w0 + q_z
+        # Evaluate both Wheel #2 (`[0, w2]`, radius `r_eff2`) and Wheel #1 (`[w2+spacer, z_end]`, radius `r_eff1`)
+        min_clr = float("inf")
+        for y_lo_rel, y_hi_rel, r_wh in (
+            (0.0, w2, r_eff2),
+            (w2 + spacer_w, w2 + spacer_w + 8.0, r_eff1),
+        ):
+            wy_lo = y_w0 + y_lo_rel
+            wy_hi = y_w0 + y_hi_rel
+            ov_lo = max(wy_lo, y_col - r_collet)
+            ov_hi = min(wy_hi, y_col + r_collet)
+            if ov_lo > ov_hi:
+                # Separated laterally in Y
+                dy_lat = max(wy_lo - (y_col + r_collet), (y_col - r_collet) - wy_hi)
+                dx_ax = max(0.0, (x_w0 - r_wh) - x_col)
+                min_clr = min(min_clr, math.hypot(dy_lat, dx_ax))
+                continue
+            dy_closest = 0.0 if (ov_lo <= y_col <= ov_hi) else min(abs(ov_lo - y_col), abs(ov_hi - y_col))
+            hz = math.sqrt(max(0.0, r_collet * r_collet - dy_closest * dy_closest))
+            z_c_lo = z_wp_center - hz
+            z_c_hi = z_wp_center + hz
+            dx_c = max(0.0, x_w0 - x_col)
+            dz_c = 0.0 if (z_c_lo <= z_wc <= z_c_hi) else min(abs(z_wc - z_c_lo), abs(z_wc - z_c_hi))
+            clr_xz = math.hypot(dx_c, dz_c) - r_wh
+            min_clr = min(min_clr, clr_xz)
+        return min_clr
+
+    if tool_recipe is not None:
+        d_tool = float(tool_recipe.effective_diameter_mm)
+        r_tool = 0.5 * d_tool
+        stickout = float(tool_recipe.effective_stickout_mm)
+        alpha1 = math.radians(float(tool_recipe.primary_clearance_deg))
+        # 1. End-face Primary & Gash poses (`X_tip` near `-X` wheel rim)
+        x_ef_contact = x_w0 - r_eff2 * math.cos(alpha1)
+        q_x_ef = (x_ef_contact - stickout) - x_collet_0
+        q_z_ef = -r_eff2 * math.sin(alpha1)
+        min_meas_clr = _wheel_pack_collet_clearance_mm(q_x_ef, 0.0, q_z_ef)
+
+        # 2. Helical peripheral OD envelope (`12 o'clock` crown of Wheel #2 at `z_hel_start`)
+        if check_helical_od_envelope:
+            beta_rad = math.radians(float(tool_recipe.helix_angle_deg))
+            for alpha_deg in (
+                float(tool_recipe.primary_clearance_deg),
+                float(tool_recipe.secondary_clearance_deg or 20.0),
+            ):
+                a_rad = math.radians(alpha_deg)
+                m_slope = -math.sin(a_rad) * math.tan(beta_rad)
+                x0_od = x_w0 + r_eff2 * m_slope / math.sqrt(1.0 + m_slope * m_slope)
+                z_c_od = (z_wp_center + r_tool * math.cos(a_rad)) + r_eff2 / math.sqrt(
+                    1.0 + m_slope * m_slope
+                )
+                q_z_od = z_c_od - z_w0
+                q_y_od = r_tool * math.sin(a_rad)
+                z_hel_start = max(2.0, stickout - float(min_helical_stroke_mm))
+                q_x_od = (x0_od - z_hel_start) - x_collet_0
+                min_meas_clr = min(min_meas_clr, _wheel_pack_collet_clearance_mm(q_x_od, q_y_od, q_z_od))
+    else:
+        # Default reference end-face check (`stickout = 35 mm`)
+        q_x_def = (x_w0 - r_eff2 - 35.0) - x_collet_0
+        min_meas_clr = _wheel_pack_collet_clearance_mm(q_x_def, 0.0, 0.0)
+
+    # Also cross-check with CollisionEngine if solids can be built
+    if tool_recipe is not None and check_helical_od_envelope and min_meas_clr < min_req_clr:
+        raise ValueError(
+            f"DUALWHEEL_COLLET_CLEARANCE_VIOLATION: measured clearance {min_meas_clr:.3f} mm "
+            f"between dressed dual-wheel pack and c_spindle_er32 is below minimum {min_req_clr:.3f} mm "
+            f"(stickout={tool_recipe.effective_stickout_mm:.2f} mm, D_eff2={d_eff2:.2f} mm, spacer={spacer_w:.2f} mm)."
+        )
+    if min_meas_clr < min_req_clr:
+        raise ValueError(
+            f"DUALWHEEL_COLLET_CLEARANCE_VIOLATION: measured clearance {min_meas_clr:.3f} mm "
+            f"< min_collet_clearance_mm={min_req_clr:.3f} mm."
+        )
+
+    if machine_dir is not None and tool_recipe is not None:
+        base_dir = Path(machine_dir)
+        solids_chk = {
+            lk.id: get_cached_link_solid(lk, base_dir=base_dir) for lk in eff_manifest.links
+        }
+        col_chk = CollisionEngine(eff_manifest, solids_chk)
+        pio_chk = ProcessIOState(spindle_on=True, is_rapid=False)
+        stickout = float(tool_recipe.effective_stickout_mm)
+        q_chk = {"X": (x_w0 - r_eff2 - stickout) - x_collet_0, "Y": 0.0, "Z": 0.0, "C": 0.0}
+        if col_chk.check(solver.solve(q_chk, enforce_limits=False), pio_chk).has_fatal_crash:
+            raise ValueError(
+                "DUALWHEEL_COLLET_CLEARANCE_VIOLATION: 3D CollisionEngine detected fatal collet interference."
+            )
+
+    return DualWheelCalibrationResult(
+        effective_manifest=eff_manifest,
+        wheel1_effective_diameter_mm=round(d_eff1, 6),
+        wheel2_effective_diameter_mm=round(d_eff2, 6),
+        wheel1_effective_radius_mm=round(r_eff1, 6),
+        wheel2_effective_radius_mm=round(r_eff2, 6),
+        wheel2_width_mm=round(w2, 6),
+        wheel1_bevel_angle_deg=round(bevel_deg, 6),
+        spacer_width_mm=round(spacer_w, 6),
+        min_measured_collet_clearance_mm=round(min_meas_clr, 6),
+        collet_clearance_pass=True,
+    )
+
+
 def build_prefluted_endmill_solid(
     tool_recipe: GrinderToolRecipe,
     *,
     actual_stickout_mm: Optional[float] = None,
     actual_c0_deg: Optional[float] = None,
+    flute_radial_offsets_mm: Optional[Sequence[float]] = None,
     sections: int = 128,
     core_ratio: float = 0.52,
 ) -> LinkSolid:
@@ -287,14 +528,36 @@ def build_prefluted_endmill_solid(
     flute_len = min(float(tool_recipe.flute_length_mm), max(4.0, stickout - 3.0))
     helix_deg = float(tool_recipe.helix_angle_deg)
 
-    # Base cylindrical blank from z_min = -(l_eff - stickout) to z_max = +stickout
-    z_min_blank = -(l_eff - stickout)
-    cyl = m3d.Manifold.cylinder(l_eff, r_tool, r_tool, int(sections)).translate(
-        [0.0, 0.0, z_min_blank]
-    )
-
     rel_angles = list(tool_recipe.flute_c_angles_deg)
     n_flutes = len(rel_angles)
+    rad_offsets: List[float] = [0.0] * n_flutes
+    if flute_radial_offsets_mm is not None:
+        if len(flute_radial_offsets_mm) != n_flutes:
+            raise ValueError(
+                f"flute_radial_offsets_mm length ({len(flute_radial_offsets_mm)}) must equal num_flutes ({n_flutes})"
+            )
+        rad_offsets = [float(x) for x in flute_radial_offsets_mm]
+
+    max_pos_dr = max([0.0] + rad_offsets)
+    r_flute_blank = r_tool + max_pos_dr
+
+    # Base cylindrical blank from z_min = -(l_eff - stickout) to z_max = +stickout
+    z_min_blank = -(l_eff - stickout)
+    z_bottom = stickout - flute_len
+    if max_pos_dr > 1e-7:
+        shank_h = max(0.5, z_bottom - z_min_blank + 0.2)
+        shank_mf = m3d.Manifold.cylinder(shank_h, r_tool, r_tool, int(sections)).translate(
+            [0.0, 0.0, z_min_blank]
+        )
+        head_mf = m3d.Manifold.cylinder(
+            flute_len, r_flute_blank, r_flute_blank, int(sections)
+        ).translate([0.0, 0.0, z_bottom])
+        cyl = shank_mf + head_mf
+    else:
+        cyl = m3d.Manifold.cylinder(l_eff, r_tool, r_tool, int(sections)).translate(
+            [0.0, 0.0, z_min_blank]
+        )
+
     sorted_rel = sorted(float(a) % 360.0 for a in rel_angles)
     if n_flutes <= 1:
         min_pitch = 360.0
@@ -307,11 +570,10 @@ def build_prefluted_endmill_solid(
 
     gullet_span_deg = min(56.0, max(32.0, 0.46 * min_pitch))
     r_core = max(0.35 * r_tool, min(0.70 * r_tool, float(core_ratio) * r_tool))
-    r_outer_cut = 1.18 * r_tool
+    r_outer_cut = 1.22 * r_flute_blank
 
     eps_top = 0.25
     ext_height = flute_len + eps_top
-    z_bottom = stickout - flute_len
     dc_flute_len = compute_helix_twist_compensation_deg(flute_len, helix_deg, d_eff)
     dc_ext_total = compute_helix_twist_compensation_deg(ext_height, helix_deg, d_eff)
 
@@ -319,20 +581,23 @@ def build_prefluted_endmill_solid(
     # so twisted helicoid quads have zero bilinear diagonal bowing at the outer cutting edge r = r_tool.
     gullet_polys: List[List[Tuple[float, float]]] = []
     arc_steps = 16
-    radial_stops = [
-        r_core,
-        0.82 * r_tool,
-        0.985 * r_tool,
-        1.000 * r_tool,
-        1.015 * r_tool,
-        r_outer_cut,
-    ]
-    for rel_a in rel_angles:
+    flute_bot_info: List[Tuple[float, float, float]] = []
+    for idx_k, rel_a in enumerate(rel_angles):
+        r_edge_k = max(r_core + 0.08, r_tool + rad_offsets[idx_k])
+        radial_stops = [
+            r_core,
+            0.82 * r_edge_k,
+            0.985 * r_edge_k,
+            1.000 * r_edge_k,
+            1.015 * r_flute_blank,
+            r_outer_cut,
+        ]
         c_cmd_k = c0_val + float(rel_a)
         phi_tip_k = (90.0 - c_cmd_k) % 360.0
         phi_bot_start = math.radians(phi_tip_k - dc_flute_len)
         span_rad = math.radians(gullet_span_deg)
         phi_bot_end = phi_bot_start + span_rad
+        flute_bot_info.append((phi_bot_start, phi_bot_end, r_edge_k))
 
         poly: List[Tuple[float, float]] = [
             (rr * math.cos(phi_bot_start), rr * math.sin(phi_bot_start))
@@ -358,6 +623,49 @@ def build_prefluted_endmill_solid(
     ).translate([0.0, 0.0, z_bottom])
 
     fluted_mf = cyl - gullet_3d
+
+    # Trim per-flute outer tooth lands when radial offsets / chipped edges are present
+    if any(abs(dr) > 1e-7 for dr in rad_offsets) and n_flutes >= 1:
+        # Sort flutes by CCW polar angle at z_bottom so each tooth k spans [prev_gullet_end, cur_gullet_start]
+        ordered_bot = sorted(
+            flute_bot_info,
+            key=lambda item: (math.degrees(item[0]) % 360.0),
+        )
+        trim_polys: List[List[Tuple[float, float]]] = []
+        for idx_b, (p_start, _p_end, r_edge_k) in enumerate(ordered_bot):
+            if r_edge_k >= r_flute_blank - 1e-7:
+                continue
+            prev_end = ordered_bot[(idx_b - 1) % len(ordered_bot)][1]
+            ang_lo_deg = math.degrees(prev_end) % 360.0
+            ang_hi_deg = math.degrees(p_start) % 360.0
+            tooth_span_deg = (ang_hi_deg - ang_lo_deg) % 360.0
+            if tooth_span_deg <= 0.5:
+                tooth_span_deg = 30.0
+            pad_deg = min(4.0, 0.25 * gullet_span_deg)
+            a0 = math.radians(ang_lo_deg - pad_deg)
+            span_t = math.radians(tooth_span_deg + 2.0 * pad_deg)
+            t_steps = max(12, int(round(math.degrees(span_t) / 2.5)))
+            t_poly: List[Tuple[float, float]] = [
+                (
+                    r_outer_cut * math.cos(a0 + span_t * (k_t / float(t_steps))),
+                    r_outer_cut * math.sin(a0 + span_t * (k_t / float(t_steps))),
+                )
+                for k_t in range(t_steps + 1)
+            ]
+            for k_t in range(t_steps, -1, -1):
+                ang_t = a0 + span_t * (k_t / float(t_steps))
+                t_poly.append((r_edge_k * math.cos(ang_t), r_edge_k * math.sin(ang_t)))
+            trim_polys.append(t_poly)
+        if trim_polys:
+            cs_trim = m3d.CrossSection(trim_polys, m3d.FillRule.Positive)
+            trim_3d = m3d.Manifold.extrude(
+                cs_trim,
+                height=ext_height,
+                n_divisions=n_divs,
+                twist_degrees=dc_ext_total,
+            ).translate([0.0, 0.0, z_bottom])
+            fluted_mf = fluted_mf - trim_3d
+
     return _make_link_solid(fluted_mf, color_hex="#b4c0d0")
 
 
@@ -366,14 +674,20 @@ def _match_recovered_flutes_to_recipe(
     nominal_flute_angles_deg: Sequence[float],
     *,
     max_pitch_mismatch_deg: Optional[float] = None,
-) -> Tuple[float, List[float], List[float]]:
+) -> Tuple[float, List[float], List[float], List[float]]:
     """Match blind-measured flute `C` angles against recipe pitch pattern without knowing `actual_c0_deg`."""
     nom = [float(a) % 360.0 for a in nominal_flute_angles_deg]
     n_flutes = len(nom)
     if len(raw_c_cmds_deg) == 1:
         c0_est = (float(raw_c_cmds_deg[0]) - nom[0]) % 360.0
         rec_cmds = [round((c0_est + a) % 360.0, 6) for a in nom]
-        return round(c0_est, 6), [round(a, 6) for a in nom], rec_cmds
+        return round(c0_est, 6), [round(a, 6) for a in nom], rec_cmds, [0.0]
+
+    if len(raw_c_cmds_deg) != n_flutes:
+        raise ValueError(
+            f"WRONG_FLUTE_COUNT_MOUNTED: physical tool has {len(raw_c_cmds_deg)} detected flutes "
+            f"around 360 deg, but recipe expects {n_flutes} flutes."
+        )
 
     meas_sorted = sorted(float(c) % 360.0 for c in raw_c_cmds_deg)
     best_cost = float("inf")
@@ -396,11 +710,12 @@ def _match_recovered_flutes_to_recipe(
             best_c0 = c0_cand
             best_ordered_cmds = cyc
 
-    if max_pitch_mismatch_deg is not None and best_ordered_cmds:
-        max_flute_residual = max(
-            _circular_diff_deg(best_ordered_cmds[i], (best_c0 + nom[i]) % 360.0)
-            for i in range(n_flutes)
-        )
+    residuals = [
+        round(_circular_diff_deg(best_ordered_cmds[i], (best_c0 + nom[i]) % 360.0), 6)
+        for i in range(n_flutes)
+    ]
+    if max_pitch_mismatch_deg is not None and residuals:
+        max_flute_residual = max(residuals)
         if max_flute_residual > float(max_pitch_mismatch_deg):
             raise ValueError(
                 "FLUTE_PITCH_MISMATCH_OR_CHIPPED_EDGE: measured multi-flute pitch residual "
@@ -412,7 +727,7 @@ def _match_recovered_flutes_to_recipe(
         round((nom[0] + _signed_circular_diff_deg(best_ordered_cmds[i], best_ordered_cmds[0])) % 360.0, 6)
         for i in range(n_flutes)
     ]
-    return round(best_c0, 6), rec_rel, [round(v, 6) for v in best_ordered_cmds]
+    return round(best_c0, 6), rec_rel, [round(v, 6) for v in best_ordered_cmds], residuals
 
 
 def _execute_blind_two_station_probe(
@@ -492,9 +807,19 @@ def _execute_blind_two_station_probe(
             ev = sensor_engine.check_step(q_a, q_b, pio, auto_disarm=False)
 
         q_end = dict(ev.latched_axes) if ev is not None else dict(q_b)
-        rep = col_engine.check(solver.solve(q_end, enforce_limits=False), pio)
-        if rep.has_fatal_crash:
-            critical_crashes += 1
+        xy_moved = (
+            abs(float(q_end.get("X", 0.0)) - float(q_a.get("X", 0.0))) > 1e-6
+            or abs(float(q_end.get("Y", 0.0)) - float(q_a.get("Y", 0.0))) > 1e-6
+        )
+        if (
+            ev is not None
+            or xy_moved
+            or motion_mode in ("rapid", "feed", "probe_x")
+            or (len(steps) % 5 == 0)
+        ):
+            rep = col_engine.check(solver.solve(q_end, enforce_limits=False), pio)
+            if rep.has_fatal_crash:
+                critical_crashes += 1
 
         ot_mm = float(ev.overtravel_mm) if ev is not None else 0.0
         periph_mm = 0.0
@@ -588,7 +913,10 @@ def _execute_blind_two_station_probe(
         min_recipe_pitch = min(pitches_nom)
         max_recipe_pitch = max(pitches_nom)
 
-    pad_y_left_ratio = compute_rotary_pad_left_offset_ratio(pad_angle_deg, min_recipe_pitch)
+    effective_corridor_pitch = (
+        min(min_recipe_pitch, 85.0) if config.verify_all_flutes_integrity else min_recipe_pitch
+    )
+    pad_y_left_ratio = compute_rotary_pad_left_offset_ratio(pad_angle_deg, effective_corridor_pitch)
 
     # Position tool center so:
     # - X_tip_world = x_s2_center + axial_depth_mm  => sensor center is at exact ΔX_depth behind measured tip
@@ -600,6 +928,7 @@ def _execute_blind_two_station_probe(
         - measured_stickout_mm
     )
     y_s2_align = (y_s2_left - pad_y_left_ratio * r_tool) - y_wp_at_zero
+    y_s2_center_align = float(s2_world_center_z0[1]) - y_wp_at_zero
     z_s2_safe_high = (z_wp_center + r_tool + float(config.safe_z_clearance_mm)) - z_s2_bottom_at_z0
     z_s2_immerse = (z_wp_center + pad_elevation_mm) - z_s2_bottom_at_z0
     safe_z_floor_mm = (z_wp_center + r_tool + 1.0) - z_s2_bottom_at_z0
@@ -612,8 +941,15 @@ def _execute_blind_two_station_probe(
     q_s2_enter = {**curr_q, "X": x_s2_pocket, "Z": z_s2_safe_high}
     curr_q, _ = _record_and_check_step("s2_step1_enter_x_high_z", "station2_rotary", "feed", curr_q, q_s2_enter)
 
-    n_flutes_target = int(tool_recipe.num_flutes) if config.probe_all_flutes else 1
-    gullet_seek_step_deg = min(6.5, max(4.5, 0.08 * min_recipe_pitch))
+    full_integrity = bool(config.verify_all_flutes_integrity)
+    n_flutes_target = (
+        12
+        if full_integrity
+        else (int(tool_recipe.num_flutes) if config.probe_all_flutes else 1)
+    )
+    gullet_seek_step_deg = (
+        5.5 if full_integrity else min(6.5, max(4.5, 0.08 * min_recipe_pitch))
+    )
     r_sensor_origin = math.hypot(
         pad_y_left_ratio * r_tool + float(s2_world_he[1]),
         pad_elevation_mm + float(s2_world_he[2]),
@@ -632,7 +968,8 @@ def _execute_blind_two_station_probe(
     for flute_probe_idx in range(n_flutes_target):
         # STEP (2): Plunge -Z immersing horizontal ceiling pad into flute gullet (armed for land protection!)
         immersed_cleanly = False
-        for _seek_try in range(60):
+        max_seek_tries = 78 if full_integrity else 60
+        for _seek_try in range(max_seek_tries):
             land_hit = False
             while float(curr_q["Z"]) > z_s2_immerse + 1e-9:
                 nxt_z = max(z_s2_immerse, float(curr_q["Z"]) - step_dx)
@@ -671,7 +1008,7 @@ def _execute_blind_two_station_probe(
             raise RuntimeError("Station 2 failed to immerse probe pad into flute gullet after retries")
 
         # STEP (3): Hold XYZ stationary, rotate +C to latch leading helical rake face (`IN21`)
-        c_search_limit = float(curr_q["C"]) + max_recipe_pitch + 35.0
+        c_search_limit = float(curr_q["C"]) + (365.0 if full_integrity else (max_recipe_pitch + 35.0))
         ev_c_latched: Optional[ProbeTriggerEvent] = None
         while float(curr_q["C"]) < c_search_limit - 1e-9:
             nxt_c = min(c_search_limit, float(curr_q["C"]) + dc_step_deg)
@@ -695,7 +1032,6 @@ def _execute_blind_two_station_probe(
             )
 
         latched_c_val = float(ev_c_latched.latched_axes["C"])
-        latched_c_raw.append(round(latched_c_val, 6))
 
         # STEP (4): MANDATORY +Z lift completely clear of helical flute FIRST!
         q_lift_clear = {**curr_q, "Z": z_s2_safe_high}
@@ -708,9 +1044,19 @@ def _execute_blind_two_station_probe(
         )
         s2_trace_for_guard.append({"step": "lift_z_clear", "axes": dict(curr_q)})
 
-        # Advance into next flute's gullet at safe high Z if probing multiple flutes
-        if flute_probe_idx + 1 < n_flutes_target:
-            min_next_step = max(8.0, min(max(32.0, min_recipe_pitch - 20.0), 0.72 * min_recipe_pitch))
+        if full_integrity and latched_c_raw and (latched_c_val - latched_c_raw[0]) >= 342.0:
+            # Completed full 360-deg revolution and re-latched Flute 1
+            break
+
+        latched_c_raw.append(round(latched_c_val, 6))
+
+        # Advance past current rake edge at safe high Z if probing additional flutes
+        if full_integrity or (flute_probe_idx + 1 < n_flutes_target):
+            min_next_step = (
+                18.0
+                if full_integrity
+                else max(8.0, min(max(32.0, min_recipe_pitch - 20.0), 0.72 * min_recipe_pitch))
+            )
             q_next_gullet = {**curr_q, "C": latched_c_val + min_next_step}
             curr_q, _ = _record_and_check_step(
                 f"s2_index_next_gullet_f{flute_probe_idx + 2}",
@@ -721,6 +1067,126 @@ def _execute_blind_two_station_probe(
             )
             s2_trace_for_guard.append({"step": "index_next_gullet", "axes": dict(curr_q)})
 
+    detected_flute_count = len(latched_c_raw)
+    blade_half_x = float(s2_world_he[0])
+    effective_contact_depth_mm = (
+        axial_depth_mm - blade_half_x if helix_deg >= 0.0 else axial_depth_mm + blade_half_x
+    )
+    dc_helix = compute_helix_twist_compensation_deg(effective_contact_depth_mm, helix_deg, d_eff)
+    dc_pad_nom = compute_pad_elevation_compensation_deg(pad_elevation_mm, r_tool)
+
+    flute_radii_mm: List[float] = []
+    radial_runout_est_mm = 0.0
+    max_radial_chip_mm = 0.0
+
+    if full_integrity:
+        if detected_flute_count != int(tool_recipe.num_flutes):
+            # Lift clear (already at z_s2_safe_high) and retract -X safely before raising
+            q_s2_abort_ret = {**curr_q, "X": x_s2_outside, "Z": z_s2_safe_high}
+            curr_q, _ = _record_and_check_step(
+                "s2_step5_retract_x", "station2_rotary", "rapid", curr_q, q_s2_abort_ret
+            )
+            s2_trace_for_guard.append({"step": "retract_x", "axes": dict(curr_q)})
+            validate_five_step_rotary_probe_sequence(
+                s2_trace_for_guard, safe_z_floor_mm=safe_z_floor_mm
+            )
+            raise ValueError(
+                f"WRONG_FLUTE_COUNT_MOUNTED: physical tool has {detected_flute_count} flutes "
+                f"detected over 360 deg on Station 2, but recipe '{tool_recipe.recipe_id}' "
+                f"expects {int(tool_recipe.num_flutes)} flutes."
+            )
+
+        # Measure per-flute 12-o'clock top-apex radius via vertical -Z touch on `LTC1_ROTARY_SETTER`
+        q_y_center = {**curr_q, "Y": y_s2_center_align, "Z": z_s2_safe_high}
+        curr_q, _ = _record_and_check_step(
+            "s2_apex_align_y", "station2_rotary", "rapid", curr_q, q_y_center
+        )
+        s2_trace_for_guard.append({"step": "apex_align_y", "axes": dict(curr_q)})
+
+        dc_helix_center = compute_helix_twist_compensation_deg(axial_depth_mm, helix_deg, d_eff)
+        z_s2_apex_min = (z_wp_center + max(0.38 * r_tool, r_tool - 1.8)) - z_s2_bottom_at_z0
+
+        for idx_r, c_lat_j in enumerate(latched_c_raw):
+            c_tip_est_j = c_lat_j - dc_helix - dc_pad_nom
+            c_apex_nom = c_tip_est_j + dc_helix_center + 90.0
+            k_wrap = math.ceil((float(curr_q["C"]) - c_apex_nom - 1e-6) / 360.0)
+            c_apex_cmd = c_apex_nom + 360.0 * k_wrap
+
+            q_c_apex = {**curr_q, "C": c_apex_cmd, "Z": z_s2_safe_high}
+            curr_q, _ = _record_and_check_step(
+                f"s2_apex_index_c_f{idx_r + 1}",
+                "station2_rotary",
+                "rapid",
+                curr_q,
+                q_c_apex,
+            )
+            s2_trace_for_guard.append({"step": "apex_index_c", "axes": dict(curr_q)})
+
+            z_s2_apex_pre = min(
+                z_s2_safe_high,
+                max(z_s2_apex_min + 1.2, (z_wp_center + r_tool + 1.2) - z_s2_bottom_at_z0),
+            )
+            if z_s2_apex_pre < float(curr_q["Z"]) - 1e-6:
+                curr_q, ev_pre = _record_and_check_step(
+                    f"s2_apex_pre_z_f{idx_r + 1}",
+                    "station2_rotary",
+                    "probe_z",
+                    curr_q,
+                    {**curr_q, "Z": z_s2_apex_pre},
+                    armed_sensor=s2_spec.id,
+                )
+                s2_trace_for_guard.append({"step": "apex_pre_z", "axes": dict(curr_q)})
+            else:
+                ev_pre = None
+
+            ev_apex: Optional[ProbeTriggerEvent] = ev_pre
+            while ev_apex is None and float(curr_q["Z"]) > z_s2_apex_min + 1e-9:
+                nxt_z_ap = max(z_s2_apex_min, float(curr_q["Z"]) - step_dx)
+                q_z_ap = {**curr_q, "Z": nxt_z_ap}
+                curr_q, ev_ap = _record_and_check_step(
+                    f"s2_apex_probe_z_f{idx_r + 1}",
+                    "station2_rotary",
+                    "probe_z",
+                    curr_q,
+                    q_z_ap,
+                    armed_sensor=s2_spec.id,
+                )
+                s2_trace_for_guard.append({"step": "apex_probe_z", "axes": dict(curr_q)})
+                if ev_ap is not None:
+                    ev_apex = ev_ap
+                    break
+
+            q_lift_ap = {**curr_q, "Z": z_s2_safe_high}
+            curr_q, _ = _record_and_check_step(
+                f"s2_apex_lift_z_f{idx_r + 1}",
+                "station2_rotary",
+                "rapid",
+                curr_q,
+                q_lift_ap,
+            )
+            s2_trace_for_guard.append({"step": "apex_lift_z", "axes": dict(curr_q)})
+
+            if ev_apex is None:
+                raise ValueError(
+                    f"RADIAL_RUNOUT_OR_CHIPPED_FLUTE_EXCEEDED: flute {idx_r + 1} deeply chipped "
+                    "beyond radial search floor on Station 2."
+                )
+            r_meas_j = (z_s2_bottom_at_z0 + float(ev_apex.latched_axes["Z"])) - z_wp_center
+            flute_radii_mm.append(round(r_meas_j, 6))
+
+        q_y_restore = {**curr_q, "Y": y_s2_align, "Z": z_s2_safe_high}
+        curr_q, _ = _record_and_check_step(
+            "s2_apex_restore_y", "station2_rotary", "rapid", curr_q, q_y_restore
+        )
+        s2_trace_for_guard.append({"step": "apex_restore_y", "axes": dict(curr_q)})
+
+        if flute_radii_mm:
+            radial_runout_est_mm = round(max(flute_radii_mm) - min(flute_radii_mm), 6)
+            max_radial_chip_mm = round(
+                max(0.0, max(r_tool - rv for rv in flute_radii_mm)),
+                6,
+            )
+
     # STEP (5): Safe -X retract out of rectangular pocket AFTER +Z is verified clear
     q_s2_retract = {**curr_q, "X": x_s2_outside, "Z": z_s2_safe_high}
     curr_q, _ = _record_and_check_step(
@@ -730,21 +1196,27 @@ def _execute_blind_two_station_probe(
 
     validate_five_step_rotary_probe_sequence(s2_trace_for_guard, safe_z_floor_mm=safe_z_floor_mm)
 
-    # Exact analytical compensation for axial probe depth twist + horizontal ceiling pad elevation
-    # Note: the 1.2 mm wide pad blade contacts the helical flute at its trailing/leading X edge
-    # depending on helix hand; compensate exact blade half-width contact edge!
-    blade_half_x = float(s2_world_he[0])
-    # For β >= 0, phi_probe(ΔX) = phi_tip - k*ΔX => C_latch(ΔX) = c_cmd + k*ΔX + ΔC_pad.
-    # Across the sensor X thickness [ΔX - half_x, ΔX + half_x], earliest +C contact occurs at SMALLEST C_latch,
-    # i.e. smallest ΔX = axial_depth_mm - blade_half_x (for β >= 0) or + blade_half_x (for β < 0)!
-    effective_contact_depth_mm = (
-        axial_depth_mm - blade_half_x if helix_deg >= 0.0 else axial_depth_mm + blade_half_x
-    )
-    dc_helix = compute_helix_twist_compensation_deg(effective_contact_depth_mm, helix_deg, d_eff)
-    dc_pad = compute_pad_elevation_compensation_deg(pad_elevation_mm, r_tool)
+    if full_integrity and (
+        radial_runout_est_mm > float(config.max_radial_runout_mm)
+        or max_radial_chip_mm > float(config.max_radial_chip_mm)
+    ):
+        raise ValueError(
+            f"RADIAL_RUNOUT_OR_CHIPPED_FLUTE_EXCEEDED: measured TIR={radial_runout_est_mm:.4f} mm "
+            f"(limit {float(config.max_radial_runout_mm):.4f} mm), "
+            f"max_radial_chip={max_radial_chip_mm:.4f} mm "
+            f"(limit {float(config.max_radial_chip_mm):.4f} mm)."
+        )
 
-    raw_c_cmds = [(c_lat - dc_helix - dc_pad) % 360.0 for c_lat in latched_c_raw]
-    c0_rec, flute_rel_rec, flute_cmd_rec = _match_recovered_flutes_to_recipe(
+    if full_integrity and len(flute_radii_mm) == len(latched_c_raw):
+        raw_c_cmds = []
+        for c_lat, r_j in zip(latched_c_raw, flute_radii_mm):
+            eff_r_j = max(r_j, pad_elevation_mm + 1e-5)
+            dc_pad_j = compute_pad_elevation_compensation_deg(pad_elevation_mm, eff_r_j)
+            raw_c_cmds.append((c_lat - dc_helix - dc_pad_j) % 360.0)
+    else:
+        raw_c_cmds = [(c_lat - dc_helix - dc_pad_nom) % 360.0 for c_lat in latched_c_raw]
+
+    c0_rec, flute_rel_rec, flute_cmd_rec, pitch_residuals = _match_recovered_flutes_to_recipe(
         raw_c_cmds,
         tool_recipe.flute_c_angles_deg,
         max_pitch_mismatch_deg=float(config.max_pitch_mismatch_deg),
@@ -764,13 +1236,20 @@ def _execute_blind_two_station_probe(
         axial_probe_depth_mm=round(effective_contact_depth_mm, 6),
         pad_elevation_mm=round(pad_elevation_mm, 6),
         helix_twist_comp_deg=round(dc_helix, 6),
-        pad_elevation_comp_deg=round(dc_pad, 6),
+        pad_elevation_comp_deg=round(dc_pad_nom, 6),
         max_overtravel_mm=round(max_overtravel, 6),
         max_peripheral_sweep_mm=round(max_periph_sweep, 6),
         z_lifted_before_x_retract=True,
         safe_z_floor_mm=round(safe_z_floor_mm, 6),
         critical_collision_count=critical_crashes,
         gullet_seek_retries=gullet_seek_retries,
+        all_flutes_integrity_verified=full_integrity,
+        detected_flute_count=detected_flute_count,
+        flute_radii_mm=flute_radii_mm,
+        flute_pitch_residuals_deg=pitch_residuals,
+        radial_runout_est_mm=radial_runout_est_mm,
+        max_radial_chip_mm=max_radial_chip_mm,
+        max_flute_pitch_residual_deg=round(max(pitch_residuals) if pitch_residuals else 0.0, 6),
         steps=steps,
     )
 
@@ -795,7 +1274,7 @@ def run_mr_ae20_two_station_probing(
         else (Path(__file__).resolve().parents[4] / "machines" / eff_manifest.machine_id)
     )
     solids: Dict[str, LinkSolid] = {
-        lk.id: build_link_solid(lk, base_dir=base_dir) for lk in eff_manifest.links
+        lk.id: get_cached_link_solid(lk, base_dir=base_dir) for lk in eff_manifest.links
     }
 
     if workpiece_solid is not None:

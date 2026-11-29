@@ -2173,6 +2173,7 @@ def run_smc600_pvt_bench_sil(
                 if plan.unwrapped_flute_c_deg:
                     c0_seed = float(plan.unwrapped_flute_c_deg[0])
                     if abs(c0_seed) > 1e-7:
+                        seed_dur = abs(c0_seed) / 90.0 + 2.0
                         hmi_cli.send_start_async(
                             Smc600HmiJobPayload(
                                 mode_reg0=2,
@@ -2183,10 +2184,10 @@ def run_smc600_pvt_bench_sil(
                                 feed=90.0,
                                 tacc_s=0.08,
                                 tdec_s=0.08,
-                                timeout_s=30.0,
+                                timeout_s=max(30.0, seed_dur * 2.0 + 10.0),
                             )
                         )
-                        p_bench.step_controller(20.0)
+                        p_bench.step_controller(max(20.0, seed_dur + 2.0))
                         ack_seed = hmi_cli.poll_ack()
                         assert not hmi_cli.has_outstanding_request
                         assert ack_seed.reg202_job_state == 2
