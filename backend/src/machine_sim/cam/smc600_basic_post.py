@@ -20,6 +20,7 @@ from __future__ import annotations
 from functools import lru_cache
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import struct
@@ -1093,6 +1094,10 @@ def compile_smc600_basic_package(
     ]
     n_steps = max(1, len(active_steps))
     has_dual_station = any(s.arm_probe_in21 for s in active_steps)
+    r_contact_mm = max(
+        0.5, 0.5 * float(certification_report.tool_recipe.effective_diameter_mm)
+    )
+    max_rot_overtravel_deg = round(math.degrees(1.5 / r_contact_mm), 6)
 
     # Identify dynamic runtime datum reconciliation steps & rotary pocket immersion steps
     seg_list = list(plan.segments)
@@ -1171,7 +1176,7 @@ def compile_smc600_basic_package(
         "Dim AxisDone,GroupDone,AllDone,StartTick,NowTick",
         "Dim ProbeChannel,ProbeAxis,ProbeEdge,ProbeSource,LatchCount,LatchPos,StoppedPos",
         "Dim PreSearchX,PreSearchC,NominalLatchX,NominalLatchC,LatchPosX,LatchPosC,StoppedPosX,StoppedPosC",
-        "Dim DatumOffsetX,DatumOffsetC,RotPocketImmersed,AdjDx,AdjDc",
+        "Dim DatumOffsetX,DatumOffsetC,MaxRotOvertravelDeg,RotPocketImmersed,AdjDx,AdjDc",
         f"Dim StepKind({n_steps}),StepDx({n_steps}),StepDy({n_steps}),StepDz({n_steps})",
         f"Dim StepDc({n_steps}),StepFeed({n_steps}),StepTacc({n_steps}),StepTdec({n_steps}),StepTimeout({n_steps})",
         f"Dim StepApplyDatum({n_steps}),StepPocketPlunge({n_steps}),StepNomLatch({n_steps})",
@@ -1191,6 +1196,7 @@ def compile_smc600_basic_package(
             "ProbeSource=0",
             "DatumOffsetX=0",
             "DatumOffsetC=0",
+            f"MaxRotOvertravelDeg={_fmt_bas_num(max_rot_overtravel_deg)}",
             "RotPocketImmersed=0",
             "JobState=0",
             "AppResult=0",
@@ -1687,6 +1693,10 @@ def compile_smc600_basic_package(
                 "        LatchPosC=LatchPos",
                 "        StoppedPosC=StoppedPos",
                 "        DatumOffsetC=LatchPosC-NominalLatchC",
+                "        If Abs(StoppedPosC-LatchPosC)>MaxRotOvertravelDeg Then",
+                "            AppResult=1006",
+                "            Goto cycle_fail",
+                "        EndIf",
                 "        NativeResult=SMCGetStopReason(3,StopReason)",
                 "        If NativeResult<>0 Then",
                 "            AppResult=1006",

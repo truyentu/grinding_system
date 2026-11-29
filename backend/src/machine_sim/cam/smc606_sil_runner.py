@@ -452,19 +452,20 @@ def run_smc606_closed_loop_sil(
                     )
 
                 if seg.phase in ("probe_search_ltc0", "probe_search_ltc1") and coils_now["IN20_Probe"]:
-                    probe_latched = True
-                    probe_released = False
-                    if seg.phase == "probe_search_ltc0":
-                        ltc0_latched = True
-                        ltc0_released = False
-                        active_station_waiting_release = "ltc0"
-                    else:
-                        ltc1_latched = True
-                        ltc1_released = False
-                        active_station_waiting_release = "ltc1"
-                    probe_stopped_axes = {k: round(float(v), 6) for k, v in cmd_axes.items()}
                     ev = session._plc_last_latch
-                    if ev is not None:
+                    expected_plc_in = "IN20" if seg.phase == "probe_search_ltc0" else "IN21"
+                    if ev is not None and str(ev.plc_input).strip().upper() == expected_plc_in:
+                        probe_latched = True
+                        probe_released = False
+                        if seg.phase == "probe_search_ltc0":
+                            ltc0_latched = True
+                            ltc0_released = False
+                            active_station_waiting_release = "ltc0"
+                        else:
+                            ltc1_latched = True
+                            ltc1_released = False
+                            active_station_waiting_release = "ltc1"
+                        probe_stopped_axes = {k: round(float(v), 6) for k, v in cmd_axes.items()}
                         probe_latched_axes = {
                             k: round(float(v), 6) for k, v in ev.latched_axes.items()
                         }
@@ -472,20 +473,41 @@ def run_smc606_closed_loop_sil(
                             ax: float(ev.latched_axes.get(ax, cmd_axes.get(ax, 0.0)))
                             for ax in manifest.axis_mapping
                         }
+                        rot_ot_mm = 0.0
+                        if seg.phase == "probe_search_ltc1":
+                            dc_ot = abs(
+                                float(cmd_axes.get("C", 0.0))
+                                - float(ev.latched_axes.get("C", 0.0))
+                            )
+                            rot_ot_mm = (
+                                0.5
+                                * float(tool_recipe.effective_diameter_mm)
+                                * math.radians(dc_ot)
+                            )
                         probe_overtravel_mm = max(
-                            probe_overtravel_mm, round(float(ev.overtravel_mm), 6)
+                            probe_overtravel_mm,
+                            round(max(float(ev.overtravel_mm), rot_ot_mm), 6),
                         )
                         probe_overtravel_ok = (
                             probe_overtravel_ok
                             and (not ev.overtravel_exceeded)
+                            and (rot_ot_mm <= 1.5 + 1e-9)
                             and (not coils_now["setter_overtravel_broken"])
                         )
-                    # Single-shot DSTP Input-Stop: halt remaining probe forward steps immediately!
-                    break
+                        # Single-shot DSTP Input-Stop: halt remaining probe forward steps immediately!
+                        break
 
                 if probe_latched and seg.phase == "probe_retract":
                     saw_retract_after_latch = True
-                    if not coils_now["IN20_Probe"]:
+                    target_plc_in = "IN20" if active_station_waiting_release == "ltc0" else "IN21"
+                    phys_separated = True
+                    if session.sensors is not None and session.solver is not None:
+                        kin_ret = session.solver.solve(session.axes, enforce_limits=False)
+                        for s_chk in active_manifest.virtual_sensors:
+                            if s_chk.plc_input.strip().upper() == target_plc_in:
+                                if session.sensors._detect_contact(s_chk, kin_ret, {}) is not None:
+                                    phys_separated = False
+                    if (not coils_now["IN20_Probe"]) and phys_separated:
                         if active_station_waiting_release == "ltc0":
                             ltc0_released = True
                             active_station_waiting_release = None

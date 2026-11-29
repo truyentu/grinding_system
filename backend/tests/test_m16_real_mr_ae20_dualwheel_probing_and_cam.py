@@ -766,3 +766,243 @@ def test_m16_3_cam_package_exports_and_fastapi_dualwheel_endpoints() -> None:
             and rep["secondary_clearance_deg"] > rep["primary_clearance_deg"]
         )
 
+
+# ===========================================================================
+# M16.4 — Adversarial Hardening Regression Tests
+# ===========================================================================
+
+
+@pytest.mark.parametrize("pad_angle_deg", [15.0, 22.0, 48.0, 57.0, 60.0])
+def test_m16_4_adversarial_pad_elevation_boundary_range_15_to_60_deg(
+    pad_angle_deg: float,
+) -> None:
+    """Station 2 adaptive Y-corridor must immerse and latch cleanly across full [15, 60] deg pad range."""
+    from machine_sim.cam.mr_ae20_probing import (
+        MrAe20MountingUncertainty,
+        MrAe20ProbingConfig,
+        run_mr_ae20_two_station_probing,
+    )
+
+    manifest = MachineManifest.load_file(DUALWHEEL_DIR / "machine.json")
+    recipe = GrinderToolRecipe(
+        recipe_id=f"pad_bound_{int(pad_angle_deg)}",
+        name=f"Pad Bound {pad_angle_deg}",
+        diameter_mm=10.0,
+        num_flutes=4,
+        flute_length_mm=22.0,
+        overall_length_mm=75.0,
+        shank_diameter_mm=10.0,
+        stickout_mm=35.0,
+        helix_angle_deg=35.0,
+        flute_c_angles_deg=[0.0, 90.0, 180.0, 270.0],
+    )
+    res = run_mr_ae20_two_station_probing(
+        manifest,
+        recipe,
+        mounting=MrAe20MountingUncertainty(stickout_offset_mm=0.45, actual_c0_deg=33.2),
+        config=MrAe20ProbingConfig(target_pad_angle_deg=pad_angle_deg),
+        machine_dir=DUALWHEEL_DIR,
+    )
+    sym_p = res.symmetry_period_deg
+    c0_err = abs((res.c0_datum_deg - 33.2 + 0.5 * sym_p) % sym_p - 0.5 * sym_p)
+    assert c0_err <= 0.05, f"pad_angle={pad_angle_deg}: c0_err={c0_err:.5f} deg > 0.05 deg"
+    assert res.max_overtravel_mm < 1.5
+    assert res.max_peripheral_sweep_mm < 1.5
+    assert res.critical_collision_count == 0
+
+
+def test_m16_4_adversarial_chipped_or_mismatched_flute_pitch_rejected_safely() -> None:
+    """Multi-flute probing must reject mismatched pitch / chipped flute instead of returning silent corrupted C0."""
+    from machine_sim.cam.mr_ae20_probing import (
+        MrAe20MountingUncertainty,
+        MrAe20ProbingConfig,
+        build_prefluted_endmill_solid,
+        run_mr_ae20_two_station_probing,
+    )
+
+    manifest = MachineManifest.load_file(DUALWHEEL_DIR / "machine.json")
+    # Operator clamps an equal-pitch [0, 90, 180, 270] tool (or chipped flute at 91 deg)
+    physical_tool = GrinderToolRecipe(
+        recipe_id="phys_chipped",
+        name="Physical Mismatched/Chipped Tool",
+        diameter_mm=12.0,
+        num_flutes=4,
+        flute_length_mm=22.0,
+        overall_length_mm=75.0,
+        shank_diameter_mm=12.0,
+        stickout_mm=35.0,
+        helix_angle_deg=35.0,
+        flute_c_angles_deg=[0.0, 91.0, 180.0, 265.0],
+    )
+    wp_damaged = build_prefluted_endmill_solid(
+        physical_tool,
+        actual_stickout_mm=35.4,
+        actual_c0_deg=48.0,
+    )
+    nominal_recipe = physical_tool.model_copy(
+        update={"flute_c_angles_deg": [0.0, 85.0, 180.0, 265.0]}
+    )
+    with pytest.raises(ValueError, match="FLUTE_PITCH_MISMATCH_OR_CHIPPED_EDGE"):
+        run_mr_ae20_two_station_probing(
+            manifest,
+            nominal_recipe,
+            mounting=MrAe20MountingUncertainty(stickout_offset_mm=0.4, actual_c0_deg=48.0),
+            config=MrAe20ProbingConfig(probe_all_flutes=True),
+            machine_dir=DUALWHEEL_DIR,
+            workpiece_solid=wp_damaged,
+        )
+
+
+def test_m16_4_adversarial_gash_c_floor_monotonic_after_dstp_and_rotary_overtravel_guard() -> None:
+    """Verify Flute-1 gash rotary_index stays strictly monotonic +C after DSTP overtravel and StepKind=4 guards rotary overtravel."""
+    from machine_sim.cam.mr_ae20_dualwheel_synthesizer import (
+        MrAe20DualWheelCamParams,
+        synthesize_mr_ae20_dualwheel_cam,
+    )
+    from machine_sim.cam.mr_ae20_probing import MrAe20MountingUncertainty
+    from machine_sim.cam.smc600_basic_post import compile_smc600_basic_package
+
+    manifest = MachineManifest.load_file(DUALWHEEL_DIR / "machine.json")
+    # Helix angle ~28.5048..28.5178 previously placed (c_cmd_1 + 68) right on top of lat_c1!
+    recipe = GrinderToolRecipe(
+        recipe_id="m16_4_c_coincide",
+        name="M16.4 C Coincide",
+        diameter_mm=10.0,
+        num_flutes=4,
+        flute_length_mm=22.0,
+        overall_length_mm=75.0,
+        shank_diameter_mm=10.0,
+        stickout_mm=35.0,
+        helix_angle_deg=28.5048,
+        primary_clearance_deg=8.0,
+        secondary_clearance_deg=20.0,
+        primary_land_width_mm=0.9,
+        flute_c_angles_deg=[0.0, 90.0, 180.0, 270.0],
+    )
+    syn = synthesize_mr_ae20_dualwheel_cam(
+        manifest,
+        recipe,
+        params=MrAe20DualWheelCamParams(
+            safe_retract_mm=30.0,
+            rough_passes=0,
+            finish_passes=1,
+            spark_out_passes=0,
+        ),
+        mounting=MrAe20MountingUncertainty(stickout_offset_mm=0.0, actual_c0_deg=10.0),
+        machine_dir=DUALWHEEL_DIR,
+    )
+    assert syn.certification.verdict == "PASS"
+
+    pkg = compile_smc600_basic_package(syn.motion_plan, syn.certification)
+    assert pkg.static_audit.audit_pass is True
+    # Station 2 (StepKind=4) must enforce peripheral-arc rotary overtravel <= 1.5 mm!
+    assert "MaxRotOvertravelDeg=" in pkg.basic_source
+    assert "Abs(StoppedPosC-LatchPosC)>MaxRotOvertravelDeg" in pkg.basic_source
+
+    # First rotary_index after probe_search_ltc1 MUST occur BEFORE first gash_pass,
+    # with forward clearance >= 5.0 deg (never ~0.018 deg or ~360 deg)!
+    ltc1_step = next(s for s in pkg.hmi_recipe.steps if s.arm_probe_in21)
+    first_gash_step = next(s for s in pkg.hmi_recipe.steps if s.phase == "gash_pass")
+    between_rot_steps = [
+        s
+        for s in pkg.hmi_recipe.steps
+        if ltc1_step.step_index < s.step_index < first_gash_step.step_index
+        and s.motion_domain == "rotary_deg"
+    ]
+    assert len(between_rot_steps) == 1
+    assert 5.0 <= between_rot_steps[0].ieee26_dc_deg <= 355.0
+
+
+def test_m16_4_adversarial_sil_wrong_probe_station_and_ui_high_pass_bounds() -> None:
+    """Verify SIL rejects wrong sensor input on Station 2 and FastAPI accepts UI upper bounds (rough<=25, finish<=15, retract<=80)."""
+    from fastapi.testclient import TestClient
+
+    from machine_sim.cam.mr_ae20_dualwheel_synthesizer import (
+        MrAe20DualWheelCamParams,
+        synthesize_mr_ae20_dualwheel_cam,
+    )
+    from machine_sim.cam.mr_ae20_probing import MrAe20MountingUncertainty
+    from machine_sim.cam.smc606_sil_runner import run_smc606_closed_loop_sil
+    from machine_sim.server.app import MrAe20DualWheelSynthesizeRequest, create_app
+
+    # 1. Parameter schema parity with Studio UI upper bounds (rough_passes=20, finish_passes=12, safe_retract_mm=70)
+    req_model = MrAe20DualWheelSynthesizeRequest(
+        rough_passes=20,
+        finish_passes=12,
+        safe_retract_mm=70.0,
+    )
+    cam_model = MrAe20DualWheelCamParams(
+        rough_passes=req_model.rough_passes,
+        finish_passes=req_model.finish_passes,
+        safe_retract_mm=req_model.safe_retract_mm,
+    )
+    assert cam_model.rough_passes == 20
+    assert cam_model.finish_passes == 12
+    assert cam_model.safe_retract_mm == 70.0
+
+    # 2. SIL station identity check: feeding Station 1 (IN20) coordinates during probe_search_ltc1 MUST NOT satisfy IN21!
+    manifest = MachineManifest.load_file(DUALWHEEL_DIR / "machine.json")
+    recipe = GrinderToolRecipe(
+        recipe_id="m16_4_sil_station_swap",
+        name="M16.4 SIL Station Swap",
+        diameter_mm=10.0,
+        num_flutes=2,
+        flute_length_mm=20.0,
+        overall_length_mm=70.0,
+        shank_diameter_mm=10.0,
+        stickout_mm=35.0,
+        helix_angle_deg=30.0,
+        flute_c_angles_deg=[0.0, 180.0],
+    )
+    syn = synthesize_mr_ae20_dualwheel_cam(
+        manifest,
+        recipe,
+        params=MrAe20DualWheelCamParams(rough_passes=0, finish_passes=1, spark_out_passes=0),
+        mounting=MrAe20MountingUncertainty(stickout_offset_mm=0.2, actual_c0_deg=20.0),
+        machine_dir=DUALWHEEL_DIR,
+    )
+    spoof_plan = syn.motion_plan.model_copy(deep=True)
+    ltc0_seg = next(s for s in spoof_plan.segments if s.phase == "probe_search_ltc0")
+    for i_s, seg_s in enumerate(spoof_plan.segments):
+        if seg_s.phase == "probe_search_ltc1":
+            # Spoof probe_search_ltc1 to touch Station 1 (IN20) instead of Station 2 (IN21)!
+            spoof_plan.segments[i_s - 1].target_axes = dict(ltc0_seg.start_axes)
+            seg_s.start_axes = dict(ltc0_seg.start_axes)
+            seg_s.target_axes = dict(ltc0_seg.target_axes)
+            seg_s.delta_axes = dict(ltc0_seg.delta_axes)
+            break
+
+    sil_spoof = run_smc606_closed_loop_sil(
+        spoof_plan,
+        syn.effective_manifest,
+        tool_recipe=syn.tool_recipe,
+        targets=syn.resolved_targets,
+        host="127.0.0.1",
+        allow_live_hardware=False,
+        machine_dir=DUALWHEEL_DIR,
+        initial_workpiece_solid=syn.initial_workpiece_solid,
+    )
+    assert sil_spoof.probe_in21_latched is False
+    assert sil_spoof.sil_pass is False
+
+    # 3. Verify FastAPI rejects allow_live_hardware and accepts UI-bound request cleanly
+    app = create_app()
+    with TestClient(app) as client:
+        r_ui = client.post(
+            "/api/machines/mr_ae20_dualwheel_grinder/cam/synthesize-mr-ae20-dualwheel",
+            json={
+                "tool_recipe_id": "10mm_4flute_standard",
+                "rough_passes": 16,
+                "finish_passes": 11,
+                "spark_out_passes": 0,
+                "safe_retract_mm": 65.0,
+                "include_smc600_package": False,
+                "run_sil_verification": False,
+                "sync_to_session": False,
+                "allow_live_hardware": False,
+            },
+        )
+        assert r_ui.status_code == 200, r_ui.text
+        assert r_ui.json()["verdict"] == "PASS"
+
+

@@ -48,6 +48,7 @@ from machine_sim.cam.mr_ae20_probing import (
     MrAe20ProbingResult,
     apply_setter_offset_to_manifest,
     build_prefluted_endmill_solid,
+    compute_rotary_pad_left_offset_ratio,
     run_mr_ae20_two_station_probing,
 )
 from machine_sim.cam.smc606_sil_runner import (
@@ -84,8 +85,8 @@ class MrAe20DualWheelCamParams(BaseModel):
     gash_quadrant_angle_deg: float = Field(default=28.0, ge=12.0, le=48.0)
     gash_axial_depth_mm: Optional[float] = Field(default=None, gt=0.1, le=4.0)
     rough_stock_mm: float = Field(default=0.08, ge=0.0, le=2.0)
-    rough_passes: int = Field(default=1, ge=0, le=15)
-    finish_passes: int = Field(default=1, ge=1, le=10)
+    rough_passes: int = Field(default=1, ge=0, le=25)
+    finish_passes: int = Field(default=1, ge=1, le=15)
     spark_out_passes: int = Field(default=1, ge=0, le=10)
 
     cut_feed_mm_min: float = Field(default=220.0, gt=1.0, le=10000.0)
@@ -94,7 +95,7 @@ class MrAe20DualWheelCamParams(BaseModel):
     rotary_index_deg_s: float = Field(default=90.0, gt=1.0, le=720.0)
     probe_feed_mm_min: float = Field(default=60.0, gt=1.0, le=600.0)
     rotary_probe_deg_min: float = Field(default=180.0, gt=5.0, le=3600.0)
-    safe_retract_mm: float = Field(default=8.0, ge=2.0, le=60.0)
+    safe_retract_mm: float = Field(default=8.0, ge=2.0, le=80.0)
     tacc_s: float = Field(default=0.08, gt=0.0, le=5.0)
     tdec_s: float = Field(default=0.08, gt=0.0, le=5.0)
 
@@ -608,7 +609,10 @@ def synthesize_mr_ae20_dualwheel_cam(
     x_s2_outside = _clamp_ax(
         "X", (x_s2_center - 20.0) - x_collet_0 - measured_stickout, bounds_map
     )
-    y_s2_axis = _clamp_ax("Y", (y_s2_left - 0.55 * r_tool) - y_wp_0, bounds_map)
+    pad_y_left_ratio = compute_rotary_pad_left_offset_ratio(
+        probe_cfg.target_pad_angle_deg, min_pitch
+    )
+    y_s2_axis = _clamp_ax("Y", (y_s2_left - pad_y_left_ratio * r_tool) - y_wp_0, bounds_map)
     z_s2_safe = _clamp_ax("Z", (z_wp_center + r_tool + 4.5) - z_s2_bot_0, bounds_map)
     z_s2_imm = _clamp_ax(
         "Z", (z_wp_center + float(probe_res.pad_elevation_mm)) - z_s2_bot_0, bounds_map
@@ -672,11 +676,19 @@ def synthesize_mr_ae20_dualwheel_cam(
     x_gash_safe = _clamp_ax("X", x_axis_gash_fin - float(cfg.safe_retract_mm), bounds_map)
     x_gash_pre = _clamp_ax("X", x_axis_gash_fin - 1.5, bounds_map)
 
-    c_floor = float(curr_q["C"])
-    gash_c_list: List[float] = []
-    for c_mod in rec_c_cmds_mod:
-        c_gash_k = _unwrap_above_floor((c_mod + 68.0) % 360.0, c_floor)
-        gash_c_list.append(c_gash_k)
+    min_post_probe_c_advance = max(6.0, dc_overtravel_deg + 3.5)
+    c_floor = float(curr_q["C"]) + min_post_probe_c_advance
+    raw_gash_candidates = sorted(
+        [
+            (orig_idx, _unwrap_above_floor((c_mod + 68.0) % 360.0, c_floor))
+            for orig_idx, c_mod in enumerate(rec_c_cmds_mod, start=1)
+        ],
+        key=lambda item: item[1],
+    )
+    gash_schedule: List[Tuple[int, float]] = []
+    for orig_idx, c_cand in raw_gash_candidates:
+        c_gash_k = _unwrap_above_floor(c_cand % 360.0, c_floor)
+        gash_schedule.append((orig_idx, c_gash_k))
         c_floor = c_gash_k
 
     # Transit safely from Setter Y=+95 to Wheel #1 Y at retracted X first
@@ -688,7 +700,7 @@ def synthesize_mr_ae20_dualwheel_cam(
         active_wheel_id="wheel1_outer_gash",
     )
 
-    for f_idx, c_gash in enumerate(gash_c_list, start=1):
+    for f_idx, c_gash in gash_schedule:
         _emit_seg(
             "rotary_index",
             {"X": x_gash_safe, "Y": y_axis_gash, "Z": z_axis_gash, "C": c_gash},

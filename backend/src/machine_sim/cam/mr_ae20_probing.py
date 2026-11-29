@@ -68,6 +68,7 @@ class MrAe20ProbingConfig(BaseModel):
     max_peripheral_step_mm: float = Field(default=0.85, gt=0.05, le=1.2)
     safe_z_clearance_mm: float = Field(default=4.0, ge=1.5, le=20.0)
     pocket_x_approach_clearance_mm: float = Field(default=8.0, ge=2.0, le=40.0)
+    max_pitch_mismatch_deg: float = Field(default=1.5, gt=0.05, le=15.0)
 
 
 class ProbeWaypointStep(BaseModel):
@@ -175,6 +176,26 @@ def compute_pad_elevation_compensation_deg(
             f"|pad_elevation_mm / tool_radius_mm| must be <= 1.0, got {pad_elevation_mm}/{tool_radius_mm}"
         )
     return math.degrees(math.asin(ratio))
+
+
+def compute_rotary_pad_left_offset_ratio(
+    pad_angle_deg: float,
+    min_recipe_pitch_deg: float,
+) -> float:
+    """Compute adaptive horizontal pad `-Y` entry ratio `Y_left / R_tool` for `pad_angle_deg ∈ [15°, 60°]`.
+
+    Places the top `-Z` plunge entry polar angle at `pad_angle_deg + corridor_span_deg` with
+    `corridor_span_deg = min(18°, 0.36 * gullet_span_deg)` so:
+    1. `Y_left = R_tool * cos(pad_angle + corridor) < R_tool * cos(pad_angle)` (always intersects
+       outer cutting edge `r = R_tool` at `Z_immerse = R_tool * sin(pad_angle)` even up to `60°`),
+    2. Vertical `-Z` plunge arc `arccos(Y_left / R_tool) - pad_angle = corridor_span_deg < 0.4 * gullet_span`
+       (never wedges between adjacent tooth lands even at `15°`),
+    3. Inner corner radius `sqrt(Y_left^2 + Z_immerse^2) >= 0.85 * R_tool >> R_core` (never touches flute web).
+    """
+    gullet_span_deg = min(56.0, max(32.0, 0.46 * float(min_recipe_pitch_deg)))
+    corridor_span_deg = min(18.0, 0.36 * gullet_span_deg)
+    theta_top_deg = min(82.0, max(20.0, float(pad_angle_deg) + corridor_span_deg))
+    return math.cos(math.radians(theta_top_deg))
 
 
 def apply_setter_offset_to_manifest(
@@ -343,6 +364,8 @@ def build_prefluted_endmill_solid(
 def _match_recovered_flutes_to_recipe(
     raw_c_cmds_deg: Sequence[float],
     nominal_flute_angles_deg: Sequence[float],
+    *,
+    max_pitch_mismatch_deg: Optional[float] = None,
 ) -> Tuple[float, List[float], List[float]]:
     """Match blind-measured flute `C` angles against recipe pitch pattern without knowing `actual_c0_deg`."""
     nom = [float(a) % 360.0 for a in nominal_flute_angles_deg]
@@ -372,6 +395,18 @@ def _match_recovered_flutes_to_recipe(
             best_cost = cost
             best_c0 = c0_cand
             best_ordered_cmds = cyc
+
+    if max_pitch_mismatch_deg is not None and best_ordered_cmds:
+        max_flute_residual = max(
+            _circular_diff_deg(best_ordered_cmds[i], (best_c0 + nom[i]) % 360.0)
+            for i in range(n_flutes)
+        )
+        if max_flute_residual > float(max_pitch_mismatch_deg):
+            raise ValueError(
+                "FLUTE_PITCH_MISMATCH_OR_CHIPPED_EDGE: measured multi-flute pitch residual "
+                f"{max_flute_residual:.4f} deg exceeds limit {float(max_pitch_mismatch_deg):.4f} deg "
+                "(wrong tool pitch pattern or chipped cutting edge at probe section)."
+            )
 
     rec_rel = [
         round((nom[0] + _signed_circular_diff_deg(best_ordered_cmds[i], best_ordered_cmds[0])) % 360.0, 6)
@@ -541,28 +576,6 @@ def _execute_blind_two_station_probe(
     pad_angle_deg = float(config.target_pad_angle_deg)
     pad_elevation_mm = r_tool * math.sin(math.radians(pad_angle_deg))
 
-    # Position tool center so:
-    # - X_tip_world = x_s2_center + axial_depth_mm  => sensor center is at exact ΔX_depth behind measured tip
-    # - Y_tool_world = y_s2_left - 0.55 * r_tool    => pad enters strictly in [35 deg, 56.6 deg] gullet window
-    x_s2_pocket = (x_s2_center + axial_depth_mm) - x_collet_at_zero - measured_stickout_mm
-    x_s2_outside = (
-        (x_s2_center - 12.0 - float(config.pocket_x_approach_clearance_mm))
-        - x_collet_at_zero
-        - measured_stickout_mm
-    )
-    y_s2_align = (y_s2_left - 0.55 * r_tool) - y_wp_at_zero
-    z_s2_safe_high = (z_wp_center + r_tool + float(config.safe_z_clearance_mm)) - z_s2_bottom_at_z0
-    z_s2_immerse = (z_wp_center + pad_elevation_mm) - z_s2_bottom_at_z0
-    safe_z_floor_mm = (z_wp_center + r_tool + 1.0) - z_s2_bottom_at_z0
-
-    # Transit outside pocket at safe high Z first
-    q_s2_pre = {"X": x_s2_outside, "Y": y_s2_align, "Z": z_s2_safe_high, "C": float(curr_q["C"])}
-    curr_q, _ = _record_and_check_step("s2_pre_align_high_z", "transit", "rapid", curr_q, q_s2_pre)
-
-    # STEP (1): Enter +X into rectangular pocket at safe high Z
-    q_s2_enter = {**curr_q, "X": x_s2_pocket, "Z": z_s2_safe_high}
-    curr_q, _ = _record_and_check_step("s2_step1_enter_x_high_z", "station2_rotary", "feed", curr_q, q_s2_enter)
-
     sorted_nom = sorted(float(a) % 360.0 for a in tool_recipe.flute_c_angles_deg)
     if len(sorted_nom) <= 1:
         min_recipe_pitch = 360.0
@@ -575,10 +588,34 @@ def _execute_blind_two_station_probe(
         min_recipe_pitch = min(pitches_nom)
         max_recipe_pitch = max(pitches_nom)
 
+    pad_y_left_ratio = compute_rotary_pad_left_offset_ratio(pad_angle_deg, min_recipe_pitch)
+
+    # Position tool center so:
+    # - X_tip_world = x_s2_center + axial_depth_mm  => sensor center is at exact ΔX_depth behind measured tip
+    # - Y_tool_world = y_s2_left - pad_y_left_ratio * r_tool => adaptive gullet corridor across [15°, 60°]
+    x_s2_pocket = (x_s2_center + axial_depth_mm) - x_collet_at_zero - measured_stickout_mm
+    x_s2_outside = (
+        (x_s2_center - 12.0 - float(config.pocket_x_approach_clearance_mm))
+        - x_collet_at_zero
+        - measured_stickout_mm
+    )
+    y_s2_align = (y_s2_left - pad_y_left_ratio * r_tool) - y_wp_at_zero
+    z_s2_safe_high = (z_wp_center + r_tool + float(config.safe_z_clearance_mm)) - z_s2_bottom_at_z0
+    z_s2_immerse = (z_wp_center + pad_elevation_mm) - z_s2_bottom_at_z0
+    safe_z_floor_mm = (z_wp_center + r_tool + 1.0) - z_s2_bottom_at_z0
+
+    # Transit outside pocket at safe high Z first
+    q_s2_pre = {"X": x_s2_outside, "Y": y_s2_align, "Z": z_s2_safe_high, "C": float(curr_q["C"])}
+    curr_q, _ = _record_and_check_step("s2_pre_align_high_z", "transit", "rapid", curr_q, q_s2_pre)
+
+    # STEP (1): Enter +X into rectangular pocket at safe high Z
+    q_s2_enter = {**curr_q, "X": x_s2_pocket, "Z": z_s2_safe_high}
+    curr_q, _ = _record_and_check_step("s2_step1_enter_x_high_z", "station2_rotary", "feed", curr_q, q_s2_enter)
+
     n_flutes_target = int(tool_recipe.num_flutes) if config.probe_all_flutes else 1
     gullet_seek_step_deg = min(6.5, max(4.5, 0.08 * min_recipe_pitch))
     r_sensor_origin = math.hypot(
-        0.55 * r_tool + float(s2_world_he[1]),
+        pad_y_left_ratio * r_tool + float(s2_world_he[1]),
         pad_elevation_mm + float(s2_world_he[2]),
     )
     dc_step_deg = min(
@@ -708,7 +745,9 @@ def _execute_blind_two_station_probe(
 
     raw_c_cmds = [(c_lat - dc_helix - dc_pad) % 360.0 for c_lat in latched_c_raw]
     c0_rec, flute_rel_rec, flute_cmd_rec = _match_recovered_flutes_to_recipe(
-        raw_c_cmds, tool_recipe.flute_c_angles_deg
+        raw_c_cmds,
+        tool_recipe.flute_c_angles_deg,
+        max_pitch_mismatch_deg=float(config.max_pitch_mismatch_deg),
     )
     sym_period = compute_flute_pattern_symmetry_period_deg(tool_recipe.flute_c_angles_deg)
 

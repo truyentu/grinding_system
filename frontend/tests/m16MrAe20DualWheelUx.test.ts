@@ -84,8 +84,9 @@ test("normalizeMrAe20DualWheelInputs clamps stickout ΔX [-1.5, +1.5], random C0
     wheel1WearRaw: "-1.0",
     wheel2WearRaw: "19.5",
     wheel2WidthRaw: "1.2",
-    roughPassesRaw: "0",
-    finishPassesRaw: "1",
+    roughPassesRaw: "20",
+    finishPassesRaw: "12",
+    safeRetractRaw: "70",
     cutFeedRaw: "200",
   });
   assert.equal(clamped.stickout_offset_mm, -1.5);
@@ -93,6 +94,9 @@ test("normalizeMrAe20DualWheelInputs clamps stickout ΔX [-1.5, +1.5], random C0
   assert.equal(clamped.wheel1_wear_mm, 0.0);
   assert.equal(clamped.wheel2_wear_mm, 12.0);
   assert.equal(clamped.wheel2_width_mm, 3.5);
+  assert.equal(clamped.rough_passes, 20);
+  assert.equal(clamped.finish_passes, 12);
+  assert.equal(clamped.safe_retract_mm, 70);
 });
 
 test("formatMrAe20ProbingSummary, formatMrAe20DualWheelMetrics, dual-latch SMC600 badge & ?embed=true contract", () => {

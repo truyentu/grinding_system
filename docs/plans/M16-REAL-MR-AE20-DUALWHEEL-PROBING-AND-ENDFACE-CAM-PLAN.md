@@ -1,6 +1,6 @@
 # Milestone M16 Plan — Verified Real `MR-AE20` Dual-Wheel `Y`-Spindle Digital Twin, Closed-Loop 2-Station `Z`-Mounted Probing (`X0 + 5-Step C0`) & `Gash -> Secondary -> Primary` CAM + `SMC604-BAS` (`ReviewOnly=1`)
 
-- **Status:** PASSED (`100%` TDD Verified across `M16.1..M16.4` — `448/448` gate checks, `221/221 pytest`, `83/83` FE tests)
+- **Status:** PASSED (`100%` TDD Verified & Hardened across `M16.1..M16.4` — `448/448` gate checks, `229/229 pytest`, `83/83` FE tests)
 - **Baseline:** Commit `a276094` on `main` (frozen tag `v1.1.0-hardened` = `4534a66`)
 - **Scope & Safety Locks:**
   - Read-only outside `machine_sim_studio/` (`2,483` files untouched, `docs/evidence/*` untouched).

@@ -547,12 +547,12 @@ class MrAe20DualWheelSynthesizeRequest(BaseModel):
     gash_quadrant_angle_deg: float = Field(default=28.0, ge=12.0, le=48.0)
     gash_axial_depth_mm: Optional[float] = Field(default=None, gt=0.1, le=4.0)
     rough_stock_mm: float = Field(default=0.08, ge=0.0, le=2.0)
-    rough_passes: int = Field(default=1, ge=0, le=15)
-    finish_passes: int = Field(default=1, ge=1, le=10)
+    rough_passes: int = Field(default=1, ge=0, le=25)
+    finish_passes: int = Field(default=1, ge=1, le=15)
     spark_out_passes: int = Field(default=1, ge=0, le=10)
     cut_feed_mm_min: float = Field(default=220.0, gt=1.0, le=10000.0)
     plunge_feed_mm_min: Optional[float] = Field(default=None, gt=1.0, le=5000.0)
-    safe_retract_mm: float = Field(default=8.0, ge=2.0, le=60.0)
+    safe_retract_mm: float = Field(default=8.0, ge=2.0, le=80.0)
     targets: Optional[Dict[str, Any]] = None
     max_steps_per_block: int = Field(default=4, ge=1, le=200)
     sync_to_session: bool = True
