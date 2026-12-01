@@ -1026,14 +1026,23 @@ def compile_smc600_pvt_package(
             elif rk == 2 and saw_c_probe and (not applied_c_datum) and abs(float(r_item["dc"])) > 1e-6:
                 step_apply_datum[idx_r] = 2
                 applied_c_datum = True
-            elif (
-                rk == 1
-                and saw_x_probe
-                and applied_x_datum
-                and str(r_item["phase"]) == "return_home"
-                and abs(float(r_item["dx"])) > 1e-6
-            ):
-                step_apply_datum[idx_r] = 3
+
+        if saw_x_probe and applied_x_datum:
+            for idx_back in range(len(step_rows) - 1, -1, -1):
+                rb = step_rows[idx_back]
+                rk_b = int(rb["kind"])
+                if rk_b in (3, 4, 5, 6):
+                    break
+                ph_b = str(rb["phase"])
+                if ph_b not in ("return_home", "retract"):
+                    break
+                if (
+                    rk_b == 1
+                    and step_apply_datum[idx_back] == 0
+                    and (ph_b == "return_home" or abs(float(rb["dx"])) > 1e-6)
+                ):
+                    step_apply_datum[idx_back] = 3
+                    break
 
     kinematic_audit = verify_pvt_table_kinematics(pvt_tables, plan.axis_limits).model_copy(
         update={

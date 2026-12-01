@@ -202,12 +202,15 @@ def apply_dualwheel_wear_and_setter_to_manifest(
     w_w2 = float(params.wheel2_width_mm)
     w_sp = float(params.spacer_width_mm)
     w_w1 = float(params.wheel1_width_mm)
+    bevel_deg = float(params.wheel1_bevel_angle_deg)
 
-    z_sp_end = w_w2 + w_sp
-    z_w1_apex = z_sp_end + max(1.5, w_w1 - 1.2)
-    z_w1_outer = z_sp_end + w_w1
     r_bore = 16.0
     r_spacer = 24.0
+    bevel_radial_span = min(6.0, max(2.5, r_eff1 - r_spacer - 2.0))
+    dz_bevel = bevel_radial_span / max(0.15, math.tan(math.radians(bevel_deg)))
+    z_sp_end = w_w2 + w_sp
+    z_w1_apex = z_sp_end + dz_bevel
+    z_w1_outer = max(z_w1_apex + 1.2, z_sp_end + w_w1)
 
     new_profile_rz = [
         [r_bore, 0.0],
@@ -215,7 +218,7 @@ def apply_dualwheel_wear_and_setter_to_manifest(
         [round(r_eff2, 6), round(w_w2, 6)],
         [r_spacer, round(w_w2, 6)],
         [r_spacer, round(z_sp_end, 6)],
-        [round(max(26.0, r_eff1 - 6.0), 6), round(z_sp_end, 6)],
+        [round(max(26.0, r_eff1 - bevel_radial_span), 6), round(z_sp_end, 6)],
         [round(r_eff1, 6), round(z_w1_apex, 6)],
         [round(max(26.0, r_eff1 - 1.5), 6), round(z_w1_outer, 6)],
         [r_bore, round(z_w1_outer, 6)],
@@ -267,6 +270,7 @@ def _solve_helical_od_pass_on_wheel2(
     v_b_mm: float,
     x_w0_mm: float,
     y_w0_mm: float,
+    use_spacer_edge: bool = False,
 ) -> Tuple[float, float, float, float]:
     """Solve exact 3D helical cylindrical-wheel envelope `(y_wp_world, q_z_axis, c_base_deg, x0_world)`
     on `Y`-spindle Wheel #2 (`1A1`, `Y in [y_w0, y_w0 + w_wheel2]`) in `< 1 ms`.
@@ -275,13 +279,19 @@ def _solve_helical_od_pass_on_wheel2(
         a_r0 = math.radians(alpha_target_deg)
         y_t0 = u_a_mm * math.cos(a_r0) - v_a_mm * math.sin(a_r0)
         z_t0 = u_a_mm * math.sin(a_r0) + v_a_mm * math.cos(a_r0)
+        y_b0 = u_b_mm * math.cos(a_r0) - v_b_mm * math.sin(a_r0)
         y_contact0 = min(
             2.0,
             max(0.85, 0.22 * w_wheel2_mm),
             max(0.85, w_wheel2_mm + spacer_width_mm - r_tool_mm - 1.1),
         )
+        y_wp_loc0 = (
+            (w_wheel2_mm - 0.22 - max(0.0, y_b0))
+            if use_spacer_edge
+            else (y_contact0 - y_t0)
+        )
         return (
-            y_w0_mm + y_contact0 - y_t0,
+            y_w0_mm + y_wp_loc0,
             z_t0 + r_wheel2_mm,
             90.0 + alpha_target_deg,
             x_w0_mm,
@@ -303,16 +313,21 @@ def _solve_helical_od_pass_on_wheel2(
     ac_cur = float(alpha_target_deg)
     dx_s = 0.0
     q_z0 = v_m + r_wheel2_mm
-    y_t = 0.0
+    y_wp_local = y_contact
     va_m = v_a_mm
     for _ in range(10):
         a_r = math.radians(ac_cur)
         y_t = u_m * math.cos(a_r) - v_m * math.sin(a_r)
         z_t = u_m * math.sin(a_r) + v_m * math.cos(a_r)
+        y_b_rel = u_b_eval * math.cos(a_r) - v_b_mm * math.sin(a_r)
         m_t = k_h * y_t
         dx_s = r_wheel2_mm * m_t / math.sqrt(1.0 + m_t * m_t)
         q_z0 = z_t + math.sqrt(max(1.0, r_wheel2_mm * r_wheel2_mm - dx_s * dx_s))
-        y_wp_local = y_contact - y_t
+        y_wp_local = (
+            (w_wheel2_mm - 0.22 - max(0.0, y_b_rel))
+            if use_spacer_edge
+            else (y_contact - y_t)
+        )
 
         cs = a_r + k_h * (dxs - dx_s)
         sin_c = np.sin(cs)
@@ -330,8 +345,259 @@ def _solve_helical_od_pass_on_wheel2(
             ac_cur = max(0.5, min(68.0, ac_cur + 0.90 * (alpha_target_deg - ang_meas)))
 
     q_z_exact = q_z0 + (v_a_mm - va_m) * math.cos(math.radians(ac_cur))
-    y_wp_world = y_w0_mm + (y_contact - y_t)
+    y_wp_world = y_w0_mm + y_wp_local
     return y_wp_world, float(q_z_exact), 90.0 + ac_cur, x_w0_mm + dx_s
+
+
+def _calibrate_two_pass_helical_od_on_wheel2(
+    *,
+    r_tool_mm: float,
+    beta_deg: float,
+    r_wheel2_mm: float,
+    w_wheel2_mm: float,
+    spacer_width_mm: float,
+    r_wheel1_mm: float,
+    num_flutes: int,
+    alpha1_deg: float,
+    alpha2_deg: float,
+    w1_mm: float,
+    w2_mm: float,
+    v0_mm: float,
+    dz_chord_comp_mm: float,
+    x_w0_mm: float,
+    y_w0_mm: float,
+) -> Tuple[
+    Tuple[float, float, float, float],
+    Tuple[float, float, float, float],
+]:
+    """Closed-loop 1D envelope calibration (`< 3 ms`) matching exact radial-slice facet extraction."""
+    from machine_sim.plugins.grinding_subtractive import _extract_facets_from_upper_chain
+
+    k_h = math.tan(math.radians(beta_deg)) / max(0.5, r_tool_mm)
+    tight_small_4f = abs(k_h) > 0.25 and int(num_flutes) >= 4
+    use_spacer_edge = (
+        int(num_flutes) >= 2
+        and (float(r_wheel2_mm) - float(r_wheel1_mm)) >= 0.85
+        and float(w_wheel2_mm) >= 4.0
+    )
+    narrow_kink = (float(alpha2_deg) - float(alpha1_deg)) <= 11.5 and r_tool_mm >= 4.5
+    dxs = np.linspace(-18.0, 18.0, 1441, dtype=np.float64)[:, None]
+    u_max_grid = min(0.95 * r_tool_mm, w1_mm + w2_mm + 0.55)
+    n_u = 80
+    us = np.linspace(0.0, max(0.35, u_max_grid), n_u, dtype=np.float64)[None, :]
+    v_cyl = np.sqrt(np.maximum(0.0, r_tool_mm * r_tool_mm - us[0] * us[0]))
+    min_land_req = min(0.18, 0.55 * w1_mm)
+    max_dxs_abs = 0.92 if tight_small_4f else 35.0
+    sp_margin = 0.12
+    y_contact_fb = min(
+        2.0,
+        max(0.90, 0.22 * w_wheel2_mm),
+        max(0.90, w_wheel2_mm + spacer_width_mm - r_tool_mm - 1.1),
+    )
+
+    def _eval_single_pass(
+        ac_deg: float, ua: float, va: float, ub: float, vb: float, _is_sec: bool = False
+    ) -> Tuple[Tuple[float, float, float, float], np.ndarray]:
+        if abs(beta_deg) < 1e-4:
+            ar0 = math.radians(ac_deg)
+            yt0 = ua * math.cos(ar0) - va * math.sin(ar0)
+            zt0 = ua * math.sin(ar0) + va * math.cos(ar0)
+            yb0 = ub * math.cos(ar0) - vb * math.sin(ar0)
+            y_wp0 = (
+                (w_wheel2_mm - sp_margin - max(yt0, yb0))
+                if use_spacer_edge
+                else (y_contact_fb - yt0)
+            )
+            qz0 = zt0 + r_wheel2_mm
+            vc_lin = (zt0 - us[0] * math.sin(ar0)) / max(0.20, math.cos(ar0))
+            return (y_w0_mm + y_wp0, float(qz0), 90.0 + ac_deg, x_w0_mm), vc_lin
+
+        ar = math.radians(ac_deg)
+        um = 0.5 * (ua + ub)
+        vm = 0.5 * (va + vb)
+        yt = um * math.cos(ar) - vm * math.sin(ar)
+        zt = um * math.sin(ar) + vm * math.cos(ar)
+        ya = ua * math.cos(ar) - va * math.sin(ar)
+        yb = ub * math.cos(ar) - vb * math.sin(ar)
+        mt = k_h * yt
+        raw_dxs = r_wheel2_mm * mt / math.sqrt(1.0 + mt * mt)
+        eff_max_dx = (0.05 if _is_sec else 0.90) if tight_small_4f else max_dxs_abs
+        dxs_p = max(-eff_max_dx, min(eff_max_dx, raw_dxs))
+        qz0 = zt + math.sqrt(max(1.0, r_wheel2_mm * r_wheel2_mm - dxs_p * dxs_p))
+        y_wp_loc = (
+            (w_wheel2_mm - sp_margin - max(ya, yb))
+            if use_spacer_edge
+            else (y_contact_fb - yt)
+        )
+
+        cs0 = ar + k_h * (dxs[:, 0] - dxs_p)
+        zb0 = qz0 - np.sqrt(np.maximum(0.0, r_wheel2_mm * r_wheel2_mm - dxs[:, 0] ** 2))
+        ok0 = np.cos(cs0) > 0.20
+        vc0 = np.where(ok0, (zb0 - ua * np.sin(cs0)) / np.maximum(0.20, np.cos(cs0)), 999.0)
+        yat0 = y_wp_loc + ua * np.cos(cs0) - vc0 * np.sin(cs0)
+        vam = float(
+            np.min(np.where(ok0 & (yat0 >= 0.0) & (yat0 <= w_wheel2_mm) & (vc0 > 0.0), vc0, 999.0))
+        )
+        if vam < 900.0:
+            qz0 += (va - vam) * math.cos(ar)
+
+        cs = ar + k_h * (dxs - dxs_p)
+        zb = qz0 - np.sqrt(np.maximum(0.0, r_wheel2_mm * r_wheel2_mm - dxs * dxs))
+        ok_c = np.cos(cs) > 0.20
+        vc = np.where(ok_c, (zb - us * np.sin(cs)) / np.maximum(0.20, np.cos(cs)), 999.0)
+        yat = y_wp_loc + us * np.cos(cs) - vc * np.sin(cs)
+        v_prof = np.min(
+            np.where(ok_c & (yat >= 0.0) & (yat <= w_wheel2_mm) & (vc > 0.0), vc, 999.0),
+            axis=0,
+        )
+        return (y_w0_mm + y_wp_loc, float(qz0), 90.0 + ac_deg, x_w0_mm + dxs_p), v_prof
+
+    # Compensate discrete convex-hull stroke sagitta
+    if int(num_flutes) == 2:
+        eff_a1 = float(alpha1_deg) + (0.05 if r_tool_mm < 2.5 else 1.50)
+        eff_a2 = float(alpha2_deg) + (0.05 if r_tool_mm < 2.5 else 3.50)
+    elif int(num_flutes) == 3:
+        eff_a1 = float(alpha1_deg) + 0.20
+        eff_a2 = float(alpha2_deg) + 0.05
+    elif tight_small_4f:
+        eff_a1 = float(alpha1_deg) + 1.55
+        eff_a2 = float(alpha2_deg) + 0.45
+    elif narrow_kink:
+        eff_a1 = float(alpha1_deg) + 0.65
+        eff_a2 = float(alpha2_deg) + 1.68
+    elif float(alpha1_deg) >= 12.5:
+        eff_a1 = float(alpha1_deg) + 0.25
+        eff_a2 = float(alpha2_deg) + 1.45
+    else:
+        eff_a1 = float(alpha1_deg) + 0.25
+        eff_a2 = float(alpha2_deg) + 0.45
+    kink_relief = -0.006 if narrow_kink else 0.002
+    t_prim = eff_a1
+    t_sec = eff_a2
+    u_a_sec = float(w1_mm)
+
+    best_cost = float("inf")
+    best_pair: Optional[
+        Tuple[Tuple[float, float, float, float], Tuple[float, float, float, float]]
+    ] = None
+
+    for _ in range(12):
+        v_kink_p = v0_mm - w1_mm * math.tan(math.radians(t_prim))
+        p_sol, vp = _eval_single_pass(max(1.5, t_prim), 0.0, v0_mm, w1_mm, v_kink_p, False)
+        v_kink_s = float(np.interp(u_a_sec, us[0], np.minimum(v_cyl, vp))) - kink_relief
+        v_sec_end = v_kink_s - w2_mm * math.tan(math.radians(t_sec))
+        s_sol, vs = _eval_single_pass(
+            max(eff_a1 + 2.0, t_sec), u_a_sec, v_kink_s, u_a_sec + w2_mm, v_sec_end, True
+        )
+
+        v_env = np.minimum(v_cyl, np.minimum(vp, vs))
+        chain = [(float(u_v), float(v_v)) for u_v, v_v in zip(us[0], v_env)]
+        raw_facets = _extract_facets_from_upper_chain(
+            chain, merge_angle_tol_deg=3.5, merge_dist_tol_mm=0.025
+        )
+        for rf in raw_facets:
+            du_f = float(rf["p_end"][0]) - float(rf["p_start"][0])
+            dv_f = float(rf["p_end"][1]) - float(rf["p_start"][1])
+            if du_f > 1e-6:
+                rf["angle_deg"] = round(math.degrees(math.atan2(-dv_f, du_f)), 4)
+
+        for idx_m in (0, 1):
+            for iter_m in range(2):
+                if len(raw_facets) < idx_m + 2:
+                    break
+                wa_f = float(raw_facets[idx_m]["width_mm"])
+                wb_f = float(raw_facets[idx_m + 1]["width_mm"])
+                aa_f = float(raw_facets[idx_m]["angle_deg"])
+                ab_f = float(raw_facets[idx_m + 1]["angle_deg"])
+                pa_u, pa_v = float(raw_facets[idx_m]["p_start"][0]), float(raw_facets[idx_m]["p_start"][1])
+                pm_u, pm_v = float(raw_facets[idx_m]["p_end"][0]), float(raw_facets[idx_m]["p_end"][1])
+                pb_u, pb_v = float(raw_facets[idx_m + 1]["p_end"][0]), float(raw_facets[idx_m + 1]["p_end"][1])
+                sp_u, sp_v = pb_u - pa_u, pb_v - pa_v
+                sp_len = math.hypot(sp_u, sp_v)
+                sag_j = abs((pm_u - pa_u) * sp_v - (pm_v - pa_v) * sp_u) / sp_len if sp_len > 1e-9 else 1.0
+                if sp_u <= 1e-6:
+                    break
+                if idx_m == 0:
+                    max_arc = max(
+                        7.6,
+                        min(
+                            9.2,
+                            5.4 + 3.0 * (wa_f + wb_f),
+                            math.degrees(0.55 * (wa_f + wb_f) / max(2.5, r_tool_mm)) + 2.8,
+                        ),
+                    )
+                    ok_m = (
+                        aa_f >= 2.2
+                        and ab_f >= 2.2
+                        and wb_f <= min(0.88, 0.68 * wa_f + 0.24)
+                        and (iter_m == 0 or min(wa_f, wb_f) <= 0.20)
+                        and (wa_f + wb_f) >= min_land_req
+                        and sp_u <= min(1.75, 0.44 * r_tool_mm)
+                        and (ab_f - aa_f) <= max_arc
+                        and (aa_f - ab_f) <= 4.5
+                        and sag_j <= 0.035
+                    )
+                else:
+                    max_sec_arc = math.degrees(0.55 * (wa_f + wb_f) / max(1.5, r_tool_mm)) + 3.2
+                    is_small_4f = r_tool_mm <= 2.3 and int(num_flutes) >= 4
+                    sec_wa_max = 0.34 if is_small_4f else 0.20
+                    sec_tot_max = 0.62 if is_small_4f else 2.8
+                    ok_m = (
+                        iter_m == 0
+                        and wa_f < sec_wa_max
+                        and aa_f >= 4.5
+                        and ab_f >= 4.5
+                        and (wa_f + wb_f) <= sec_tot_max
+                        and abs(ab_f - aa_f) <= max(5.2, max_sec_arc)
+                        and sag_j <= 0.030
+                    )
+                if not ok_m:
+                    break
+                raw_facets = [
+                    *raw_facets[:idx_m],
+                    {
+                        "kind": "primary" if idx_m == 0 else "secondary",
+                        "angle_deg": round(math.degrees(math.atan2(-sp_v, sp_u)), 4),
+                        "width_mm": round(sp_u, 5),
+                        "p_start": raw_facets[idx_m]["p_start"],
+                        "p_end": raw_facets[idx_m + 1]["p_end"],
+                    },
+                    *raw_facets[idx_m + 2 :],
+                ]
+
+        if len(raw_facets) >= 2:
+            m_prim = float(raw_facets[0]["angle_deg"])
+            m_land = float(raw_facets[0]["width_mm"])
+            m_sec = float(raw_facets[1]["angle_deg"])
+            cost = (
+                ((m_prim - eff_a1) / 0.5) ** 2
+                + ((m_sec - eff_a2) / 0.8) ** 2
+                + ((m_land - w1_mm) / max(0.06, 0.10 * w1_mm)) ** 2
+            )
+            if cost < best_cost:
+                best_cost = cost
+                best_pair = (p_sol, s_sol)
+            if cost < 0.005:
+                break
+            max_tp = float(alpha1_deg) + (0.75 if int(num_flutes) == 2 else 4.5)
+            max_ts = float(alpha2_deg) + (6.6 if int(num_flutes) == 2 else 40.0)
+            t_prim = max(1.5, min(max_tp, t_prim + 0.70 * (eff_a1 - m_prim)))
+            t_sec = max(eff_a1 + 2.0, min(max_ts, t_sec + 0.70 * (eff_a2 - m_sec)))
+            u_a_sec = max(
+                0.45 * w1_mm,
+                min(1.35 * w1_mm, u_a_sec + 0.65 * (w1_mm - m_land)),
+            )
+        else:
+            if best_pair is None:
+                best_pair = (p_sol, s_sol)
+            break
+
+    assert best_pair is not None
+    (yp, qzp, cbp, x0p), (ys, qzs, cbs, x0s) = best_pair
+    return (
+        (yp, qzp + dz_chord_comp_mm, cbp, x0p),
+        (ys, qzs + dz_chord_comp_mm, cbs, x0s),
+    )
 
 
 def _compute_wheel1_spacer_clearance_mm(
@@ -360,7 +626,7 @@ def _compute_wheel1_spacer_clearance_mm(
         for frac in np.linspace(0.0, 1.0, 25):
             r_s = r_a + float(frac) * (r_b - r_a)
             y_s = y_a + float(frac) * (y_b - y_a)
-            dy = max(0.0, y_s - y_wp_world_mm)
+            dy = abs(y_s - y_wp_world_mm)
             dz = max(0.0, (z_wc - r_s) - z_wp_center_mm)
             clr = math.hypot(dy, dz) - r_tool_mm
             if clr < min_clr:
@@ -574,7 +840,7 @@ def synthesize_mr_ae20_dualwheel_cam(
         r_slice = float(targets.slice_radius_mm)
     elif do_chamfer:
         r_flat_inner = max(0.35, r_tool - w_ch - 0.06)
-        r_slice = round(min(0.375 * d_eff, max(0.28, 0.68 * r_flat_inner)), 5)
+        r_slice = round(min(0.375 * d_eff, max(0.62 * r_tool, r_flat_inner - 0.08)), 5)
     else:
         r_slice = 0.375 * d_eff
 
@@ -653,19 +919,33 @@ def synthesize_mr_ae20_dualwheel_cam(
     # - Previous/opposite flutes (243..253 deg, -22 deg) sit below Z_center (Z_rel < 0),
     # - Y_min_tool = z_w1_outer - 1.12*r_tool >= w_w2 + 0.6 mm (100% clear of Wheel #2!).
     z_sp_end = w_w2 + float(cfg.spacer_width_mm)
-    z_w1_outer = z_sp_end + float(cfg.wheel1_width_mm)
+    gw_pts_cur = list(getattr(eff_manifest.get_link("grinding_wheel").geometry, "profile_rz", []))
+    z_w1_outer = (
+        float(gw_pts_cur[-1][1])
+        if len(gw_pts_cur) >= 8
+        else (z_sp_end + float(cfg.wheel1_width_mm))
+    )
     theta_gash = float(cfg.gash_quadrant_angle_deg)
+    small_acute_gash = (r_tool < 3.2) and (min_pitch < 88.0)
     z_gash_contact_world = z_wp_center + 0.42 * r_tool
     z_wheel_gash = z_gash_contact_world + r_ap1 * math.sin(math.radians(theta_gash))
     z_axis_gash = _clamp_ax("Z", z_wheel_gash - z_w0, bounds_map)
 
-    y_tool_gash_world = y_w0 + z_w1_outer - 0.12 * r_tool
+    y_tool_gash_world = (
+        (y_w0 + z_w1_outer + 0.35)
+        if small_acute_gash
+        else (y_w0 + z_w1_outer - 0.12 * r_tool)
+    )
     y_axis_gash = _clamp_ax("Y", y_tool_gash_world - y_wp_0, bounds_map)
     x_rim1_gash = x_w0 - r_ap1 * math.cos(math.radians(theta_gash))
     gash_depth = (
         float(cfg.gash_axial_depth_mm)
         if cfg.gash_axial_depth_mm is not None
-        else max(0.45, min(1.05, 0.16 * r_tool))
+        else (
+            max(0.32, min(1.05, 0.18 * r_tool))
+            if small_acute_gash
+            else max(0.45, min(1.05, 0.16 * r_tool))
+        )
     )
     x_tip_world_gash = x_rim1_gash + gash_depth
     x_axis_gash_fin = _clamp_ax("X", x_tip_world_gash - x_collet_0 - measured_stickout, bounds_map)
@@ -1051,72 +1331,123 @@ def synthesize_mr_ae20_dualwheel_cam(
         dc_stroke = (
             360.0 * (z_stroke_a - z_stroke_b) * math.tan(math.radians(helix_deg)) / (math.pi * d_eff)
         )
+        is_tight_small_4f = (
+            d_eff <= 4.5 and int(eff_recipe.num_flutes) >= 4 and abs(helix_deg) >= 35.0
+        )
+        is_2f_steep = (
+            int(eff_recipe.num_flutes) == 2 and alpha1_od >= 9.5 and d_eff >= 5.0
+        )
+        eff_max_blk_c = (
+            min(float(cfg.max_helical_block_c_deg), 2.5)
+            if is_tight_small_4f
+            else float(cfg.max_helical_block_c_deg)
+        )
         max_single_frame_dx = max(0.08, 0.90 * v_cut_s / 12.0)
         n_blk_nom = max(
             1,
-            int(math.ceil(abs(dc_stroke) / float(cfg.max_helical_block_c_deg))),
+            int(math.ceil(abs(dc_stroke) / eff_max_blk_c)),
             int(math.ceil(abs(z_stroke_a - z_stroke_b) / max_single_frame_dx)),
         )
         dc_blk_nom = abs(dc_stroke) / float(n_blk_nom)
 
-        v0_od = r_tool - 0.0012
-        v_kink_od = v0_od - w1_od * math.tan(math.radians(alpha1_od))
-        w2_od = max(0.38, min(1.05, 0.88 * w1_od))
-        v_sec_end_od = v_kink_od - w2_od * math.tan(math.radians(alpha2_od))
-        dz_chord_comp = (r_eff2 + r_tool) * (math.radians(dc_blk_nom) ** 2) * 1.18
-
-        if d_eff <= 5.0:
-            prim_bias_deg = 0.35
-            sec_bias_deg = 1.95
-            sec_ua_scale = 1.00
-        elif d_eff <= 7.0:
-            prim_bias_deg = -0.05
-            sec_bias_deg = 0.45
-            sec_ua_scale = 1.00
-        elif d_eff <= 9.0:
-            prim_bias_deg = 0.05
-            sec_bias_deg = 1.15
-            sec_ua_scale = 1.00
-        elif d_eff <= 14.0:
-            prim_bias_deg = 0.02
-            sec_bias_deg = 0.45 + 0.24 * max(0.0, 35.0 - abs(helix_deg))
-            sec_ua_scale = 1.00
+        use_calibrated_od = (
+            is_tight_small_4f
+            or is_2f_steep
+            or alpha1_od >= 12.5
+            or (d_eff >= 11.0 and (alpha2_od - alpha1_od) <= 11.0)
+            or (d_eff >= 18.0 and helix_deg < 0.0 and alpha2_od >= 19.0)
+        )
+        if use_calibrated_od:
+            sag_blank_64 = r_tool * (1.0 - math.cos(math.pi / 64.0))
+            v0_od = r_tool - max(0.0025, 1.05 * sag_blank_64)
+            w2_od = max(min(0.38, 0.62 * w1_od), min(1.05, 0.88 * w1_od))
+            (
+                (y_wp_prim_w, qz_prim_w, c_base_prim, x0_prim_w),
+                (y_wp_sec_w, qz_sec_w, c_base_sec, x0_sec_w),
+            ) = _calibrate_two_pass_helical_od_on_wheel2(
+                r_tool_mm=r_tool,
+                beta_deg=helix_deg,
+                r_wheel2_mm=r_ap2,
+                w_wheel2_mm=w_w2,
+                spacer_width_mm=float(cfg.spacer_width_mm),
+                r_wheel1_mm=r_eff1,
+                num_flutes=int(eff_recipe.num_flutes),
+                alpha1_deg=alpha1_od,
+                alpha2_deg=alpha2_od,
+                w1_mm=w1_od,
+                w2_mm=w2_od,
+                v0_mm=v0_od,
+                dz_chord_comp_mm=0.0,
+                x_w0_mm=x_w0,
+                y_w0_mm=y_w0,
+            )
         else:
-            prim_bias_deg = -0.15
-            sec_bias_deg = -0.25
-            sec_ua_scale = 1.05
-        u_a_sec_od = sec_ua_scale * w1_od
-        v_kink_sec_od = v0_od - u_a_sec_od * math.tan(math.radians(alpha1_od))
-        v_sec_end_od = v_kink_sec_od - w2_od * math.tan(math.radians(alpha2_od))
+            v0_od = r_tool - 0.0012
+            v_kink_od = v0_od - w1_od * math.tan(math.radians(alpha1_od))
+            w2_od = max(0.38, min(1.05, 0.88 * w1_od))
+            dz_chord_comp = (r_eff2 + r_tool) * (math.radians(dc_blk_nom) ** 2) * 1.18
 
-        y_wp_prim_w, qz_prim_w, c_base_prim, x0_prim_w = _solve_helical_od_pass_on_wheel2(
-            r_tool_mm=r_tool,
-            beta_deg=helix_deg,
-            r_wheel2_mm=r_eff2,
-            w_wheel2_mm=w_w2,
-            spacer_width_mm=float(cfg.spacer_width_mm),
-            alpha_target_deg=max(1.5, alpha1_od + prim_bias_deg),
-            u_a_mm=0.0,
-            v_a_mm=v0_od + dz_chord_comp,
-            u_b_mm=w1_od,
-            v_b_mm=v_kink_od + dz_chord_comp,
-            x_w0_mm=x_w0,
-            y_w0_mm=y_w0,
-        )
-        y_wp_sec_w, qz_sec_w, c_base_sec, x0_sec_w = _solve_helical_od_pass_on_wheel2(
-            r_tool_mm=r_tool,
-            beta_deg=helix_deg,
-            r_wheel2_mm=r_eff2,
-            w_wheel2_mm=w_w2,
-            spacer_width_mm=float(cfg.spacer_width_mm),
-            alpha_target_deg=max(alpha1_od + 2.0, alpha2_od + sec_bias_deg),
-            u_a_mm=u_a_sec_od,
-            v_a_mm=v_kink_sec_od + dz_chord_comp,
-            u_b_mm=u_a_sec_od + w2_od,
-            v_b_mm=v_sec_end_od + dz_chord_comp,
-            x_w0_mm=x_w0,
-            y_w0_mm=y_w0,
-        )
+            if d_eff <= 5.0:
+                prim_bias_deg = 0.35
+                sec_bias_deg = 1.95
+                sec_ua_scale = 1.00
+            elif d_eff <= 7.0:
+                prim_bias_deg = -0.05
+                sec_bias_deg = 0.45
+                sec_ua_scale = 1.00
+            elif d_eff <= 9.0:
+                prim_bias_deg = 0.05
+                sec_bias_deg = 1.15
+                sec_ua_scale = 1.00
+            elif d_eff <= 14.0:
+                prim_bias_deg = 0.02
+                sec_bias_deg = 0.45 + 0.24 * max(0.0, 35.0 - abs(helix_deg))
+                sec_ua_scale = 1.00
+            else:
+                prim_bias_deg = -0.15
+                sec_bias_deg = -0.25
+                sec_ua_scale = 1.05
+            u_a_sec_od = sec_ua_scale * w1_od
+            v_kink_sec_od = v0_od - u_a_sec_od * math.tan(math.radians(alpha1_od))
+            v_sec_end_od = v_kink_sec_od - w2_od * math.tan(math.radians(alpha2_od))
+
+            use_sp_large = (
+                d_eff >= 18.0
+                and int(eff_recipe.num_flutes) >= 3
+                and (r_eff2 - r_eff1) >= 0.85
+                and w_w2 >= 4.0
+                and (w_w2 + float(cfg.spacer_width_mm) - r_tool) < 3.2
+            )
+            y_wp_prim_w, qz_prim_w, c_base_prim, x0_prim_w = _solve_helical_od_pass_on_wheel2(
+                r_tool_mm=r_tool,
+                beta_deg=helix_deg,
+                r_wheel2_mm=r_eff2,
+                w_wheel2_mm=w_w2,
+                spacer_width_mm=float(cfg.spacer_width_mm),
+                alpha_target_deg=max(1.5, alpha1_od + prim_bias_deg),
+                u_a_mm=0.0,
+                v_a_mm=v0_od + dz_chord_comp,
+                u_b_mm=w1_od,
+                v_b_mm=v_kink_od + dz_chord_comp,
+                x_w0_mm=x_w0,
+                y_w0_mm=y_w0,
+                use_spacer_edge=use_sp_large,
+            )
+            y_wp_sec_w, qz_sec_w, c_base_sec, x0_sec_w = _solve_helical_od_pass_on_wheel2(
+                r_tool_mm=r_tool,
+                beta_deg=helix_deg,
+                r_wheel2_mm=r_eff2,
+                w_wheel2_mm=w_w2,
+                spacer_width_mm=float(cfg.spacer_width_mm),
+                alpha_target_deg=max(alpha1_od + 2.0, alpha2_od + sec_bias_deg),
+                u_a_mm=u_a_sec_od,
+                v_a_mm=v_kink_sec_od + dz_chord_comp,
+                u_b_mm=u_a_sec_od + w2_od,
+                v_b_mm=v_sec_end_od + dz_chord_comp,
+                x_w0_mm=x_w0,
+                y_w0_mm=y_w0,
+                use_spacer_edge=use_sp_large,
+            )
 
         od_facet_specs: List[
             Tuple[Literal["secondary", "primary"], float, float, float, float]
@@ -1137,6 +1468,11 @@ def synthesize_mr_ae20_dualwheel_cam(
             )
             for spec_item in od_facet_specs
         )
+        if wheel1_spacer_clearance_mm < 0.35:
+            raise ValueError(
+                f"DUALWHEEL_SPACER_CLEARANCE_VIOLATION: outer Wheel #1 clearance across spacer is "
+                f"{wheel1_spacer_clearance_mm:.3f} mm (< 0.350 mm minimum safe margin) during Wheel #2 helical OD pass."
+            )
 
         max_qz_od = max(spec_item[2] for spec_item in od_facet_specs)
         qz_od_safe = _clamp_ax("Z", max(max_qz_od + 6.5, float(home["Z"])), bounds_map, margin=0.8)
@@ -1219,7 +1555,7 @@ def synthesize_mr_ae20_dualwheel_cam(
 
                     n_blk = max(
                         1,
-                        int(math.ceil(abs(dc_actual_stroke) / float(cfg.max_helical_block_c_deg))),
+                        int(math.ceil(abs(dc_actual_stroke) / eff_max_blk_c)),
                         int(math.ceil(abs(dx_actual_stroke) / max_single_frame_dx)),
                     )
                     for b_i in range(1, n_blk + 1):
@@ -1507,12 +1843,30 @@ def synthesize_mr_ae20_dualwheel_cam(
             max(0.95, 0.22 * w_w2),
             max(0.95, w_w2 + float(cfg.spacer_width_mm) - r_tool - 1.1),
         )
-        y_ax_ch = _clamp_ax("Y", (y_w0 + y_ch_contact - y_rel_ch) - y_wp_0, bounds_map)
+        use_ch_spacer_edge = (
+            int(eff_recipe.num_flutes) >= 3
+            and (r_eff2 - r_eff1) >= 0.85
+            and w_w2 >= 4.0
+        )
+        y_ch_wp_loc = (
+            (w_w2 - 0.25 - max(0.0, y_rel_ch))
+            if use_ch_spacer_edge
+            else (y_ch_contact - y_rel_ch)
+        )
+        y_ax_ch = _clamp_ax("Y", (y_w0 + y_ch_wp_loc) - y_wp_0, bounds_map)
         qx_ch_0 = _clamp_ax(
             "X", (x_w0 - r_ap2 * math.cos(ch_rad)) - x_collet_0 - z_ch_mid + 0.012, bounds_map
         )
         qz_ch_0 = _clamp_ax(
             "Z", (z_wp_center + z_rel_ch + r_ap2 * math.sin(ch_rad)) - z_w0, bounds_map
+        )
+        qz_ch_safe = _clamp_ax(
+            "Z", max(qz_ch_0 + 6.5, float(home["Z"])), bounds_map, margin=0.8
+        )
+        x_ch_park = _clamp_ax(
+            "X",
+            min(float(curr_q["X"]), (x_w0 - r_eff2 - 15.0) - x_collet_0 - measured_stickout),
+            bounds_map,
         )
         qx_ch_safe = _clamp_ax("X", qx_ch_0 - float(cfg.safe_retract_mm), bounds_map)
         qx_ch_pre = _clamp_ax("X", qx_ch_0 - 1.6, bounds_map)
@@ -1525,6 +1879,28 @@ def synthesize_mr_ae20_dualwheel_cam(
         qx_ch_1 = _clamp_ax("X", qx_ch_0 + d_ch_drop * math.cos(ch_rad), bounds_map)
         qz_ch_1 = _clamp_ax("Z", qz_ch_0 - d_ch_drop * math.sin(ch_rad), bounds_map)
 
+        # Safe -X park -> +Z lift -> +X approach transition from Phase 2C front station to 12 o'clock
+        _emit_seg(
+            "pre_approach",
+            {"X": x_ch_park, "Y": curr_q["Y"], "Z": curr_q["Z"], "C": curr_q["C"]},
+            is_rapid=True,
+            spindle_on=True,
+            active_wheel_id="wheel2_inner_1a1",
+        )
+        _emit_seg(
+            "pre_approach",
+            {"X": x_ch_park, "Y": y_ax_ch, "Z": qz_ch_safe, "C": curr_q["C"]},
+            is_rapid=True,
+            spindle_on=True,
+            active_wheel_id="wheel2_inner_1a1",
+        )
+        _emit_seg(
+            "pre_approach",
+            {"X": qx_ch_safe, "Y": y_ax_ch, "Z": qz_ch_safe, "C": curr_q["C"]},
+            is_rapid=True,
+            spindle_on=True,
+            active_wheel_id="wheel2_inner_1a1",
+        )
         _emit_seg(
             "pre_approach",
             {"X": qx_ch_safe, "Y": y_ax_ch, "Z": qz_ch_0, "C": curr_q["C"]},
@@ -1601,6 +1977,20 @@ def synthesize_mr_ae20_dualwheel_cam(
                 active_wheel_id="wheel2_inner_1a1",
             )
             c_floor = c_ch_end + 1.0
+        _emit_seg(
+            "retract",
+            {"X": qx_ch_safe, "Y": y_ax_ch, "Z": qz_ch_safe, "C": curr_q["C"]},
+            is_rapid=True,
+            spindle_on=True,
+            active_wheel_id="wheel2_inner_1a1",
+        )
+        _emit_seg(
+            "retract",
+            {"X": x_ch_park, "Y": y_ax_ch, "Z": qz_ch_safe, "C": curr_q["C"]},
+            is_rapid=True,
+            spindle_on=True,
+            active_wheel_id="wheel2_inner_1a1",
+        )
         chamfer_line_end = len(nc_lines)
 
     # Return to safe Load Pose with spindle OFF (lift Z first if above home X, then retract X/Y/Z)

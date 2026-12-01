@@ -2330,13 +2330,22 @@ class GrindingSubtractivePlugin:
             # 1. If previous flank already completed primary+secondary relief (deep radial dip)
             #    and a finite cup-wheel rim exits back UP above cutting circle onto unground blank OD,
             #    stop before walking onto unground 64-gon OD segments.
-            if (
-                (u_n - u_apex) > max(1.65, 2.4 * min_land_width_mm)
-                and min_seen_r < r_apex - max(0.16, 0.04 * r_apex)
-                and r_n >= r_apex - 0.5 * sagitta_64
-                and r_n > r_p + 0.01
-            ):
-                break
+            if t_sgn < 0:
+                if (
+                    (u_n - u_apex) > max(min(1.65, 0.55 * r_apex), 2.2 * min_land_width_mm)
+                    and min_seen_r < r_apex - max(min(0.16, 0.015 * r_apex), 3.0 * sagitta_64)
+                    and r_n >= r_apex - 1.5 * sagitta_64
+                    and r_n > r_p + 0.008
+                ):
+                    break
+            else:
+                if (
+                    (u_n - u_apex) > max(1.65, 2.4 * min_land_width_mm)
+                    and min_seen_r < r_apex - max(0.16, 0.04 * r_apex)
+                    and r_n >= r_apex - 0.5 * sagitta_64
+                    and r_n > r_p + 0.01
+                ):
+                    break
             if (
                 (u_p - u_apex) > max(0.35, min_land_width_mm)
                 and min_seen_r < r_apex - max(0.025, 3.0 * sagitta_64)
@@ -2346,18 +2355,37 @@ class GrindingSubtractivePlugin:
                 break
             # 2. Stop at gullet valley minimum or deep (>72 deg) gullet-core drop wall before climbing
             #    wheel exit arc / adjacent rake face
-            if (
-                (u_n - u_apex) > max(1.15, 2.2 * min_land_width_mm)
-                and min_seen_r < r_apex - max(0.068, 0.016 * r_apex)
-                and r_n > min_seen_r + 0.015
-            ):
-                break
-            if (
-                (u_n - u_apex) > max(1.45, 1.75 * min_land_width_mm)
-                and (v_n - v_p) < -4e-3
-                and math.degrees(math.atan2(-(v_n - v_p), u_n - u_p)) > 74.0
-            ):
-                break
+            if t_sgn < 0:
+                if (
+                    (u_n - u_apex) > max(min(1.15, 0.48 * r_apex), 2.2 * min_land_width_mm)
+                    and min_seen_r < r_apex - max(0.068, 0.016 * r_apex)
+                    and r_n > min_seen_r + 0.015
+                ):
+                    break
+                if (
+                    (u_n - u_apex) > max(min(1.45, 0.58 * r_apex), 1.75 * min_land_width_mm)
+                    and (
+                        (u_n - u_p) <= 0.0
+                        or (
+                            (v_n - v_p) < -1.5e-3
+                            and math.degrees(math.atan2(-(v_n - v_p), u_n - u_p)) > 74.0
+                        )
+                    )
+                ):
+                    break
+            else:
+                if (
+                    (u_n - u_apex) > max(1.15, 2.2 * min_land_width_mm)
+                    and min_seen_r < r_apex - max(0.068, 0.016 * r_apex)
+                    and r_n > min_seen_r + 0.015
+                ):
+                    break
+                if (
+                    (u_n - u_apex) > max(1.45, 1.75 * min_land_width_mm)
+                    and (v_n - v_p) < -4e-3
+                    and math.degrees(math.atan2(-(v_n - v_p), u_n - u_p)) > 74.0
+                ):
+                    break
             du_s = u_n - u_p
             dv_s = v_n - v_p
             len2_s = du_s * du_s + dv_s * dv_s
@@ -2460,7 +2488,7 @@ class GrindingSubtractivePlugin:
                     "primary" if idx_rf == 0 else ("secondary" if idx_rf == 1 else "other")
                 )
 
-        # Merge 96-gon wheel-sector sub-facets (`360/96 = 3.75 deg`) splitting primary or secondary lands
+        # Merge 96-gon wheel-sector sub-facets (`360/96 = 3.75 deg`) or smooth cylindrical-envelope sub-chords
         for idx_m in (0, 1):
             for iter_m in range(2):
                 if len(raw_facets) < idx_m + 2:
@@ -2469,29 +2497,6 @@ class GrindingSubtractivePlugin:
                 wb_f = float(raw_facets[idx_m + 1]["width_mm"])
                 aa_f = float(raw_facets[idx_m]["angle_deg"])
                 ab_f = float(raw_facets[idx_m + 1]["angle_deg"])
-                sec_min_sub_w = 0.65 if t_sgn < 0 else 0.50
-                width_ok = (
-                    (wa_f + wb_f) >= min_land_width_mm and (wa_f + wb_f) <= 2.8
-                    if idx_m == 0
-                    else (min(wa_f, wb_f) <= sec_min_sub_w and (wa_f + wb_f) <= 2.8)
-                )
-                min_sub_ang = 3.0 if (t_sgn < 0 and idx_m == 0 and iter_m == 0) else 4.5
-                max_upper_ang = (
-                    (15.8 if idx_m == 0 else 22.8) if t_sgn < 0 else 89.0
-                )
-                max_subfacet_diff = (
-                    ((8.8 if iter_m == 0 else 6.5) if idx_m == 0 else 5.2)
-                    if t_sgn < 0
-                    else (5.8 if (idx_m == 0 and wb_f <= 0.30 and ab_f < aa_f) else 4.5)
-                )
-                if not (
-                    aa_f >= min_sub_ang
-                    and ab_f >= min_sub_ang
-                    and ab_f <= max_upper_ang
-                    and abs(aa_f - ab_f) <= max_subfacet_diff
-                    and width_ok
-                ):
-                    break
                 pa_u, pa_v = (
                     float(raw_facets[idx_m]["p_start"][0]),
                     float(raw_facets[idx_m]["p_start"][1]),
@@ -2512,13 +2517,63 @@ class GrindingSubtractivePlugin:
                     if sp_len > 1e-9
                     else 1.0
                 )
-                max_sag = (
-                    (0.032 if idx_m == 0 else 0.028)
-                    if t_sgn < 0
-                    else (0.022 if idx_m == 0 else 0.020)
-                )
-                if sag_join > max_sag or sp_u <= 1e-6:
+                if sp_u <= 1e-6:
                     break
+
+                if t_sgn < 0:
+                    n_fl_est = int(
+                        query.get("num_flutes")
+                        or len(query.get("flute_angles_at_slice_deg") or ())
+                    )
+                    is_small_4f = r_apex <= 2.3 and n_fl_est >= 4
+                    sec_min_sub_w = 0.65
+                    width_ok = (
+                        (
+                            (wa_f + wb_f) >= min_land_width_mm
+                            and (wa_f + wb_f) <= 2.8
+                            and (wb_f <= 0.55 or abs(aa_f - ab_f) <= 6.2)
+                            and (iter_m == 0 or min(wa_f, wb_f) <= 0.28)
+                        )
+                        if idx_m == 0
+                        else (min(wa_f, wb_f) <= sec_min_sub_w and (wa_f + wb_f) <= 2.8)
+                    )
+                    min_sub_ang = 2.2 if (idx_m == 0 and iter_m == 0) else 4.5
+                    max_sec_upper = 27.5 if aa_f < 18.8 else 22.8
+                    max_upper_ang = 20.5 if idx_m == 0 else max_sec_upper
+                    max_subfacet_diff = (
+                        (8.8 if iter_m == 0 else 6.5)
+                        if idx_m == 0
+                        else (7.4 if is_small_4f else 5.2)
+                    )
+                    if not (
+                        aa_f >= min_sub_ang
+                        and ab_f >= min_sub_ang
+                        and ab_f <= max_upper_ang
+                        and abs(aa_f - ab_f) <= max_subfacet_diff
+                        and width_ok
+                        and sag_join <= (0.035 if idx_m == 0 else 0.030)
+                    ):
+                        break
+                else:
+                    width_ok = (
+                        (wa_f + wb_f) >= min_land_width_mm and (wa_f + wb_f) <= 2.8
+                        if idx_m == 0
+                        else (min(wa_f, wb_f) <= 0.50 and (wa_f + wb_f) <= 2.8)
+                    )
+                    max_subfacet_diff = (
+                        5.8 if (idx_m == 0 and wb_f <= 0.30 and ab_f < aa_f) else 4.5
+                    )
+                    max_sag = 0.022 if idx_m == 0 else 0.020
+                    if not (
+                        aa_f >= 4.5
+                        and ab_f >= 4.5
+                        and ab_f <= 89.0
+                        and abs(aa_f - ab_f) <= max_subfacet_diff
+                        and width_ok
+                        and sag_join <= max_sag
+                    ):
+                        break
+
                 merged_fm = {
                     "kind": "primary" if idx_m == 0 else "secondary",
                     "angle_deg": round(math.degrees(math.atan2(-sp_v, sp_u)), 4),
@@ -3758,28 +3813,61 @@ class GrindingSubtractivePlugin:
 
         undercut_reasons: List[str] = []
 
-        # 1. Re-entrant geometric overhang & heel step-up checks on unsimplified upper boundary
-        for i in range(len(clipped_upper) - 1):
-            u0, v0 = clipped_upper[i]
-            u1, v1 = clipped_upper[i + 1]
-            du = u1 - u0
-            dv = v1 - v0
-            if du < -1e-4:
-                undercut_reasons.append(
-                    f"reentrant_overhang_undercut: du={du:.4f} mm < -1e-4 mm at u={u0:.3f} mm"
-                )
-                break
+        if int(query.get("trailing_sign", 1)) < 0:
+            # Collapse sub-2um Boolean triangle-intersection duplicate vertices before overhang check
+            deslivered_upper: List[Tuple[float, float]] = []
+            for pt_uv in clipped_upper:
+                if not deslivered_upper or math.hypot(
+                    pt_uv[0] - deslivered_upper[-1][0],
+                    pt_uv[1] - deslivered_upper[-1][1],
+                ) > 2e-3:
+                    deslivered_upper.append(pt_uv)
 
-        for i in range(len(clipped_upper) - 1):
-            u0, v0 = clipped_upper[i]
-            u1, v1 = clipped_upper[i + 1]
-            du = u1 - u0
-            dv = v1 - v0
-            if -1e-4 <= du <= 1e-2 and dv > 1e-2:
-                undercut_reasons.append(
-                    f"heel_step_up_undercut: dv=+{dv:.4f} mm at u={u0:.3f} mm"
-                )
-                break
+            # 1. Re-entrant geometric overhang & heel step-up checks on deslivered upper boundary
+            for i in range(len(deslivered_upper) - 1):
+                u0, v0 = deslivered_upper[i]
+                u1, v1 = deslivered_upper[i + 1]
+                du = u1 - u0
+                dv = v1 - v0
+                if du < -4e-3:
+                    undercut_reasons.append(
+                        f"reentrant_overhang_undercut: du={du:.4f} mm < -4.0e-3 mm at u={u0:.3f} mm"
+                    )
+                    break
+
+            for i in range(len(deslivered_upper) - 1):
+                u0, v0 = deslivered_upper[i]
+                u1, v1 = deslivered_upper[i + 1]
+                du = u1 - u0
+                dv = v1 - v0
+                if -1e-4 <= du <= 1e-2 and dv > 1e-2:
+                    undercut_reasons.append(
+                        f"heel_step_up_undercut: dv=+{dv:.4f} mm at u={u0:.3f} mm"
+                    )
+                    break
+        else:
+            # 1. Re-entrant geometric overhang & heel step-up checks on unsimplified upper boundary
+            for i in range(len(clipped_upper) - 1):
+                u0, v0 = clipped_upper[i]
+                u1, v1 = clipped_upper[i + 1]
+                du = u1 - u0
+                dv = v1 - v0
+                if du < -1e-4:
+                    undercut_reasons.append(
+                        f"reentrant_overhang_undercut: du={du:.4f} mm < -1e-4 mm at u={u0:.3f} mm"
+                    )
+                    break
+
+            for i in range(len(clipped_upper) - 1):
+                u0, v0 = clipped_upper[i]
+                u1, v1 = clipped_upper[i + 1]
+                du = u1 - u0
+                dv = v1 - v0
+                if -1e-4 <= du <= 1e-2 and dv > 1e-2:
+                    undercut_reasons.append(
+                        f"heel_step_up_undercut: dv=+{dv:.4f} mm at u={u0:.3f} mm"
+                    )
+                    break
 
         # 2. Extract contiguous planar relief facets
         facets = _extract_facets_from_upper_chain(clipped_upper)

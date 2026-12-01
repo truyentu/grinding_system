@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Union
 
@@ -1801,6 +1802,46 @@ class Smc600PvtLoopbackBenchHarness:
         self._move_elapsed_s: float = 0.0
         self._move_timeout_s: float = 10.0
         self._move_tdec_s: float = 0.08
+        self._rot_pocket_immersed: bool = False
+        self._max_rot_overtravel_deg: float = 3.2
+        self._latch_cfg: Dict[int, Tuple[float, float, float]] = {}
+        self.datum_offset_x: float = 0.0
+        self.datum_offset_c: float = 0.0
+        self.latch_pos_x: float = 0.0
+        self.stopped_pos_x: float = 0.0
+        self.latch_pos_c: float = 0.0
+        self.stopped_pos_c: float = 0.0
+
+    def configure_virtual_latch(
+        self,
+        channel: int,
+        *,
+        nominal_delta: float,
+        trigger_delta: float,
+        stop_overtravel: float,
+        max_rot_overtravel_deg: float = 3.2,
+    ) -> None:
+        """Configure simulated hardware latch event on `IN20` (`channel=0`) or `IN21` (`channel=1`)."""
+        self._latch_cfg[int(channel)] = (
+            float(nominal_delta),
+            float(trigger_delta),
+            float(stop_overtravel),
+        )
+        self._max_rot_overtravel_deg = float(max_rot_overtravel_deg)
+
+    def set_rotary_pocket_immersed(self, immersed: bool) -> None:
+        """Arm or clear `RotPocketImmersed` Station-2 pocket guard (`AppResult=1008` on `-X` before `+Z`)."""
+        self._rot_pocket_immersed = bool(immersed)
+
+    def clear_fault_state(self) -> None:
+        """Reset `JobState` & `AppResult` in SIL harness after intentional fault-injection checks."""
+        self._job_state = 0
+        self._axis_done = [1] * self.axis_count
+        self._stop_reasons = [0] * self.axis_count
+        self._write_u16(202, 0)
+        self._write_u16(203, 0)
+        self._write_u16(209, 0)
+        self._publish()
 
     @property
     def port(self) -> int:
@@ -1964,7 +2005,21 @@ class Smc600PvtLoopbackBenchHarness:
                             self._read_f32(20 + 2 * i) if i < cnt else 0.0
                             for i in range(self.axis_count)
                         ]
-                        if (
+                        pocket_violation = False
+                        if self._rot_pocket_immersed:
+                            if (
+                                cnt >= 3
+                                and deltas[2] > 0.5
+                                and abs(deltas[0]) < 1e-3
+                                and abs(deltas[1]) < 1e-3
+                            ):
+                                self._rot_pocket_immersed = False
+                            elif deltas[0] < -0.05 or (cnt >= 2 and abs(deltas[1]) > 0.05):
+                                pocket_violation = True
+                        if pocket_violation:
+                            app_result = 1008
+                            self._job_state = 4
+                        elif (
                             not (0.0 < job_feed < 1e9)
                             or not (0.0 < job_tacc <= 60.0 and 0.0 < job_tdec <= 60.0)
                             or not (0.0 < job_timeout <= 3600.0)
@@ -1987,6 +2042,46 @@ class Smc600PvtLoopbackBenchHarness:
                             self._stop_reasons = [0] * self.axis_count
                             for ai in range(self.axis_count):
                                 self._axis_done[ai] = 0 if ai < cnt else 1
+                            self._job_state = 1
+                            self._write_u16(208, req_seq)
+                    elif job_mode in (6, 7):
+                        # Dual-station latch simulation: 6 = IN20 (Axis 0 / X), 7 = IN21 (Axis 3 / C)
+                        ch_l = 0 if job_mode == 6 else 1
+                        ax_l = 0 if job_mode == 6 else 3
+                        cmd_delta = self._read_f32(20 if job_mode == 6 else 26)
+                        nom_d, trig_d, over_d = self._latch_cfg.get(
+                            ch_l, (cmd_delta, 0.5 * cmd_delta, 0.0)
+                        )
+                        pre_p = float(self._positions[ax_l])
+                        lat_p = pre_p + trig_d
+                        stp_p = lat_p + over_d
+                        max_ov = 1.5 if job_mode == 6 else self._max_rot_overtravel_deg
+                        if job_mode == 6:
+                            self.latch_pos_x = lat_p
+                            self.stopped_pos_x = stp_p
+                            self.datum_offset_x = lat_p - (pre_p + nom_d)
+                        else:
+                            self.latch_pos_c = lat_p
+                            self.stopped_pos_c = stp_p
+                            self.datum_offset_c = lat_p - (pre_p + nom_d)
+                        if abs(stp_p - lat_p) > max_ov:
+                            self._positions[ax_l] = stp_p
+                            app_result = 1006
+                            self._job_state = 4
+                        else:
+                            self._active_mode = job_mode
+                            self._active_pvt_idx = -1
+                            self._move_origin = list(self._positions)
+                            deltas_l = [0.0] * self.axis_count
+                            deltas_l[ax_l] = stp_p - pre_p
+                            self._move_delta = deltas_l
+                            self._move_duration_s = 0.04
+                            self._move_elapsed_s = 0.0
+                            self._move_timeout_s = max(1.0, job_timeout)
+                            self._move_tdec_s = max(0.01, job_tdec)
+                            self._stop_reasons = [0] * self.axis_count
+                            for ai in range(self.axis_count):
+                                self._axis_done[ai] = 0 if ai == ax_l else 1
                             self._job_state = 1
                             self._write_u16(208, req_seq)
                     elif job_mode == 5:
@@ -2149,6 +2244,19 @@ def run_smc600_pvt_bench_sil(
     stop_ok = False
 
     outstanding_guard_ok = False
+    dual_latch_pvt_ok = True
+    rotary_z_lift_guard_ok = True
+    rotary_overtravel_guard_ok = True
+    home_x_datum_restored_ok = True
+    has_dual_latch_plan = bool(
+        plan is not None and getattr(plan, "latch_mode", "") == "dual_station_in20_in21"
+    )
+    if has_dual_latch_plan:
+        dual_latch_pvt_ok = False
+        rotary_z_lift_guard_ok = False
+        rotary_overtravel_guard_ok = False
+        home_x_datum_restored_ok = False
+
     with Smc600PvtLoopbackBenchHarness(
         axis_count=axis_count,
         pvt_tables=pvt_tables,
@@ -2166,6 +2274,123 @@ def run_smc600_pvt_bench_sil(
             boot_snap = hmi_cli.reconnect_sync()
             assert boot_snap.protocol_version == 1
             assert len(boot_snap.commanded_positions) == axis_count
+
+            # If plan uses sequential dual-station IN20 + IN21 latch, execute full latch + safety guards + datum propagation
+            sim_datum_x = 0.0
+            if has_dual_latch_plan:
+                # 1. Verify RotPocketImmersed guard (`AppResult=1008` when `-X` attempted before `+Z` lift)
+                p_bench.set_rotary_pocket_immersed(True)
+                sq_bad_x = hmi_cli.send_start_async(
+                    Smc600HmiJobPayload(
+                        mode_reg0=1, dx=-5.0, dy=0.0, dz=0.0, feed=20.0, tacc_s=0.08, tdec_s=0.08, timeout_s=10.0
+                    )
+                )
+                p_bench.step_controller(0.02)
+                snap_1008 = hmi_cli.poll_ack()
+                rotary_z_lift_guard_ok = (
+                    snap_1008.reg201_ack_seq == sq_bad_x
+                    and snap_1008.reg203_app_result == 1008
+                    and snap_1008.reg202_job_state == 4
+                    and abs(snap_1008.commanded_positions[0]) < 1e-6
+                )
+                p_bench.clear_fault_state()
+
+                # Now lift +Z > 0.5 mm to clear RotPocketImmersed and verify -X retract succeeds
+                hmi_cli.send_start_async(
+                    Smc600HmiJobPayload(
+                        mode_reg0=1, dx=0.0, dy=0.0, dz=6.0, feed=30.0, tacc_s=0.08, tdec_s=0.08, timeout_s=10.0
+                    )
+                )
+                p_bench.step_controller(1.0)
+                ack_zlift = hmi_cli.poll_ack()
+                assert ack_zlift.reg202_job_state == 2 and ack_zlift.reg203_app_result == 0
+                hmi_cli.send_start_async(
+                    Smc600HmiJobPayload(
+                        mode_reg0=1, dx=0.0, dy=0.0, dz=-6.0, feed=30.0, tacc_s=0.08, tdec_s=0.08, timeout_s=10.0
+                    )
+                )
+                p_bench.step_controller(1.0)
+                _ = hmi_cli.poll_ack()
+                executed_steps += 2
+
+                # 2. Verify MaxRotOvertravelDeg guard (`AppResult=1006` when rotary overtravel exceeds limit)
+                p_bench.configure_virtual_latch(
+                    1,
+                    nominal_delta=35.0,
+                    trigger_delta=36.0,
+                    stop_overtravel=4.2,
+                    max_rot_overtravel_deg=3.2,
+                )
+                sq_ov_c = hmi_cli.send_start_async(
+                    Smc600HmiJobPayload(
+                        mode_reg0=7, dc=60.0, feed=25.0, tacc_s=0.08, tdec_s=0.08, timeout_s=15.0
+                    )
+                )
+                p_bench.step_controller(0.02)
+                snap_1006 = hmi_cli.poll_ack()
+                rotary_overtravel_guard_ok = (
+                    snap_1006.reg201_ack_seq == sq_ov_c
+                    and snap_1006.reg203_app_result == 1006
+                    and snap_1006.reg202_job_state == 4
+                )
+                p_bench._positions[3] = 0.0
+                p_bench.clear_fault_state()
+
+                # 3. Execute nominal sequential IN20 (X) + IN21 (C) latch + StepApplyDatum=1 & 2
+                # Inject +0.35 mm stickout offset (`trigger_delta = nom + 0.35`) and +1.75 deg C0 offset
+                p_bench.configure_virtual_latch(
+                    0, nominal_delta=10.0, trigger_delta=10.35, stop_overtravel=0.08
+                )
+                hmi_cli.send_start_async(
+                    Smc600HmiJobPayload(
+                        mode_reg0=6, dx=14.0, feed=5.0, tacc_s=0.08, tdec_s=0.08, timeout_s=15.0
+                    )
+                )
+                p_bench.step_controller(0.2)
+                ack_lx = hmi_cli.poll_ack()
+                assert ack_lx.reg202_job_state == 2 and ack_lx.reg203_app_result == 0
+                sim_datum_x = p_bench.datum_offset_x  # +0.35 mm
+                # StepApplyDatum=1 (`AdjDx = StepDx + LatchPosX - StoppedPosX`, e.g. nominal retract -10.0)
+                adj_dx_1 = -10.0 + (p_bench.latch_pos_x - p_bench.stopped_pos_x)
+                hmi_cli.send_start_async(
+                    Smc600HmiJobPayload(
+                        mode_reg0=1, dx=adj_dx_1, dy=0.0, dz=0.0, feed=40.0, tacc_s=0.08, tdec_s=0.08, timeout_s=15.0
+                    )
+                )
+                p_bench.step_controller(1.0)
+                ack_ad1 = hmi_cli.poll_ack()
+                assert ack_ad1.reg202_job_state == 2
+
+                p_bench.configure_virtual_latch(
+                    1,
+                    nominal_delta=30.0,
+                    trigger_delta=31.75,
+                    stop_overtravel=0.45,
+                    max_rot_overtravel_deg=3.2,
+                )
+                hmi_cli.send_start_async(
+                    Smc600HmiJobPayload(
+                        mode_reg0=7, dc=60.0, feed=25.0, tacc_s=0.08, tdec_s=0.08, timeout_s=15.0
+                    )
+                )
+                p_bench.step_controller(0.2)
+                ack_lc = hmi_cli.poll_ack()
+                assert ack_lc.reg202_job_state == 2 and ack_lc.reg203_app_result == 0
+                # StepApplyDatum=2 (`AdjDc = StepDc + LatchPosC - StoppedPosC`)
+                adj_dc_2 = 15.0 + (p_bench.latch_pos_c - p_bench.stopped_pos_c)
+                hmi_cli.send_start_async(
+                    Smc600HmiJobPayload(
+                        mode_reg0=2, dc=adj_dc_2, feed=90.0, tacc_s=0.08, tdec_s=0.08, timeout_s=15.0
+                    )
+                )
+                p_bench.step_controller(1.0)
+                ack_ad2 = hmi_cli.poll_ack()
+                assert ack_ad2.reg202_job_state == 2
+                executed_steps += 4
+                dual_latch_pvt_ok = (
+                    abs(ack_ad1.commanded_positions[0] - sim_datum_x) <= 1e-4
+                    and abs(ack_ad2.commanded_positions[3] - (45.0 + p_bench.datum_offset_c)) <= 1e-3
+                )
 
             # Execute non-PVT positioning/index steps + every PVT table over Modbus TCP Protocol v1
             if plan is not None:
@@ -2300,6 +2525,41 @@ def run_smc600_pvt_bench_sil(
                 executed_tables += 1
                 executed_steps += 1
 
+            if has_dual_latch_plan:
+                pre_home_pos = list(hmi_cli.read_status().commanded_positions)
+                nom_x_before_home = pre_home_pos[0] - sim_datum_x
+                nom_home_dx = -nom_x_before_home
+                # StepApplyDatum=3 (`AdjDx = StepDx - DatumOffsetX`)
+                adj_home_dx = nom_home_dx - sim_datum_x
+                if abs(adj_home_dx) > 1e-6:
+                    hmi_cli.send_start_async(
+                        Smc600HmiJobPayload(
+                            mode_reg0=1,
+                            dx=adj_home_dx,
+                            dy=0.0,
+                            dz=0.0,
+                            feed=60.0,
+                            tacc_s=0.08,
+                            tdec_s=0.08,
+                            timeout_s=25.0,
+                        )
+                    )
+                    p_bench.step_controller(max(2.0, abs(adj_home_dx) / 60.0 + 1.0))
+                    ack_home = hmi_cli.poll_ack()
+                    assert ack_home.reg202_job_state == 2 and ack_home.reg203_app_result == 0
+                    executed_steps += 1
+                after_home_pos = list(hmi_cli.read_status().commanded_positions)
+                has_apply3_in_bas = bool(
+                    re.search(
+                        r"^StepApplyDatum\(\d+\)=3$",
+                        str(getattr(pvt_package, "basic_source", "")),
+                        flags=re.MULTILINE,
+                    )
+                )
+                home_x_datum_restored_ok = (
+                    has_apply3_in_bas and abs(after_home_pos[0]) <= 1e-4
+                )
+
             terminal_pos = list(hmi_cli.read_status().commanded_positions)
 
             # Verify removed Command=4 rejected (1004) without zeroing IEEE50..58
@@ -2352,6 +2612,10 @@ def run_smc600_pvt_bench_sil(
         and outstanding_guard_ok
         and cmd4_ok
         and stop_ok
+        and dual_latch_pvt_ok
+        and rotary_z_lift_guard_ok
+        and rotary_overtravel_guard_ok
+        and home_x_datum_restored_ok
     )
     cases_out.append(
         Smc600BenchSilCaseResult(
@@ -2369,6 +2633,10 @@ def run_smc600_pvt_bench_sil(
                 "max_terminal_position_error": round(max_pos_err, 8),
                 "cmd4_rejected_1004": cmd4_ok,
                 "stop_preserved_reg208": stop_ok,
+                "dual_latch_pvt_runtime_verified": dual_latch_pvt_ok,
+                "rotary_z_lift_guard_1008_verified": rotary_z_lift_guard_ok,
+                "rotary_overtravel_guard_1006_verified": rotary_overtravel_guard_ok,
+                "home_x_datum_restored": home_x_datum_restored_ok,
             },
         )
     )

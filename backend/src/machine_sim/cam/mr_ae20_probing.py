@@ -1090,10 +1090,62 @@ def _execute_blind_two_station_probe(
             validate_five_step_rotary_probe_sequence(
                 s2_trace_for_guard, safe_z_floor_mm=safe_z_floor_mm
             )
+            expected_n = int(tool_recipe.num_flutes)
+            if 0 < detected_flute_count < expected_n and expected_n >= 2:
+                import itertools
+
+                raw_partial = sorted(
+                    ((c_lat - dc_helix - dc_pad_nom) % 360.0) for c_lat in latched_c_raw
+                )
+                is_equal_mounted_tool = False
+                if detected_flute_count >= 2:
+                    eq_pitch = 360.0 / float(detected_flute_count)
+                    gaps = [
+                        (raw_partial[(k + 1) % detected_flute_count] - raw_partial[k]) % 360.0
+                        for k in range(detected_flute_count)
+                    ]
+                    is_equal_mounted_tool = max(abs(g - eq_pitch) for g in gaps) <= max(
+                        2.5, float(config.max_pitch_mismatch_deg)
+                    )
+                matches_partial_recipe_slots = detected_flute_count == 1
+                if not is_equal_mounted_tool and detected_flute_count >= 2:
+                    nom_slots = [float(a) % 360.0 for a in tool_recipe.flute_c_angles_deg]
+                    tol_slot = max(2.5, float(config.max_pitch_mismatch_deg))
+                    for sub_nom in itertools.combinations(nom_slots, detected_flute_count):
+                        for shift_k in range(detected_flute_count):
+                            cyc_p = [
+                                raw_partial[(shift_k + k) % detected_flute_count]
+                                for k in range(detected_flute_count)
+                            ]
+                            s_sum = sum(
+                                math.sin(math.radians(cyc_p[k] - sub_nom[k]))
+                                for k in range(detected_flute_count)
+                            )
+                            c_sum = sum(
+                                math.cos(math.radians(cyc_p[k] - sub_nom[k]))
+                                for k in range(detected_flute_count)
+                            )
+                            c0_sub = math.degrees(math.atan2(s_sum, c_sum)) % 360.0
+                            max_res_sub = max(
+                                _circular_diff_deg(cyc_p[k], (c0_sub + sub_nom[k]) % 360.0)
+                                for k in range(detected_flute_count)
+                            )
+                            if max_res_sub <= tol_slot:
+                                matches_partial_recipe_slots = True
+                                break
+                        if matches_partial_recipe_slots:
+                            break
+                if not is_equal_mounted_tool and matches_partial_recipe_slots:
+                    missing_cnt = expected_n - detected_flute_count
+                    raise ValueError(
+                        f"RADIAL_RUNOUT_OR_CHIPPED_FLUTE_EXCEEDED: {missing_cnt} of {expected_n} "
+                        f"flute(s) missed rotary pad at elevation {pad_elevation_mm:.3f} mm "
+                        f"(deep radial chip > {max(0.0, r_tool - pad_elevation_mm):.3f} mm on Station 2)."
+                    )
             raise ValueError(
                 f"WRONG_FLUTE_COUNT_MOUNTED: physical tool has {detected_flute_count} flutes "
                 f"detected over 360 deg on Station 2, but recipe '{tool_recipe.recipe_id}' "
-                f"expects {int(tool_recipe.num_flutes)} flutes."
+                f"expects {expected_n} flutes."
             )
 
         # Measure per-flute 12-o'clock top-apex radius via vertical -Z touch on `LTC1_ROTARY_SETTER`

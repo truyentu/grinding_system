@@ -815,3 +815,302 @@ def test_m17_3_fastapi_dualwheel_complete_regrind_and_pvt_artifact_endpoints() -
     assert "ReviewOnly=1" in r_bas.text
     assert "SMCPvtMove(" in r_bas.text
     assert "21, 0)" in r_bas.text or "21,0)" in r_bas.text
+
+
+# ===========================================================================
+# M17 Adversarial Hardening Regression Suite
+# ===========================================================================
+
+
+def test_m17_hardening_deep_chip_below_pad_elevation_and_d4_high_pad_runout() -> None:
+    """Verify deep radial chip below rotary pad elevation raises `RADIAL_RUNOUT_OR_CHIPPED_FLUTE_EXCEEDED`
+    (never misdiagnosed as `WRONG_FLUTE_COUNT_MOUNTED`), and D4 eccentric runout at 50° pad angle passes.
+    """
+    from machine_sim.cam.mr_ae20_probing import (
+        MrAe20MountingUncertainty,
+        MrAe20ProbingConfig,
+        build_prefluted_endmill_solid,
+        run_mr_ae20_two_station_probing,
+    )
+
+    manifest = MachineManifest.load_file(DUALWHEEL_DIR / "machine.json")
+    r4 = GrinderToolRecipe(
+        recipe_id="m17_hard_r4u",
+        name="M17 Hard D4 Unequal",
+        diameter_mm=4.0,
+        num_flutes=4,
+        flute_length_mm=14.0,
+        overall_length_mm=65.0,
+        shank_diameter_mm=4.0,
+        stickout_mm=35.0,
+        helix_angle_deg=-42.0,
+        flute_c_angles_deg=[0.0, 85.0, 180.0, 265.0],
+    )
+    wp_ecc = build_prefluted_endmill_solid(
+        r4,
+        actual_stickout_mm=35.3,
+        actual_c0_deg=173.4,
+        flute_radial_offsets_mm=[0.015, -0.012, -0.015, 0.012],
+    )
+    res_ecc = run_mr_ae20_two_station_probing(
+        manifest,
+        r4,
+        mounting=MrAe20MountingUncertainty(stickout_offset_mm=0.3, actual_c0_deg=173.4),
+        config=MrAe20ProbingConfig(
+            verify_all_flutes_integrity=True,
+            target_pad_angle_deg=50.0,
+            max_radial_runout_mm=0.045,
+        ),
+        machine_dir=DUALWHEEL_DIR,
+        workpiece_solid=wp_ecc,
+    )
+    assert abs(res_ecc.radial_runout_est_mm - 0.030) <= 0.006
+    assert res_ecc.max_flute_pitch_residual_deg <= 0.08
+    assert res_ecc.critical_collision_count == 0
+
+    # Deep -0.95 mm radial chip on Flute 2 drops below pad_elevation_mm (1.147 mm)
+    wp_deep_chip = build_prefluted_endmill_solid(
+        r4,
+        actual_stickout_mm=35.0,
+        actual_c0_deg=50.0,
+        flute_radial_offsets_mm=[0.0, -0.95, 0.0, 0.0],
+    )
+    with pytest.raises(ValueError, match="RADIAL_RUNOUT_OR_CHIPPED_FLUTE_EXCEEDED"):
+        run_mr_ae20_two_station_probing(
+            manifest,
+            r4,
+            mounting=MrAe20MountingUncertainty(stickout_offset_mm=0.0, actual_c0_deg=50.0),
+            config=MrAe20ProbingConfig(verify_all_flutes_integrity=True),
+            machine_dir=DUALWHEEL_DIR,
+            workpiece_solid=wp_deep_chip,
+        )
+
+
+def test_m17_hardening_all_workspace_library_recipes_pass_complete_regrind_and_chamfer() -> None:
+    """Verify all 3 workspace library recipes (`6mm_2flute`, `10mm_4flute_standard`, `12mm_4flute_long`)
+    pass `complete_single_setup_regrind` + `include_corner_chamfer=True` with zero crashes.
+    """
+    from machine_sim.cam.mr_ae20_dualwheel_synthesizer import (
+        MrAe20DualWheelCamParams,
+        synthesize_mr_ae20_dualwheel_cam,
+    )
+    from machine_sim.certification.workspace_catalog import load_workspace_tool_recipes
+
+    manifest = MachineManifest.load_file(DUALWHEEL_DIR / "machine.json")
+    recipes = load_workspace_tool_recipes()
+    assert len(recipes) >= 3
+    for rec in recipes:
+        res = synthesize_mr_ae20_dualwheel_cam(
+            manifest,
+            rec,
+            params=MrAe20DualWheelCamParams(
+                cycle_mode="complete_single_setup_regrind",
+                verify_all_flutes_integrity=True,
+                include_corner_chamfer=True,
+                chamfer_width_mm=min(0.35, 0.10 * rec.effective_diameter_mm),
+                chamfer_angle_deg=45.0,
+                rough_passes=0,
+                finish_passes=1,
+                spark_out_passes=0,
+            ),
+            machine_dir=DUALWHEEL_DIR,
+        )
+        assert res.certification.verdict == "PASS", (
+            f"Workspace recipe {rec.recipe_id} failed: {res.certification.failure_reasons}"
+        )
+        assert res.certification.trajectory_safety.critical_crash_count == 0
+        assert res.certification.gate_checks["all_flutes_in_tolerance"] is True
+        assert res.certification.gate_checks["all_radial_slices_in_tolerance"] is True
+
+
+@pytest.mark.parametrize(
+    "d_mm,flutes,beta_deg,prim_deg,sec_deg,land_mm,inc_ch,ch_w,ch_ang",
+    [
+        (4.0, [0.0, 85.0, 180.0, 265.0], 42.0, 8.0, 20.0, 0.45, True, 0.25, 30.0),
+        (20.0, [0.0, 85.0, 180.0, 265.0], -42.0, 8.0, 20.0, 1.15, True, 0.60, 60.0),
+        (12.0, [0.0, 90.0, 180.0, 270.0], 35.0, 14.0, 24.0, 1.00, False, 0.35, 45.0),
+    ],
+)
+def test_m17_hardening_extreme_d4_d20_unequal_helix_chamfer_and_high_clearances(
+    d_mm: float,
+    flutes: List[float],
+    beta_deg: float,
+    prim_deg: float,
+    sec_deg: float,
+    land_mm: float,
+    inc_ch: bool,
+    ch_w: float,
+    ch_ang: float,
+) -> None:
+    """Verify extreme D4/D20 4-flute unequal `+-42°` + 30°/60° chamfer and 14°/24° high clearance pass."""
+    from machine_sim.cam.mr_ae20_dualwheel_synthesizer import (
+        MrAe20DualWheelCamParams,
+        synthesize_mr_ae20_dualwheel_cam,
+    )
+
+    manifest = MachineManifest.load_file(DUALWHEEL_DIR / "machine.json")
+    rec = GrinderToolRecipe(
+        recipe_id=f"m17_ext_d{int(d_mm)}",
+        name=f"M17 Extreme D{d_mm}",
+        diameter_mm=d_mm,
+        num_flutes=len(flutes),
+        flute_length_mm=16.0,
+        overall_length_mm=85.0,
+        shank_diameter_mm=d_mm,
+        stickout_mm=58.0,
+        helix_angle_deg=beta_deg,
+        primary_clearance_deg=prim_deg,
+        secondary_clearance_deg=sec_deg,
+        primary_land_width_mm=land_mm,
+        flute_c_angles_deg=flutes,
+    )
+    mode = "complete_single_setup_regrind" if inc_ch else "helical_od_only"
+    res = synthesize_mr_ae20_dualwheel_cam(
+        manifest,
+        rec,
+        params=MrAe20DualWheelCamParams(
+            cycle_mode=mode,
+            include_corner_chamfer=inc_ch,
+            chamfer_width_mm=ch_w,
+            chamfer_angle_deg=ch_ang,
+            rough_passes=0,
+            finish_passes=1,
+            spark_out_passes=0,
+        ),
+        machine_dir=DUALWHEEL_DIR,
+    )
+    assert res.certification.verdict == "PASS", (
+        f"Extreme case D={d_mm} beta={beta_deg} ({prim_deg}/{sec_deg}) failed: "
+        f"{res.certification.failure_reasons}"
+    )
+    assert res.certification.trajectory_safety.critical_crash_count == 0
+    assert res.certification.subtractive_summary.is_watertight_stl is True
+
+
+def test_m17_hardening_spacer_clearance_guard_and_bevel_sync_under_heavy_wheel2_wear() -> None:
+    """Verify heavy Wheel #2 wear (`R_eff2 < R_eff1`) adapts `y_contact` safely or rejects impossible spacer geometry."""
+    from machine_sim.cam.mr_ae20_dualwheel_synthesizer import (
+        MrAe20DualWheelCamParams,
+        apply_dualwheel_wear_and_setter_to_manifest,
+        synthesize_mr_ae20_dualwheel_cam,
+    )
+
+    manifest = MachineManifest.load_file(DUALWHEEL_DIR / "machine.json")
+    eff_m, _, _ = apply_dualwheel_wear_and_setter_to_manifest(
+        manifest,
+        MrAe20DualWheelCamParams(wheel1_bevel_angle_deg=35.0, spacer_width_mm=4.5, wheel2_width_mm=10.0),
+    )
+    pts = list(eff_m.get_link("grinding_wheel").geometry.profile_rz)
+    dr = float(pts[6][0]) - float(pts[5][0])
+    dz = float(pts[6][1]) - float(pts[5][1])
+    import math
+    assert abs(math.degrees(math.atan2(dr, dz)) - 35.0) <= 0.25
+
+    # Unsafe narrow Wheel #2 + minimal spacer where R_eff1 > R_eff2 encroaches into D=20 mm tool body
+    r20 = GrinderToolRecipe(
+        recipe_id="m17_sp_d20",
+        name="M17 Spacer D20",
+        diameter_mm=20.0,
+        num_flutes=4,
+        flute_length_mm=16.0,
+        overall_length_mm=85.0,
+        shank_diameter_mm=20.0,
+        stickout_mm=58.0,
+        helix_angle_deg=35.0,
+        primary_land_width_mm=1.15,
+    )
+    with pytest.raises(ValueError, match="DUALWHEEL_SPACER_CLEARANCE_VIOLATION"):
+        synthesize_mr_ae20_dualwheel_cam(
+            manifest,
+            r20,
+            params=MrAe20DualWheelCamParams(
+                cycle_mode="helical_od_only",
+                wheel1_wear_mm=0.0,
+                wheel2_wear_mm=6.5,
+                wheel2_width_mm=5.5,
+                wheel1_bevel_angle_deg=68.0,
+                spacer_width_mm=2.0,
+                rough_passes=0,
+                finish_passes=1,
+                spark_out_passes=0,
+            ),
+            machine_dir=DUALWHEEL_DIR,
+        )
+
+
+def test_m17_hardening_datum_offset_home_restoration_and_dual_latch_pvt_bench_sil() -> None:
+    """Verify `StepApplyDatum=3` restores X home (`0.0` drift) and `P02` executes `IN20+IN21` + `DatumOffsetX/C` + `PVT`."""
+    import re
+
+    from machine_sim.cam.mr_ae20_dualwheel_synthesizer import (
+        MrAe20DualWheelCamParams,
+        synthesize_mr_ae20_dualwheel_cam,
+    )
+    from machine_sim.cam.mr_ae20_probing import MrAe20MountingUncertainty
+    from machine_sim.cam.smc600_basic_post import compile_smc600_basic_package
+    from machine_sim.cam.smc600_bench_sil import run_smc600_pvt_bench_sil
+    from machine_sim.cam.smc600_pvt_post import compile_smc600_pvt_package
+
+    manifest = MachineManifest.load_file(DUALWHEEL_DIR / "machine.json")
+    rec = GrinderToolRecipe(
+        recipe_id="m17_hard_datum_d10",
+        name="M17 Hard Datum D10",
+        diameter_mm=10.0,
+        num_flutes=4,
+        flute_length_mm=16.0,
+        overall_length_mm=85.0,
+        shank_diameter_mm=10.0,
+        stickout_mm=58.0,
+        helix_angle_deg=35.0,
+        primary_clearance_deg=8.0,
+        secondary_clearance_deg=20.0,
+        primary_land_width_mm=0.95,
+    )
+    syn_pvt = synthesize_mr_ae20_dualwheel_cam(
+        manifest,
+        rec,
+        params=MrAe20DualWheelCamParams(
+            cycle_mode="complete_single_setup_regrind",
+            rough_passes=0,
+            finish_passes=1,
+            spark_out_passes=0,
+        ),
+        mounting=MrAe20MountingUncertainty(stickout_offset_mm=0.35, actual_c0_deg=92.0),
+        machine_dir=DUALWHEEL_DIR,
+    )
+    pkg_pvt = compile_smc600_pvt_package(syn_pvt.motion_plan, syn_pvt.certification)
+    apply_3_pvt = re.findall(r"^StepApplyDatum\(\d+\)=3$", pkg_pvt.basic_source, flags=re.MULTILINE)
+    assert len(apply_3_pvt) == 1, f"Expected exactly 1 StepApplyDatum(k)=3 in PVT .bas, got {apply_3_pvt}"
+
+    syn_bas = synthesize_mr_ae20_dualwheel_cam(
+        manifest,
+        rec,
+        params=MrAe20DualWheelCamParams(
+            cycle_mode="endface_only",
+            rough_passes=0,
+            finish_passes=1,
+            spark_out_passes=0,
+        ),
+        mounting=MrAe20MountingUncertainty(stickout_offset_mm=0.35, actual_c0_deg=92.0),
+        machine_dir=DUALWHEEL_DIR,
+    )
+    pkg_bas = compile_smc600_basic_package(syn_bas.motion_plan, syn_bas.certification)
+    apply_3_bas = re.findall(r"^StepApplyDatum\(\d+\)=3$", pkg_bas.basic_source, flags=re.MULTILINE)
+    assert len(apply_3_bas) == 1, f"Expected exactly 1 StepApplyDatum(k)=3 in BASIC .bas, got {apply_3_bas}"
+
+    bench_rep = run_smc600_pvt_bench_sil(
+        pkg_pvt,
+        plan=syn_pvt.motion_plan,
+        manifest=syn_pvt.effective_manifest,
+        tool_recipe=syn_pvt.tool_recipe,
+        host="127.0.0.1",
+        allow_live_hardware=False,
+        machine_dir=DUALWHEEL_DIR,
+    )
+    assert bench_rep.qualification_status == "SIL_SIMULATED_PASS"
+    p02_case = next(c for c in bench_rep.cases if c.id == "P02")
+    assert p02_case.metrics.get("dual_latch_pvt_runtime_verified") is True
+    assert p02_case.metrics.get("rotary_z_lift_guard_1008_verified") is True
+    assert p02_case.metrics.get("rotary_overtravel_guard_1006_verified") is True
+    assert p02_case.metrics.get("home_x_datum_restored") is True
+

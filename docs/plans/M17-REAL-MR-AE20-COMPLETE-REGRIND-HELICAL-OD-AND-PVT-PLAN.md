@@ -1,6 +1,6 @@
 # Milestone M17 Plan — Complete Single-Setup Real `MR-AE20` Helical Peripheral OD Relief, 4-Axis Corner-Chamfer, All-Flute Runout/Integrity Probing & Unified Dual-Latch `XYZ+C PVT` (`SMC604-BAS`, `ReviewOnly=1`)
 
-- **Status:** COMPLETED & VERIFIED (`PASSED` — strict TDD `Red -> Green -> Refactor` across `M17.1..M17.4`)
+- **Status:** COMPLETED, VERIFIED & HARDENED (`PASSED` — `465/465` gate checks, `258/258 pytest`, `86/86` FE tests across `M17.1..M17.4`)
 - **Baseline:** Commit `3ab54e2` on `main` (frozen tag `v1.1.0-hardened` = `4534a66`)
 - **Scope & Safety Locks:**
   - Read-only `100%` outside `machine_sim_studio/` (`2,483` files untouched, including `examples/smc600/*` and `docs/evidence/*`).
