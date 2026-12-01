@@ -156,6 +156,7 @@ _BASIC_SMC_EXPECTED_ARITY: Dict[str, int] = {
     "smcgetlatchvalueunit": 1,
     "smcsetaxisiomap": 5,
     "smcsetiodstpmode": 3,
+    "smcreadinbit": 1,
     "smcpvttableunit": 5,
     "smcpvtmove": 2,
 }

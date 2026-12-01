@@ -5,6 +5,7 @@ import { MachineBuilderPanel } from "./components/MachineBuilderPanel.tsx";
 import { MachineViewport3D } from "./components/MachineViewport3D.tsx";
 import { M6ProcessPanel } from "./components/M6ProcessPanel.tsx";
 import { MetrologyPanel } from "./components/MetrologyPanel.tsx";
+import { OperatorHmiView } from "./components/OperatorHmiView.tsx";
 import { PlcConfigEditorPanel } from "./components/PlcConfigEditorPanel.tsx";
 import { PressbrakeStatusPanel } from "./components/PressbrakeStatusPanel.tsx";
 import { Smc606BridgePanel } from "./components/Smc606BridgePanel.tsx";
@@ -60,6 +61,10 @@ import {
   normalizeEventLevel,
 } from "./utils/viewportHelpers.ts";
 import { isM6MachineCategory } from "./utils/m6ProcessHelpers.ts";
+import {
+  type OperatorGrinderEndpointKind,
+  parseOperatorLaunchParams,
+} from "./utils/operatorHmiHelpers.ts";
 import { decodeWorkpieceMeshBinary } from "./utils/workpieceMeshDecoder.ts";
 
 type WsStatus = "connecting" | "connected" | "disconnected" | "error";
@@ -80,6 +85,13 @@ const WS_BADGE_STYLE: Record<WsStatus, { bg: string; dot: string; text: string }
 export const App: React.FC = () => {
   const embedConfig = useMemo(
     () => parseEmbedQueryParams(typeof window !== "undefined" ? window.location.search : ""),
+    [],
+  );
+  const operatorLaunch = useMemo(
+    () =>
+      parseOperatorLaunchParams(
+        typeof window !== "undefined" ? window.location.search : "",
+      ),
     [],
   );
 
@@ -103,8 +115,10 @@ export const App: React.FC = () => {
   const [showAopdLaserVolume, setShowAopdLaserVolume] = useState(true);
   const [showCollisionHighlights, setShowCollisionHighlights] = useState(true);
 
-  // M4/M7 Studio Mode & Visual Machine Builder state (never active when ?embed=true)
-  const [studioMode, setStudioMode] = useState<StudioMode>("simulation");
+  // M4/M7/M18 Studio Mode (Operator HMI | Simulation | Machine Builder — never active when ?embed=true)
+  const [studioMode, setStudioMode] = useState<StudioMode>(() =>
+    embedConfig.embed ? "simulation" : operatorLaunch.initialStudioMode,
+  );
   const [selectedJointId, setSelectedJointId] = useState<string | null>(null);
   const [gizmoMode, setGizmoMode] = useState<GizmoMode>("translate");
   const [keepWorldPose, setKeepWorldPose] = useState<boolean>(false);
@@ -138,7 +152,9 @@ export const App: React.FC = () => {
 
   const wsRef = useRef<WebSocket | null>(null);
   const builderSeqRef = useRef<number>(0);
-  const selectedMachineIdRef = useRef<string | null>(embedConfig.machine);
+  const selectedMachineIdRef = useRef<string | null>(
+    embedConfig.machine ?? operatorLaunch.machine,
+  );
   const simStateRef = useRef<SimStateFrame | null>(null);
   const manifestRef = useRef<MachineManifestDTO | null>(null);
   const frameModeOverrideRef = useRef<ShellVisibilityMode | null>(embedConfig.frameMode);
@@ -267,8 +283,9 @@ export const App: React.FC = () => {
         if (cancelled) return;
         setMachines(list);
 
-        if (embedConfig.machine) {
-          const loaded = await loadMachinePackage(embedConfig.machine, true);
+        const requestedMachine = embedConfig.machine ?? operatorLaunch.machine;
+        if (requestedMachine) {
+          const loaded = await loadMachinePackage(requestedMachine, true);
           if (!loaded && list.length > 0 && !cancelled) {
             await loadMachinePackage(list[0].machine_id, true);
           }
@@ -287,7 +304,7 @@ export const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [embedConfig.machine, emitHostError, loadMachinePackage]);
+  }, [embedConfig.machine, emitHostError, loadMachinePackage, operatorLaunch.machine]);
 
   // 2. WebSocket /ws/sim 60 Hz connection with graceful auto-reconnect
   useEffect(() => {
@@ -1541,6 +1558,48 @@ export const App: React.FC = () => {
     }
   }, [playing, sendWsCommand, activeSimState]);
 
+  const handlePlayCycleOnly = useCallback(() => {
+    prevGcodeLineRef.current = null;
+    sendWsCommand({ cmd: "step_frame", frame_index: 0 });
+    playingRef.current = true;
+    setPlaying(true);
+    sendWsCommand({ cmd: "play" });
+  }, [sendWsCommand]);
+
+  const handlePauseCycleOnly = useCallback(() => {
+    playingRef.current = false;
+    setPlaying(false);
+    sendWsCommand({ cmd: "pause" });
+  }, [sendWsCommand]);
+
+  const handleOperatorGrinderCamSynthesis = useCallback(
+    async (
+      endpointKind: OperatorGrinderEndpointKind,
+      req: GrinderCamSynthesizeRequestDTO,
+    ): Promise<GrinderCamSynthesizeResponseDTO | null> => {
+      if (endpointKind === "mr_ae20_dualwheel") {
+        return handleSynthesizeMrAe20DualWheelCam(req);
+      }
+      if (endpointKind === "helical_4axis") {
+        return handleSynthesizeHelicalCam(req);
+      }
+      if (endpointKind === "endface_4axis") {
+        return handleSynthesizeCam(req);
+      }
+      if (endpointKind === "ballnose_5axis") {
+        return handleSynthesizeBallNoseCam(req);
+      }
+      return handleSynthesizeFlutingFromSolidCam(req);
+    },
+    [
+      handleSynthesizeBallNoseCam,
+      handleSynthesizeCam,
+      handleSynthesizeFlutingFromSolidCam,
+      handleSynthesizeHelicalCam,
+      handleSynthesizeMrAe20DualWheelCam,
+    ],
+  );
+
   const handleStepFrame = useCallback(
     (nextIndex: number) => {
       if (!activeSimState || activeSimState.total_frames === 0) return;
@@ -1920,6 +1979,50 @@ export const App: React.FC = () => {
   }
 
   // -------------------------------------------------------------------------
+  // M18 Configurable Shop-Floor Touch Operator HMI Mode (?mode=operator)
+  // -------------------------------------------------------------------------
+  if (studioMode === "operator") {
+    return (
+      <OperatorHmiView
+        machines={machines}
+        manifest={manifest}
+        simState={activeSimState}
+        dynamicWorkpieceMesh={dynamicWorkpieceMesh}
+        metrologyReport={metrologyReport}
+        certificationReport={certificationReport}
+        hasSynthesizedCam={hasSynthesizedCam}
+        selectedSliceMode={selectedSliceMode}
+        selectedFluteIndex={selectedCertFluteIndex}
+        wsStatus={wsStatus}
+        playing={playing}
+        synthesizingCam={synthesizingCam}
+        cameraPreset={cameraPreset}
+        cameraTriggerNonce={cameraTriggerNonce}
+        frameDisplayModeOverride={frameDisplayModeOverride}
+        showAopdLaserVolume={showAopdLaserVolume}
+        showCollisionHighlights={showCollisionHighlights}
+        advisoryThresholdMm={advisoryThreshold}
+        initialLanguageOverride={operatorLaunch.language}
+        initialLite2dOverride={operatorLaunch.lite2d}
+        onChangeStudioMode={handleSwitchStudioMode}
+        onSelectMachine={async (id) => {
+          await loadMachinePackage(id, true);
+        }}
+        onSelectCamera={handleSelectCamera}
+        onSelectShellMode={handleSelectShellMode}
+        onSelectSliceMode={(mode) => handleSelectSliceMode(mode, 0)}
+        onSelectFlute={handleSelectCertificationFlute}
+        onSendWsCommand={sendWsCommand}
+        onPlayCycle={handlePlayCycleOnly}
+        onPauseCycle={handlePauseCycleOnly}
+        onStepFrame={handleStepFrame}
+        onRunGrinderCamSynthesis={handleOperatorGrinderCamSynthesis}
+        onViewportError={emitHostError}
+      />
+    );
+  }
+
+  // -------------------------------------------------------------------------
   // Full Studio Mode (embed=false)
   // -------------------------------------------------------------------------
   return (
@@ -2044,12 +2147,12 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          {/* M4 Studio Mode Switch (Simulation | Machine Builder) */}
+          {/* M4/M18 Studio Mode Switch (Operator HMI | Simulation | Machine Builder) */}
           <div
             style={{
               display: "grid",
-              gridTemplateColumns: "1fr 1fr",
-              gap: 6,
+              gridTemplateColumns: "repeat(3, 1fr)",
+              gap: 4,
               padding: 3,
               borderRadius: 7,
               background: "#0b1120",
@@ -2058,6 +2161,7 @@ export const App: React.FC = () => {
           >
             {(
               [
+                { id: "operator", label: "Operator HMI" },
                 { id: "simulation", label: "Simulation" },
                 { id: "builder", label: "Machine Builder" },
               ] as const

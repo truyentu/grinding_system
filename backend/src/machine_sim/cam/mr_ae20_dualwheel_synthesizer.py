@@ -1354,7 +1354,7 @@ def synthesize_mr_ae20_dualwheel_cam(
             is_tight_small_4f
             or is_2f_steep
             or alpha1_od >= 12.5
-            or (d_eff >= 11.0 and (alpha2_od - alpha1_od) <= 11.0)
+            or (d_eff >= 11.0 and (alpha2_od - alpha1_od) <= 11.5)
             or (d_eff >= 18.0 and helix_deg < 0.0 and alpha2_od >= 19.0)
         )
         if use_calibrated_od:

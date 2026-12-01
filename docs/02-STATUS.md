@@ -1,9 +1,9 @@
 # 02 — Project Status & Environment Baseline
 
 - **Last Updated:** 2026-12-01
-- **Active Milestone:** `M17` — Complete Single-Setup Real `MR-AE20` Helical Peripheral OD Relief, 4-Axis Corner-Chamfer, All-Flute Runout/Integrity Probing & Unified Dual-Latch `XYZ+C PVT` (`SMC604-BAS`, `ReviewOnly=1`) (`PASSED` *(Verified & Hardened)*)
-- **Current State:** `M17_ALL_GATES_PASSED_REAL_MR_AE20_COMPLETE_REGRIND_HELICAL_OD_AND_PVT_VERIFIED`
-- **Active Milestone Plan:** *(None — `M0` through `M17` completed & verified)*
+- **Active Milestone:** `M18` — Configurable Multi-Machine Shop-Floor Operator Touch HMI (`VI/EN` + `PIN` + `HMI Configurator` + `Lite 2D/3D Responsive`), `Modbus/IEEE` Register Map Export & `SMC604/606` Dry-Run Air-Cut / I/O Commissioning Pack (`ReviewOnly=1`) (`PASSED` *(Verified & Hardened)*)
+- **Current State:** `M18_ALL_GATES_PASSED_OPERATOR_TOUCH_HMI_REGISTER_MAP_AND_SMC600_COMMISSIONING_VERIFIED`
+- **Active Milestone Plan:** *(None — `M0` through `M18` completed & verified)*
 - **Completed Milestone Plans:**
   - `docs/plans/M1-CORE-ENGINE-PLAN.md`
   - `docs/plans/M2-STUDIO-AND-GRINDERS-PLAN.md`
@@ -22,7 +22,8 @@
   - `docs/plans/M15-FLUTING-FROM-SOLID-RAKE-METROLOGY-AND-MULTIWHEEL-CAM-PLAN.md`
   - `docs/plans/M16-REAL-MR-AE20-DUALWHEEL-PROBING-AND-ENDFACE-CAM-PLAN.md`
   - `docs/plans/M17-REAL-MR-AE20-COMPLETE-REGRIND-HELICAL-OD-AND-PVT-PLAN.md`
-- **Next Action:** Synthesize `M18` Real `MR-AE20` On-Machine Coaxial Dual-Wheel Dressing Cycle (`Wheel #1 12V9/1V1 + Wheel #2 1A1`), Closed-Loop Multi-Cycle Adaptive Regrind Compensation & Physical `SMC604-BAS` Bench Commissioning Pack (`F01..P02` Dry-Run Readiness, `ReviewOnly=1`).
+  - `docs/plans/M18-CONFIGURABLE-OPERATOR-TOUCH-HMI-AND-SMC600-COMMISSIONING-PLAN.md`
+- **Next Action:** Synthesize `M19` Real `MR-AE20` On-Machine Coaxial Dual-Wheel Dressing Cycle (`Wheel #1 12V9/1V1 + Wheel #2 1A1`), Closed-Loop Multi-Cycle Adaptive Wear/Thermal Regrind Compensation & Shop-Floor Batch Job Queue / Barcode Traceability (`ReviewOnly=1`).
 
 ---
 
@@ -49,6 +50,7 @@
 | **M15** | Parametric Fluting-from-Solid & Core-Taper Gullet CAM (`1A1`/`11V9`/`12V9` Rake & Chip-Flute), Radial Rake / Core-Taper Metrology & Multi-Wheel Complete Tool Manufacturing (`ReviewOnly=1`) | `PASSED` *(Verified & Hardened)* | `verify_gate.ps1 -Milestone All -CheckGitCleanOutsideStudio` (`430/430`, `200/200 pytest`, `80/80` FE tests, `npm run build` 0 errors, 4-axis/5-axis `Ø4–20 mm` `target_radial_rake_deg=-5°..+18°` + axial `core_taper_pass` + right/left-hand helix + `2..5+` equal & unequal flutes + `complete_tool_multiwheel` `T1->T2 M6` across `flat_end`/`ball_nose`/`corner_radius`/`corner_chamfer` + mandatory `StepKind=5` safe swap `PVT` post & `127.0.0.1` SIL/Bench SIL `SIL_SIMULATED_PASS` + `1,014` SDK arities verified, `2,483` outside-studio files intact) |
 | **M16** | Verified Real `MR-AE20` Dual-Wheel `Y`-Spindle Digital Twin, Closed-Loop 2-Station `Z`-Mounted Probing (`X0 + 5-Step C0`) & `Gash -> Secondary -> Primary` CAM + `SMC604-BAS` (`ReviewOnly=1`) | `PASSED` *(Verified & Hardened)* | `verify_gate.ps1 -Milestone All -CheckGitCleanOutsideStudio` (`448/448`, `229/229 pytest`, `83/83` FE tests, `npm run build` 0 errors, `mr_ae20_dualwheel_grinder` `XY+C / Z` + `IN20` `<= 2 µm` & `IN21` 5-step `<= 0.05°` adaptive-corridor & chipped-pitch-guarded probing + `Gash -> Secondary -> Primary` Secant Midpoint CAM across `Ø4–20 mm` equal & unequal flutes + independent dual-wheel wear + `SMC604-BAS` `ReviewOnly=1` sequential `X+C` latch with rotary peripheral overtravel guard & `9/9 SIL_SIMULATED_PASS` on `127.0.0.1`, `2,483` outside-studio files intact) |
 | **M17** | Complete Single-Setup Real `MR-AE20` Helical Peripheral OD Relief, 4-Axis Corner-Chamfer, All-Flute Runout/Integrity Probing & Unified Dual-Latch `XYZ+C PVT` (`SMC604-BAS`, `ReviewOnly=1`) | `PASSED` *(Verified & Hardened)* | `verify_gate.ps1 -Milestone All -CheckGitCleanOutsideStudio` (`465/465`, `258/258 pytest`, `86/86` FE tests, `npm run build` 0 errors, all-flute `1..Z` TIR/pitch/deep-chip integrity + `DualWheelDressingCalibration` & spacer-clearance guard + 3-mode `endface_only` / `helical_od_only` / `complete_single_setup_regrind` + 4-axis `corner_chamfer` (`30°..60°`) across `Ø4–20 mm` & all workspace library recipes, `β = ±(25°..42°)`, `2/3/4` equal & unequal flutes passing simultaneous End-Face & Multi-Height Radial Slice Metrology + `127.0.0.1` SIL + unified `SMC604-BAS` Dual-Latch `IN20+IN21` + `StepApplyDatum=3` home restoration + `XYZ+C PVT` `11/11 SIL_SIMULATED_PASS` & `1,014` SDK symbols verified, `2,483` outside-studio files intact) |
+| **M18** | Configurable Multi-Machine Shop-Floor Operator Touch HMI (`VI/EN` + `PIN` + `HMI Configurator` + `Lite 2D/3D Responsive`), `Modbus/IEEE` Register Map Export & `SMC604/606` Dry-Run Air-Cut / I/O Commissioning Pack (`ReviewOnly=1`) | `PASSED` *(Verified & Hardened)* | `verify_gate.ps1 -Milestone All -CheckGitCleanOutsideStudio` (`489/489`, `265/265 pytest`, `90/90` FE tests, `npm run build` 0 errors, `7/7` built-in `OperatorHmiProfile` schemas + deep `mr_ae20_dualwheel_grinder` `Ø4..20 mm` & `panme` Dual-Wheel/ER32 calibration + 1:1 Weintek/MCGS Modbus/IEEE `.json/.csv/.md` exporter + 3D/NC/BASIC/PVT Safe `Air-Cut` compiler with mandatory soft-limit & `0`-collision verification + `SMC604/606-BAS` `ReviewOnly=1` sensor polarity & axis jog Commissioning Self-Test `SIL_SIMULATED_PASS` + responsive `?mode=operator` `Lite 2D DRO` & `HMI Configurator`, `2,483` outside-studio files intact) |
 
 ---
 

@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet("M0", "M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9", "M10", "M11", "M12", "M13", "M14", "M15", "M16", "M17", "All")]
+    [ValidateSet("M0", "M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9", "M10", "M11", "M12", "M13", "M14", "M15", "M16", "M17", "M18", "All")]
     [string]$Milestone = "M0",
     [string]$StudioRoot = "",
     [switch]$CheckGitCleanOutsideStudio
@@ -1179,6 +1179,67 @@ function Test-GateM17 {
     }
 }
 
+function Test-GateM18 {
+    Write-Host "`n=== Gate Check: M18 (Configurable Multi-Machine Shop-Floor Operator Touch HMI, Weintek/MCGS Modbus/IEEE Register Map & SMC604/606 Safe Air-Cut / Commissioning Pack) ===" -ForegroundColor Cyan
+    $required = @(
+        "docs\plans\M18-CONFIGURABLE-OPERATOR-TOUCH-HMI-AND-SMC600-COMMISSIONING-PLAN.md",
+        "backend\src\machine_sim\hmi\__init__.py",
+        "backend\src\machine_sim\hmi\pin_auth.py",
+        "backend\src\machine_sim\hmi\schema.py",
+        "backend\src\machine_sim\hmi\default_profiles.py",
+        "backend\src\machine_sim\hmi\register_map_exporter.py",
+        "backend\src\machine_sim\hmi\air_cut.py",
+        "backend\src\machine_sim\hmi\commissioning_pack.py",
+        "backend\src\machine_sim\hmi\api_routes.py",
+        "backend\tests\test_m18_operator_hmi_aircut_and_commissioning.py",
+        "frontend\src\utils\operatorHmiHelpers.ts",
+        "frontend\src\components\OperatorDroAndViewport.tsx",
+        "frontend\src\components\OperatorConfiguratorTab.tsx",
+        "frontend\src\components\OperatorHmiView.tsx",
+        "frontend\tests\m18OperatorTouchHmiAndConfiguratorUx.test.ts"
+    )
+    $allPresent = $true
+    foreach ($f in $required) {
+        if ($null -eq (Assert-NonEmptyFile -RelativePath $f)) { $allPresent = $false }
+    }
+
+    $studioGitDir = Join-Path $StudioRoot ".git"
+    if (Test-Path -LiteralPath $studioGitDir -PathType Container) {
+        $gitCmd = Get-Command "git" -ErrorAction SilentlyContinue
+        if ($null -ne $gitCmd) {
+            $tagCommit = (& git -C $StudioRoot rev-parse -q --verify "refs/tags/v1.1.0-hardened^{commit}" 2>$null)
+            if ($LASTEXITCODE -eq 0 -and (-not [string]::IsNullOrWhiteSpace([string]$tagCommit))) {
+                $shortHash = ([string]$tagCommit).Trim().Substring(0, 7)
+                if ($shortHash -eq "4534a66") {
+                    Add-Pass "Git baseline tag 'v1.1.0-hardened' intact at 4534a66"
+                } else {
+                    Add-Fail "Git baseline tag 'v1.1.0-hardened' drifted from 4534a66 to $shortHash"
+                }
+                $frozenDiff = @(& git -C $StudioRoot diff --name-only "v1.1.0-hardened" -- "docs/contracts" "backend/src/machine_sim/core" "machines/mr_ae20_4axis_grinder/machine.json" 2>$null)
+                $nonEmptyDiff = @($frozenDiff | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+                if ($nonEmptyDiff.Count -eq 0) {
+                    Add-Pass "Frozen v1.1 contracts, core/*.py, and mr_ae20_4axis_grinder/machine.json 100% unmodified since v1.1.0-hardened"
+                } else {
+                    Add-Fail "Frozen v1.1 contracts, core/*.py, or mr_ae20_4axis_grinder/machine.json modified: $($nonEmptyDiff[0])"
+                }
+            } else {
+                Add-Fail "Git baseline tag 'v1.1.0-hardened' missing inside machine_sim_studio/.git"
+            }
+        }
+    }
+
+    if ($Milestone -eq "M18" -and $CheckGitCleanOutsideStudio) {
+        Test-GitBoundaryClean
+    } else {
+        Test-OutsideStudioWorkspaceClean
+    }
+
+    if ($allPresent) {
+        Invoke-BackendPytest -TestSelector "tests" -Label "M18 Configurable Multi-Machine Operator Touch HMI, Weintek/MCGS Register Map & SMC604/606 Air-Cut/Commissioning Pack"
+        Invoke-FrontendBuild
+    }
+}
+
 switch ($Milestone) {
     "M0" { Test-GateM0 }
     "M1" { Test-GateM1 }
@@ -1198,6 +1259,7 @@ switch ($Milestone) {
     "M15" { Test-GateM15 }
     "M16" { Test-GateM16 }
     "M17" { Test-GateM17 }
+    "M18" { Test-GateM18 }
     "All" {
         Test-GateM0
         Test-GateM1
@@ -1217,6 +1279,7 @@ switch ($Milestone) {
         Test-GateM15
         Test-GateM16
         Test-GateM17
+        Test-GateM18
     }
 }
 

@@ -157,6 +157,7 @@ from machine_sim.gcode import (
     compile_msteps_to_frames,
     decode_gcode_bytes,
 )
+from machine_sim.hmi.api_routes import register_operator_hmi_routes
 from machine_sim.plugins.arc_welding_3p2r import ArcWelding3P2RPlugin
 from machine_sim.plugins.grinding_subtractive import GrindingSubtractivePlugin
 from machine_sim.plugins.laser_tube import LaserTubePlugin
@@ -7357,6 +7358,15 @@ def create_app(
         artifact_kind: str,
     ) -> Response:
         return _serve_cached_grinder_artifact(machine_id, artifact_kind)
+
+    register_operator_hmi_routes(
+        app,
+        store=store,
+        cert_artifact_cache=cert_artifact_cache,
+        program_manager=program_manager,
+        session_registry=session_registry,
+        sim_subscribers=sim_subscribers,
+    )
 
     @app.websocket("/ws/telemetry")
     async def ws_telemetry(

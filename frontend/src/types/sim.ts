@@ -272,7 +272,7 @@ export interface MachineManifestDTO {
 // M4 Visual Machine Builder & SMC606-IEC SIL/HIL Bridge DTOs (Additive v1.1)
 // ---------------------------------------------------------------------------
 
-export const STUDIO_MODES = ["simulation", "builder"] as const;
+export const STUDIO_MODES = ["operator", "simulation", "builder"] as const;
 export type StudioMode = (typeof STUDIO_MODES)[number];
 
 export const GIZMO_MODES = ["translate", "rotate"] as const;
@@ -1866,6 +1866,16 @@ export interface GrinderCamSynthesizeRequestDTO {
   max_steps_per_block?: number;
   sync_to_session?: boolean;
   run_sil_verification?: boolean;
+  dressing_calibration?: {
+    wheel1_nominal_diameter_mm?: number;
+    wheel2_nominal_diameter_mm?: number;
+    wheel1_radial_dress_mm?: number;
+    wheel2_radial_dress_mm?: number;
+    wheel2_width_mm?: number;
+    wheel1_bevel_angle_deg?: number;
+    spacer_width_mm?: number;
+    min_collet_clearance_mm?: number;
+  } | null;
   include_smc600_package?: boolean;
   include_pvt_package?: boolean;
   latch_family?: Smc600LatchFamily;
@@ -1888,4 +1898,176 @@ export interface GrinderCamSynthesizeResponseDTO
   probing_summary?: MrAe20ProbingSummaryDTO | null;
   dualwheel_summary?: MrAe20DualWheelSummaryDTO | null;
   sil_report?: Record<string, unknown>;
+}
+
+// ---------------------------------------------------------------------------
+// M18 Shop-Floor Operator Touch HMI, Register Map & Commissioning DTOs
+// ---------------------------------------------------------------------------
+
+export const OPERATOR_HMI_LANGUAGES = ["vi", "en"] as const;
+export type OperatorHmiLanguage = (typeof OPERATOR_HMI_LANGUAGES)[number];
+
+export const OPERATOR_HMI_TABS = [
+  "recipe",
+  "jog",
+  "calibration",
+  "commissioning",
+] as const;
+export type OperatorHmiTabId = (typeof OPERATOR_HMI_TABS)[number];
+
+export type OperatorLayoutMode = "landscape_split" | "portrait_stack";
+
+export const HMI_MODBUS_REGISTER_TYPES = [
+  "IEEE_FLOAT32",
+  "INT32",
+  "COIL",
+] as const;
+export type HmiModbusRegisterType = (typeof HMI_MODBUS_REGISTER_TYPES)[number];
+
+export type HmiFieldType = "number" | "select" | "boolean";
+export type HmiScalarValue = boolean | number | string;
+
+export interface LocalizedLabelDTO {
+  label_vi: string;
+  label_en: string;
+}
+
+export interface HmiModbusRegisterBindingDTO {
+  register_type: HmiModbusRegisterType;
+  address: number;
+  description?: string;
+}
+
+export interface HmiSelectOptionDTO {
+  value: string;
+  label: LocalizedLabelDTO;
+}
+
+export interface HmiParameterFieldDTO {
+  field_id: string;
+  label: LocalizedLabelDTO;
+  field_type: HmiFieldType;
+  default_value: HmiScalarValue;
+  min_value?: number | null;
+  max_value?: number | null;
+  step?: number | null;
+  unit: string;
+  options: HmiSelectOptionDTO[];
+  requires_pin: boolean;
+  visible: boolean;
+  modbus_register?: HmiModbusRegisterBindingDTO | null;
+  cam_param_key?: string | null;
+}
+
+export interface HmiParameterGroupDTO {
+  group_id: string;
+  label: LocalizedLabelDTO;
+  tab_target: "recipe" | "calibration";
+  fields: HmiParameterFieldDTO[];
+}
+
+export interface HmiQuickPresetDTO {
+  preset_id: string;
+  label: LocalizedLabelDTO;
+  badge: string;
+  visible: boolean;
+  tool_recipe_id?: string | null;
+  parameter_overrides: Record<string, HmiScalarValue>;
+}
+
+export interface HmiTouchJogConfigDTO {
+  jog_steps_mm: number[];
+  jog_steps_deg: number[];
+  slow_feed_mm_min: number;
+  fast_feed_mm_min: number;
+  rotary_slow_deg_min: number;
+  rotary_fast_deg_min: number;
+}
+
+export interface OperatorHmiProfileDTO {
+  schema_version: "operator_hmi.v1";
+  machine_id: string;
+  machine_category: MachineCategory;
+  controller_dialect: "SMC604-BAS" | "SMC606-BAS" | "SMC606-IEC";
+  default_language: OperatorHmiLanguage;
+  lite_2d_default: boolean;
+  title: LocalizedLabelDTO;
+  subtitle: LocalizedLabelDTO;
+  engineer_pin_sha256: string;
+  default_air_cut_z_offset_mm: number;
+  default_air_cut_x_retract_mm: number;
+  quick_presets: HmiQuickPresetDTO[];
+  parameter_groups: HmiParameterGroupDTO[];
+  jog_config: HmiTouchJogConfigDTO;
+}
+
+export type OperatorRegisterMapFormat = "json" | "csv" | "markdown";
+export type CommissioningArtifactKind =
+  | "bas"
+  | "checklist_md"
+  | "checklist_json"
+  | "air_cut_nc"
+  | "air_cut_bas"
+  | "air_cut_pvt";
+
+export interface DualWheelMicrometerCalibrationResponseDTO {
+  wheel1_nominal_diameter_mm: number;
+  wheel2_nominal_diameter_mm: number;
+  wheel1_measured_diameter_mm: number;
+  wheel2_measured_diameter_mm: number;
+  wheel1_radial_dress_mm: number;
+  wheel2_radial_dress_mm: number;
+  wheel1_effective_radius_mm: number;
+  wheel2_effective_radius_mm: number;
+  wheel2_width_mm: number;
+  spacer_width_mm: number;
+  wheel1_bevel_angle_deg: number;
+  min_measured_collet_clearance_mm: number;
+  collet_clearance_pass: boolean;
+}
+
+export interface CommissioningPackSummaryDTO {
+  machine_id: string;
+  controller_family: "SMC604-BAS" | "SMC606-BAS";
+  program_name: string;
+  review_only: 1;
+  allow_live_hardware: false;
+  hardware_connected: false;
+  tested_sensor_pins: string[];
+  tested_axes: string[];
+  static_audit_pass: boolean;
+  sdk_export_count: number;
+  basic_sha256: string;
+  sil_qualification_status: "SIL_SIMULATED_PASS" | "SIL_SIMULATED_FAIL";
+  sensor_idle_and_tap_pass: boolean;
+  stuck_and_inverted_polarity_detected: boolean;
+  axis_jog_and_return_pass: boolean;
+  max_return_position_residual: number;
+}
+
+export interface AirCutSummaryDTO {
+  machine_id: string;
+  program_name: string;
+  review_only: 1;
+  allow_live_hardware: false;
+  air_cut_z_offset_mm: number;
+  air_cut_x_retract_mm: number;
+  force_spindle_off: boolean;
+  soft_limits_pass: boolean;
+  critical_collision_count: number;
+  workpiece_contact_count: number;
+  collet_collision_count: number;
+  setter_collision_count: number;
+  min_clearance_mm: number;
+  total_frames: number;
+  has_basic_package: boolean;
+  has_pvt_package: boolean;
+}
+
+export interface GenerateCommissioningResponseDTO {
+  machine_id: string;
+  review_only: 1;
+  allow_live_hardware: false;
+  commissioning_pack: CommissioningPackSummaryDTO;
+  air_cut_summary: AirCutSummaryDTO | null;
 }
