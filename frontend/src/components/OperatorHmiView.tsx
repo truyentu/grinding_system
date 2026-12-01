@@ -147,6 +147,7 @@ export const OperatorHmiView: React.FC<OperatorHmiViewProps> = ({
   const [selectedPresetId, setSelectedPresetId] = useState<string | null>(null);
   const [selectedToolRecipeId, setSelectedToolRecipeId] = useState<string | null>(null);
   const [hmiValues, setHmiValues] = useState<Record<string, HmiScalarValue>>({});
+  const [camRecipeDirty, setCamRecipeDirty] = useState<boolean>(true);
 
   // PIN Security State
   const [pinUnlocked, setPinUnlocked] = useState<boolean>(false);
@@ -200,6 +201,7 @@ export const OperatorHmiView: React.FC<OperatorHmiViewProps> = ({
         if (cancelled) return;
         setProfile(dto);
         setHmiValues(extractInitialHmiValues(dto));
+        setCamRecipeDirty(true);
         const firstVisible = dto.quick_presets.find((p) => p.visible) ?? null;
         setSelectedPresetId(firstVisible?.preset_id ?? null);
         setSelectedToolRecipeId(firstVisible?.tool_recipe_id ?? null);
@@ -287,10 +289,12 @@ export const OperatorHmiView: React.FC<OperatorHmiViewProps> = ({
     setSelectedPresetId(found.preset_id);
     setSelectedToolRecipeId(found.tool_recipe_id ?? null);
     setHmiValues((prev) => applyQuickPresetToValues(prev, found));
+    setCamRecipeDirty(true);
   };
 
   const handleFieldChange = (fieldId: string, val: HmiScalarValue) => {
     setHmiValues((prev) => ({ ...prev, [fieldId]: val }));
+    setCamRecipeDirty(true);
   };
 
   const handleSynthesizeAndRunCycle = async () => {
@@ -312,6 +316,7 @@ export const OperatorHmiView: React.FC<OperatorHmiViewProps> = ({
         });
         return;
       }
+      setCamRecipeDirty(false);
       onPlayCycle();
       setStatusNotice({
         tone: syn.verdict === "PASS" ? "ok" : "warn",
@@ -336,8 +341,11 @@ export const OperatorHmiView: React.FC<OperatorHmiViewProps> = ({
     setStatusNotice(null);
     setRunningAirCut(true);
     try {
-      // On grinders without cached CAM, synthesize first so Air-Cut transforms the exact active recipe!
-      if (manifest.machine_category === "grinder" && !hasSynthesizedCam) {
+      // Synthesize whenever no CAM is cached OR the operator modified the recipe/preset since last synthesis!
+      if (
+        manifest.machine_category === "grinder" &&
+        (!hasSynthesizedCam || camRecipeDirty)
+      ) {
         const spec = buildOperatorCamRequestForGrinder(
           manifest.machine_id,
           hmiValues,
@@ -351,6 +359,7 @@ export const OperatorHmiView: React.FC<OperatorHmiViewProps> = ({
               : "Failed to synthesize base cycle prior to Air-Cut transform.",
           );
         }
+        setCamRecipeDirty(false);
       }
 
       const offsets = resolveRecommendedAirCutOffsets(

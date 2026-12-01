@@ -146,15 +146,15 @@ def _build_mr_ae20_dualwheel_profile() -> OperatorHmiProfile:
     # 9 standard ER32 collet diameters matching MEIRI MR-AE20 U2/U4: Ø4, 6, 8, 10, 12, 14, 16, 18, 20 mm
     er32_diams = (4, 6, 8, 10, 12, 14, 16, 18, 20)
     recipe_map = {
-        4: "04mm_2flute_micro",
-        6: "06mm_3flute_alu",
-        8: "08mm_4flute_general",
+        4: "6mm_2flute",
+        6: "6mm_2flute",
+        8: "10mm_4flute_standard",
         10: "10mm_4flute_standard",
-        12: "12mm_4flute_unequal",
-        14: "12mm_4flute_unequal",
-        16: "16mm_4flute_heavy",
-        18: "16mm_4flute_heavy",
-        20: "20mm_4flute_rougher",
+        12: "12mm_4flute_long",
+        14: "12mm_4flute_long",
+        16: "12mm_4flute_long",
+        18: "12mm_4flute_long",
+        20: "12mm_4flute_long",
     }
     presets: List[HmiQuickPreset] = []
     for d_mm in er32_diams:
@@ -251,7 +251,7 @@ def _build_mr_ae20_dualwheel_profile() -> OperatorHmiProfile:
                     _f_num("wheel2_measured_width_mm", "Bề rộng thực vành Đá #2", "Wheel #2 Measured Rim Width", 10.0, 4.0, 20.0, 0.05, "mm", addr=426, pin=True),
                     _f_num("spacer_measured_width_mm", "Chiều dày thực vòng đệm Spacer", "Measured Spacer Gap Width", 4.5, 2.0, 15.0, 0.05, "mm", addr=428, pin=True),
                     _f_num("wheel1_bevel_angle_deg", "Góc côn Đá #1", "Wheel #1 Bevel Angle", 44.53, 20.0, 70.0, 0.1, "deg", addr=430, pin=True),
-                    _f_num("stickout_offset_mm", "Bù chiều dài gá dao ΔX", "Mounting Stickout Offset ΔX", 0.0, -2.5, 2.5, 0.05, "mm", addr=432, pin=True),
+                    _f_num("stickout_offset_mm", "Bù chiều dài gá dao ΔX", "Mounting Stickout Offset ΔX", 0.0, -1.5, 1.5, 0.05, "mm", addr=432, pin=True),
                 ],
             ),
         ],
@@ -272,6 +272,11 @@ def _build_mr_ae20_4axis_profile() -> OperatorHmiProfile:
             preset_id=f"ae20_4ax_d{d:02d}",
             label=_lbl(f"Dao Mặt Đầu Ø{d} mm", f"Ø{d} mm End-Face Mill"),
             badge=f"Ø{d}",
+            tool_recipe_id=(
+                "6mm_2flute"
+                if d <= 6
+                else ("10mm_4flute_standard" if d <= 10 else "12mm_4flute_long")
+            ),
             parameter_overrides={"diameter_mm": float(d)},
         )
         for d in (4, 6, 8, 10, 12, 16, 20)
@@ -297,11 +302,10 @@ def _build_mr_ae20_4axis_profile() -> OperatorHmiProfile:
                         "cycle_mode",
                         "Chế độ chu trình",
                         "Cycle Mode",
-                        "complete_regrind",
+                        "endface",
                         [
-                            ("endface", "Mài Mặt Đầu Tiêu Chuẩn", "Standard End-Face Relief"),
+                            ("endface", "Mài Mặt Đầu Tiêu Chuẩn (12V9)", "Standard End-Face Relief (12V9)"),
                             ("helical_od_gash", "Mài Lưng Xoắn OD + Gash", "Helical OD + End Gash"),
-                            ("complete_regrind", "Đại Tu Hoàn Chỉnh", "Complete Regrind Cycle"),
                         ],
                         addr=402,
                     ),
@@ -332,30 +336,35 @@ def _build_custom_5axis_grinder_profile() -> OperatorHmiProfile:
             preset_id="g5_ball_d06",
             label=_lbl("Dao Cầu Ø6 (R3.0)", "Ø6 Ball-Nose (R3.0)"),
             badge="R3.0",
+            tool_recipe_id="6mm_2flute",
             parameter_overrides={"diameter_mm": 6.0, "cycle_mode": "ball_nose"},
         ),
         HmiQuickPreset(
             preset_id="g5_cr_d08",
             label=_lbl("Dao Bo Góc Ø8 R1.0", "Ø8 Corner-Radius R1.0"),
             badge="R1.0",
+            tool_recipe_id="10mm_4flute_standard",
             parameter_overrides={"diameter_mm": 8.0, "cycle_mode": "corner_radius", "corner_radius_mm": 1.0},
         ),
         HmiQuickPreset(
             preset_id="g5_cr_d10",
             label=_lbl("Dao Bo Góc Ø10 R1.5", "Ø10 Corner-Radius R1.5"),
             badge="R1.5",
+            tool_recipe_id="10mm_4flute_standard",
             parameter_overrides={"diameter_mm": 10.0, "cycle_mode": "corner_radius", "corner_radius_mm": 1.5},
         ),
         HmiQuickPreset(
             preset_id="g5_flute_d10",
             label=_lbl("Tạo Rãnh Từ Phôi Đặc Ø10", "Ø10 Fluting from Solid"),
             badge="FLUTE",
+            tool_recipe_id="10mm_4flute_standard",
             parameter_overrides={"diameter_mm": 10.0, "cycle_mode": "fluting_from_solid"},
         ),
         HmiQuickPreset(
             preset_id="g5_full_d12",
             label=_lbl("Chế Tạo Trọn Bộ 2 Đá Ø12", "Ø12 Complete 2-Wheel Tool"),
             badge="T1→T2",
+            tool_recipe_id="12mm_4flute_long",
             parameter_overrides={"diameter_mm": 12.0, "cycle_mode": "complete_tool_multiwheel"},
         ),
     ]

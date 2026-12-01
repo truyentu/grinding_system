@@ -699,3 +699,162 @@ def test_m18_fastapi_operator_hmi_register_map_and_commissioning_endpoints() -> 
     # Frozen machine manifests must remain 100% byte-identical
     assert hashlib.sha256(ae20_4axis_path.read_bytes()).hexdigest() == sha_4axis_before
     assert hashlib.sha256(ae20_dw_path.read_bytes()).hexdigest() == sha_dw_before
+
+
+def test_m18_hardening_dim_declarations_gcode_g91_session_sync_and_all_seven_machines_aircut() -> None:
+    import re
+
+    # 1. Every scalar/array variable assigned in commissioning .bas (including AbortRc) must be declared in Dim
+    manifest_dw = _load_manifest("mr_ae20_dualwheel_grinder")
+    cpack = generate_smc600_commissioning_pack(
+        manifest_dw,
+        machine_dir=MACHINES_DIR / "mr_ae20_dualwheel_grinder",
+        allow_live_hardware=False,
+    )
+    dim_vars: set[str] = set()
+    for ln in cpack.basic_source.splitlines():
+        s = ln.strip()
+        if s.lower().startswith("dim "):
+            for tok in s[4:].split(","):
+                name = tok.split("(")[0].strip()
+                if name:
+                    dim_vars.add(name.lower())
+    assigned_vars: set[str] = set()
+    for ln in cpack.basic_source.splitlines():
+        s = ln.strip()
+        if not s or s.startswith("'") or s.endswith(":"):
+            continue
+        m_assign = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^)]*\))?\s*=", s)
+        if m_assign:
+            lhs = m_assign.group(1).lower()
+            if lhs not in ("modbus_reg", "modbus_ieee", "modbus_long", "modbus_bit"):
+                assigned_vars.add(lhs)
+    undeclared = assigned_vars - dim_vars
+    assert not undeclared, f"Undeclared BASIC variables in commissioning .bas: {sorted(undeclared)}"
+
+    # 2. _transform_gcode_for_air_cut must preserve decimal points (never bare 'X20') and must NOT shift G91 moves
+    from machine_sim.hmi.air_cut import _transform_gcode_for_air_cut
+
+    sample_nc = "\n".join(
+        [
+            "G90 G54 G0 X40.0 Y0.0 Z10.0",
+            "G91 G1 X2.0 Z-1.0 F200",
+            "G90 G1 X35.0 Z5.0 M3",
+            "G53 G0 X0.0 Y0.0 Z80.0",
+        ]
+    )
+    air_nc = _transform_gcode_for_air_cut(
+        sample_nc,
+        dx_shift_mm=-20.0,
+        dz_shift_mm=15.0,
+        force_spindle_off=True,
+    )
+    nc_lines = [ln.split("(")[0].strip() for ln in air_nc.splitlines() if ln.strip() and not ln.strip().startswith("(")]
+    # Line with X40.0 - 20.0 -> must be X20.0 (with decimal point), Z10.0 + 15.0 -> Z25.0
+    assert any("X20.0" in ln and "Z25.0" in ln for ln in nc_lines), nc_lines
+    # G91 incremental line must keep X2.0 and Z-1.0 unshifted!
+    assert any("G91" in ln and "X2.0" in ln and "Z-1.0" in ln for ln in nc_lines), nc_lines
+
+    # 3. Profile presets must reference existing workspace tool_recipe_ids & stickout_offset_mm bounds must match API
+    ws_recipe_ids = {r.recipe_id for r in load_workspace_tool_recipes()}
+    for mid in ALL_SEVEN_MACHINE_IDS:
+        prof = build_default_operator_hmi_profile(_load_manifest(mid))
+        for preset in prof.quick_presets:
+            if preset.tool_recipe_id is not None:
+                assert preset.tool_recipe_id in ws_recipe_ids, (
+                    f"{mid} preset {preset.preset_id} references non-existent tool_recipe_id '{preset.tool_recipe_id}'"
+                )
+
+    dw_prof = build_default_operator_hmi_profile(manifest_dw)
+    stickout_fld = next(
+        fld
+        for grp in dw_prof.parameter_groups
+        for fld in grp.fields
+        if fld.field_id == "stickout_offset_mm"
+    )
+    assert stickout_fld.min_value is not None and stickout_fld.min_value >= -1.5
+    assert stickout_fld.max_value is not None and stickout_fld.max_value <= 1.5
+
+    # 4. FastAPI: sync_air_cut_to_session=True must genuinely replace session frames with AIR-CUT (spindle_on=False),
+    #    AND all 4 non-grinder machines must compile Safe Air-Cut Dry-Run cleanly (HTTP 200) + enforce soft limits!
+    client = TestClient(create_app())
+
+    r_syn_dw = client.post(
+        "/api/machines/mr_ae20_dualwheel_grinder/cam/synthesize-mr-ae20-dualwheel",
+        json={
+            "tool_recipe_id": "10mm_4flute_standard",
+            "cycle_mode": "endface_only",
+            "stickout_offset_mm": float(stickout_fld.max_value),
+            "rough_passes": 0,
+            "finish_passes": 1,
+            "spark_out_passes": 0,
+            "sync_to_session": True,
+            "include_smc600_package": False,
+        },
+    )
+    assert r_syn_dw.status_code == 200, r_syn_dw.text
+
+    r_air_dw = client.post(
+        "/api/machines/mr_ae20_dualwheel_grinder/commissioning/generate",
+        json={
+            "air_cut_enabled": True,
+            "air_cut_z_offset_mm": 15.0,
+            "air_cut_x_retract_mm": 20.0,
+            "force_spindle_off": True,
+            "sync_air_cut_to_session": True,
+        },
+    )
+    assert r_air_dw.status_code == 200, r_air_dw.text
+
+    with client.websocket_connect("/ws/sim") as ws:
+        ws.send_json({"cmd": "select_machine", "machine_id": "mr_ae20_dualwheel_grinder"})
+        init_frame = ws.receive_json()
+        assert init_frame["total_frames"] > 5
+        # Step into middle of program and verify AIR-CUT label & spindle_on == False!
+        mid_idx = init_frame["total_frames"] // 2
+        ws.send_json({"cmd": "step_frame", "frame_index": mid_idx})
+        mid_frame = ws.receive_json()
+        while mid_frame.get("type") != "sim_state" or mid_frame.get("frame_index") != mid_idx:
+            mid_frame = ws.receive_json()
+        assert str(mid_frame["label"]).startswith("AIR-CUT:"), mid_frame["label"]
+        assert mid_frame["spindle_on"] is False
+
+    # Non-grinder Air-Cut across all 4 non-grinder machines + soft-limit guard
+    for mid, dz, dx in (
+        ("electric_servo_pressbrake_7axis", 25.0, 0.0),
+        ("laser_tube", 20.0, 0.0),
+        ("welder_3p2r", 30.0, 0.0),
+        ("painter_3p2r", 40.0, 0.0),
+    ):
+        r_ng = client.post(
+            f"/api/machines/{mid}/commissioning/generate",
+            json={
+                "air_cut_enabled": True,
+                "air_cut_z_offset_mm": dz,
+                "air_cut_x_retract_mm": dx,
+                "force_spindle_off": True,
+                "sync_air_cut_to_session": True,
+            },
+        )
+        assert r_ng.status_code == 200, f"{mid} failed Air-Cut: {r_ng.text}"
+        ng_body = r_ng.json()
+        assert ng_body["air_cut_summary"] is not None
+        assert ng_body["air_cut_summary"]["soft_limits_pass"] is True
+        assert ng_body["air_cut_summary"]["critical_collision_count"] == 0
+        assert ng_body["air_cut_summary"]["workpiece_contact_count"] == 0
+
+        r_ng_bas = client.get(f"/api/machines/{mid}/commissioning/latest/air_cut_bas")
+        assert r_ng_bas.status_code == 200
+        assert "ReviewOnly=1" in r_ng_bas.text
+
+    # Excessive Z offset on laser_tube (Z max=140, work Z reaches 48 -> +100 = 148 > 140) must reject with 400
+    r_lt_over = client.post(
+        "/api/machines/laser_tube/commissioning/generate",
+        json={
+            "air_cut_enabled": True,
+            "air_cut_z_offset_mm": 100.0,
+            "air_cut_x_retract_mm": 0.0,
+        },
+    )
+    assert r_lt_over.status_code == 400
+

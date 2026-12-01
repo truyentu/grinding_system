@@ -10,6 +10,7 @@
 
 import type {
   CommissioningArtifactKind,
+  GenerateCommissioningResponseDTO,
   GrinderCamSynthesizeRequestDTO,
   HmiModbusRegisterType,
   HmiParameterFieldDTO,
@@ -448,14 +449,41 @@ export function buildOperatorCamRequestForGrinder(
 
   if (machineId === "custom_5axis_xyzbc_grinder") {
     const mode5 = String(values.cycle_mode ?? "ball_nose");
+    const safeHelix5 = Number.isFinite(helix) ? helix : 35;
+    const flutes5 = diam <= 6.5 ? [0, 120, 240] : [0, 90, 180, 270];
+    const wheel5Ball =
+      diam <= 6.5
+        ? "11V9_Cup_Diamond_100x8_D220"
+        : diam >= 18.0
+          ? "1A1_Diamond_125x15_D150"
+          : "12V9_Dish_Diamond_125x10_D150";
+    const customTool5 = {
+      recipe_id: `hmi_5ax_d${Math.round(diam * 10)}`,
+      name: `HMI 5-Axis Ø${diam}mm`,
+      diameter_mm: diam,
+      num_flutes: flutes5.length,
+      flute_c_angles_deg: flutes5,
+      helix_angle_deg: safeHelix5,
+      stickout_mm: Math.max(28, Math.round((20 + 2.0 * diam) * 100) / 100),
+      flute_length_mm: Math.min(22, Math.max(9, 1.45 * diam)),
+      overall_length_mm: Math.max(55, 42 + 2.5 * diam),
+      shank_diameter_mm: diam,
+      primary_clearance_deg: 9.0,
+      secondary_clearance_deg: 20.0,
+      primary_land_width_mm:
+        Math.round(Math.max(0.42, Math.min(1.15, 0.085 * diam)) * 1000) / 1000,
+    };
     if (mode5 === "fluting_from_solid" || mode5 === "complete_tool_multiwheel") {
       return {
         endpointKind: "fluting_5axis",
         request: {
           tool_recipe_id: selectedToolRecipeId ?? "10mm_4flute_standard",
+          tool_recipe: customTool5,
           cycle_mode: mode5,
-          helix_angle_deg: Number.isFinite(helix) ? helix : 35,
+          helix_angle_deg: safeHelix5,
           target_radial_rake_deg: Number(values.target_radial_rake_deg ?? 10.0),
+          wheel_recipe_id: "1A1_Diamond_125x15_D150",
+          relief_wheel_recipe_id: "12V9_Dish_Diamond_125x10_D150",
           wheel_wear_mm: Number(values.wheel_wear_mm ?? 0.0),
           relief_wheel_wear_mm: Number(values.relief_wheel_wear_mm ?? 0.0),
           rough_passes: roughPasses,
@@ -471,13 +499,15 @@ export function buildOperatorCamRequestForGrinder(
       endpointKind: "ballnose_5axis",
       request: {
         tool_recipe_id: selectedToolRecipeId ?? "10mm_4flute_standard",
+        tool_recipe: customTool5,
         cycle_mode: mode5 === "corner_radius" ? "corner_radius" : "ball_nose",
         corner_radius_mm:
           mode5 === "corner_radius"
             ? Number(values.corner_radius_mm ?? 1.5)
             : null,
         include_ball_gash: Boolean(values.include_ball_gash ?? true),
-        helix_angle_deg: Number.isFinite(helix) ? helix : 35,
+        helix_angle_deg: safeHelix5,
+        wheel_recipe_id: wheel5Ball,
         wheel_wear_mm: Number(values.wheel_wear_mm ?? 0.0),
         rough_passes: roughPasses,
         finish_passes: finishPasses,
@@ -490,12 +520,43 @@ export function buildOperatorCamRequestForGrinder(
   }
 
   // mr_ae20_4axis_grinder / generic 4-axis grinder
-  const mode4 = String(values.cycle_mode ?? "complete_regrind");
+  const mode4 = String(values.cycle_mode ?? "endface");
+  const prim4 = Number(
+    values.primary_clearance_deg ?? (diam <= 5.5 ? 10.0 : 8.5),
+  );
+  const sec4 = Number(
+    values.secondary_clearance_deg ?? (diam <= 5.5 ? 22.0 : 20.0),
+  );
+  const wheel4 =
+    diam <= 5.5
+      ? "11V9_Cup_Diamond_100x8_D220"
+      : diam >= 18.0
+        ? "1A1_Diamond_125x15_D150"
+        : "12V9_Dish_Diamond_125x10_D150";
+  const flutes4 = diam <= 5.5 ? [0, 120, 240] : [0, 90, 180, 270];
+  const customTool4 = {
+    recipe_id: `hmi_4ax_d${Math.round(diam * 10)}`,
+    name: `HMI 4-Axis Ø${diam}mm`,
+    diameter_mm: diam,
+    num_flutes: flutes4.length,
+    flute_c_angles_deg: flutes4,
+    helix_angle_deg: diam <= 5.5 ? 25.0 : 35.0,
+    stickout_mm: Math.max(28.5, Math.round((22 + 1.4 * diam) * 100) / 100),
+    flute_length_mm: Math.min(22, Math.max(10, 1.5 * diam)),
+    overall_length_mm: Math.max(55, 40 + 2.8 * diam),
+    shank_diameter_mm: diam,
+    primary_clearance_deg: prim4,
+    secondary_clearance_deg: sec4,
+    primary_land_width_mm:
+      Math.round(Math.max(0.4, Math.min(1.2, 0.095 * diam)) * 1000) / 1000,
+  };
   if (mode4 === "endface") {
     return {
       endpointKind: "endface_4axis",
       request: {
         tool_recipe_id: selectedToolRecipeId ?? "10mm_4flute_standard",
+        tool_recipe: customTool4,
+        wheel_recipe_id: wheel4,
         wheel_wear_mm: Number(values.wheel_wear_mm ?? 0.0),
         rough_stock_mm: roughStock,
         rough_passes: roughPasses,
@@ -512,7 +573,9 @@ export function buildOperatorCamRequestForGrinder(
     endpointKind: "helical_4axis",
     request: {
       tool_recipe_id: selectedToolRecipeId ?? "10mm_4flute_standard",
-      cycle_mode: mode4 === "helical_od_gash" ? "helical_od_gash" : "complete_regrind",
+      tool_recipe: customTool4,
+      wheel_recipe_id: wheel4,
+      cycle_mode: "helical_od_gash",
       wheel_wear_mm: Number(values.wheel_wear_mm ?? 0.0),
       rough_stock_mm: roughStock,
       rough_passes: roughPasses,
@@ -524,6 +587,33 @@ export function buildOperatorCamRequestForGrinder(
       allow_live_hardware: false,
     },
   };
+}
+
+export function parseAirCutOffsetOrFallback(
+  rawInput: string,
+  fallbackMm: number,
+): number {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return fallbackMm;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? parsed : fallbackMm;
+}
+
+export function listCommissioningDownloadArtifacts(
+  resp: GenerateCommissioningResponseDTO,
+): CommissioningArtifactKind[] {
+  const out: CommissioningArtifactKind[] = [
+    "bas",
+    "checklist_md",
+    "checklist_json",
+  ];
+  if (resp.air_cut_summary) {
+    out.push("air_cut_nc", "air_cut_bas");
+    if (resp.air_cut_summary.has_pvt_package) {
+      out.push("air_cut_pvt");
+    }
+  }
+  return out;
 }
 
 export function resolveRecommendedAirCutOffsets(

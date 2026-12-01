@@ -8,6 +8,7 @@ from machine_sim.hmi.air_cut import (
     AirCutDryRunPackage,
     SoftLimitViolationError,
     compile_air_cut_dry_run,
+    compile_non_grinder_air_cut_dry_run,
     extract_axis_soft_limits,
     validate_pose_within_soft_limits,
 )
@@ -101,6 +102,7 @@ __all__ = [
     "build_default_operator_hmi_profile",
     "build_mr_ae20_cam_params_from_hmi_values",
     "compile_air_cut_dry_run",
+    "compile_non_grinder_air_cut_dry_run",
     "evaluate_hmi_dualwheel_micrometer_calibration",
     "export_operator_hmi_register_map",
     "extract_axis_soft_limits",

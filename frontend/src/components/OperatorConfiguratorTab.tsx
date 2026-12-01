@@ -12,6 +12,7 @@ import {
   buildOperatorRegisterMapUrl,
   formatMcgs1Based,
   formatWeintek1Based,
+  parseAirCutOffsetOrFallback,
   resolveLocalizedLabel,
   validateOperatorHmiDraft,
 } from "../utils/operatorHmiHelpers.ts";
@@ -418,8 +419,14 @@ export const OperatorConfiguratorTab: React.FC<OperatorConfiguratorTabProps> = (
               rotaryJogDeg: parseFloat(rotJogInput) || 5.0,
               polarity,
               includeAirCut,
-              airCutZMm: parseFloat(airZInput) || 0.0,
-              airCutXMm: parseFloat(airXInput) || 20.0,
+              airCutZMm: parseAirCutOffsetOrFallback(
+                airZInput,
+                profile.default_air_cut_z_offset_mm,
+              ),
+              airCutXMm: parseAirCutOffsetOrFallback(
+                airXInput,
+                profile.default_air_cut_x_retract_mm,
+              ),
             })
           }
           style={{
@@ -540,6 +547,23 @@ export const OperatorConfiguratorTab: React.FC<OperatorConfiguratorTabProps> = (
                   >
                     Air-Cut .bas
                   </a>
+                  {commissioningResult.air_cut_summary.has_pvt_package && (
+                    <a
+                      href={buildCommissioningArtifactUrl(machineId, "air_cut_pvt")}
+                      download
+                      style={{
+                        padding: "6px 10px",
+                        borderRadius: 6,
+                        background: "#0f172a",
+                        border: "1px solid #38bdf8",
+                        color: "#e0f2fe",
+                        textDecoration: "none",
+                        fontWeight: 700,
+                      }}
+                    >
+                      Air-Cut .pvt.json
+                    </a>
+                  )}
                 </>
               )}
             </div>
@@ -596,8 +620,9 @@ export const OperatorConfiguratorTab: React.FC<OperatorConfiguratorTabProps> = (
           <div
             style={{
               display: "grid",
-              gridTemplateColumns: "1fr 1fr 90px auto",
+              gridTemplateColumns: "repeat(auto-fit, minmax(135px, 1fr))",
               gap: 6,
+              minWidth: 0,
             }}
           >
             <input
@@ -612,6 +637,7 @@ export const OperatorConfiguratorTab: React.FC<OperatorConfiguratorTabProps> = (
                 background: "#090f1d",
                 color: "#f8fafc",
                 fontSize: 12,
+                minWidth: 0,
               }}
             />
             <input
@@ -626,6 +652,7 @@ export const OperatorConfiguratorTab: React.FC<OperatorConfiguratorTabProps> = (
                 background: "#090f1d",
                 color: "#f8fafc",
                 fontSize: 12,
+                minWidth: 0,
               }}
             />
             <input
@@ -640,6 +667,7 @@ export const OperatorConfiguratorTab: React.FC<OperatorConfiguratorTabProps> = (
                 background: "#090f1d",
                 color: "#f8fafc",
                 fontSize: 12,
+                minWidth: 0,
               }}
             />
             <button
@@ -687,10 +715,11 @@ export const OperatorConfiguratorTab: React.FC<OperatorConfiguratorTabProps> = (
                     background: "#090f1d",
                     border: "1px solid #1e293b",
                     display: "grid",
-                    gridTemplateColumns: "repeat(auto-fit, minmax(125px, 1fr))",
+                    gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))",
                     gap: 6,
                     alignItems: "center",
                     fontSize: 11.5,
+                    minWidth: 0,
                   }}
                 >
                   <div>
@@ -765,7 +794,15 @@ export const OperatorConfiguratorTab: React.FC<OperatorConfiguratorTabProps> = (
                   )}
 
                   {mb && (
-                    <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        gap: 4,
+                        alignItems: "center",
+                        minWidth: 0,
+                      }}
+                    >
                       <select
                         value={mb.register_type}
                         disabled={fld.field_type !== "boolean" && mb.register_type === "COIL"}

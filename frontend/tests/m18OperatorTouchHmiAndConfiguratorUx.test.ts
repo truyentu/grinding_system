@@ -5,7 +5,10 @@ import {
   OPERATOR_HMI_TABS,
   STUDIO_MODES,
 } from "../src/types/sim.ts";
-import type { OperatorHmiProfileDTO } from "../src/types/sim.ts";
+import type {
+  GenerateCommissioningResponseDTO,
+  OperatorHmiProfileDTO,
+} from "../src/types/sim.ts";
 import { parseEmbedQueryParams } from "../src/utils/embedBridge.ts";
 import {
   applyQuickPresetToValues,
@@ -17,6 +20,8 @@ import {
   formatMcgs1Based,
   formatWeintek1Based,
   isFieldEditableInOperatorHmi,
+  listCommissioningDownloadArtifacts,
+  parseAirCutOffsetOrFallback,
   parseOperatorLaunchParams,
   resolveLocalizedLabel,
   resolveOperatorLayoutMode,
@@ -400,4 +405,124 @@ test("M18 preset application, panme wear preview, CAM synthesis mapping, Air-Cut
     buildCommissioningArtifactUrl("mr_ae20_dualwheel_grinder", "bas"),
     "/api/machines/mr_ae20_dualwheel_grinder/commissioning/latest/bas",
   );
+});
+
+test("M18 4-axis & 5-axis grinder diameter/wheel CAM dispatch, zero-safe Air-Cut offset parser & React SSR DOM tree", () => {
+  // 1. 4-axis grinder must propagate custom diameter_mm + calibrated wheel_recipe_id (never hardcode Ø10 or null wheel!)
+  const dispatch4AxSmall = buildOperatorCamRequestForGrinder(
+    "mr_ae20_4axis_grinder",
+    {
+      diameter_mm: 4.0,
+      cycle_mode: "endface",
+      primary_clearance_deg: 10.0,
+      secondary_clearance_deg: 22.0,
+      wheel_wear_mm: 0.25,
+    },
+    "6mm_2flute",
+  );
+  assert.equal(dispatch4AxSmall.endpointKind, "endface_4axis");
+  assert.equal(dispatch4AxSmall.request.tool_recipe?.diameter_mm, 4.0);
+  assert.equal(
+    dispatch4AxSmall.request.wheel_recipe_id,
+    "11V9_Cup_Diamond_100x8_D220",
+  );
+
+  const dispatch4AxStd = buildOperatorCamRequestForGrinder(
+    "mr_ae20_4axis_grinder",
+    {
+      diameter_mm: 12.0,
+      cycle_mode: "helical_od_gash",
+      primary_clearance_deg: 8.5,
+      secondary_clearance_deg: 20.0,
+    },
+    "12mm_4flute_long",
+  );
+  assert.equal(dispatch4AxStd.endpointKind, "helical_4axis");
+  assert.equal(dispatch4AxStd.request.tool_recipe?.diameter_mm, 12.0);
+  assert.equal(
+    dispatch4AxStd.request.wheel_recipe_id,
+    "12V9_Dish_Diamond_125x10_D150",
+  );
+
+  // 2. 5-axis grinder must propagate Ø6 Ball-Nose & Ø8 Corner-Radius tool_recipe diameters accurately
+  const dispatch5AxBall6 = buildOperatorCamRequestForGrinder(
+    "custom_5axis_xyzbc_grinder",
+    {
+      diameter_mm: 6.0,
+      cycle_mode: "ball_nose",
+      helix_angle_deg: 30.0,
+    },
+    "6mm_2flute",
+  );
+  assert.equal(dispatch5AxBall6.endpointKind, "ballnose_5axis");
+  assert.equal(dispatch5AxBall6.request.tool_recipe?.diameter_mm, 6.0);
+
+  const dispatch5AxMulti12 = buildOperatorCamRequestForGrinder(
+    "custom_5axis_xyzbc_grinder",
+    {
+      diameter_mm: 12.0,
+      cycle_mode: "complete_tool_multiwheel",
+      helix_angle_deg: 35.0,
+    },
+    "12mm_4flute_long",
+  );
+  assert.equal(dispatch5AxMulti12.endpointKind, "fluting_5axis");
+  assert.equal(dispatch5AxMulti12.request.tool_recipe?.diameter_mm, 12.0);
+
+  // 3. Zero-preserving Air-Cut offset parser (0 must NEVER coerce to 20.0!)
+  assert.equal(parseAirCutOffsetOrFallback("0", 20.0), 0.0);
+  assert.equal(parseAirCutOffsetOrFallback("0.0", 20.0), 0.0);
+  assert.equal(parseAirCutOffsetOrFallback("15.5", 20.0), 15.5);
+  assert.equal(parseAirCutOffsetOrFallback("", 20.0), 20.0);
+
+  // 4. Commissioning download artifact resolver must include air_cut_pvt when has_pvt_package=true
+  const sampleCommResp: GenerateCommissioningResponseDTO = {
+    machine_id: "mr_ae20_dualwheel_grinder",
+    review_only: 1,
+    allow_live_hardware: false,
+    commissioning_pack: {
+      machine_id: "mr_ae20_dualwheel_grinder",
+      controller_family: "SMC604-BAS",
+      program_name: "mr_ae20_dualwheel_grinder_commissioning_selftest",
+      review_only: 1,
+      allow_live_hardware: false,
+      hardware_connected: false,
+      tested_sensor_pins: ["IN20", "IN21"],
+      tested_axes: ["X", "Y", "Z", "C"],
+      static_audit_pass: true,
+      sdk_export_count: 1014,
+      basic_sha256: "abc",
+      sil_qualification_status: "SIL_SIMULATED_PASS",
+      sensor_idle_and_tap_pass: true,
+      stuck_and_inverted_polarity_detected: true,
+      axis_jog_and_return_pass: true,
+      max_return_position_residual: 0,
+    },
+    air_cut_summary: {
+      machine_id: "mr_ae20_dualwheel_grinder",
+      program_name: "ae20_aircut",
+      review_only: 1,
+      allow_live_hardware: false,
+      air_cut_z_offset_mm: 0,
+      air_cut_x_retract_mm: 55,
+      force_spindle_off: true,
+      soft_limits_pass: true,
+      critical_collision_count: 0,
+      workpiece_contact_count: 0,
+      collet_collision_count: 0,
+      setter_collision_count: 0,
+      min_clearance_mm: 18.5,
+      total_frames: 40,
+      has_basic_package: false,
+      has_pvt_package: true,
+    },
+  };
+  assert.deepEqual(listCommissioningDownloadArtifacts(sampleCommResp), [
+    "bas",
+    "checklist_md",
+    "checklist_json",
+    "air_cut_nc",
+    "air_cut_bas",
+    "air_cut_pvt",
+  ]);
 });

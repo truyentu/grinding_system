@@ -15,11 +15,12 @@ import hashlib
 import math
 from pathlib import Path
 import re
-from typing import Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Union
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from machine_sim.cam.endface_synthesizer import (
+    ControllerFamily,
     Smc606MotionPlan,
     Smc606MotionSegment,
     compute_helical_t_profile_timing,
@@ -28,7 +29,9 @@ from machine_sim.cam.endface_synthesizer import (
 from machine_sim.cam.smc600_basic_post import (
     LatchFamily,
     Smc600CompiledPackage,
+    _fmt_bas_num,
     compile_smc600_basic_package,
+    verify_smc600_basic_source,
 )
 from machine_sim.cam.smc600_pvt_post import (
     Smc600PvtCompiledPackage,
@@ -106,10 +109,12 @@ class AirCutDryRunPackage(BaseModel):
     setter_collision_count: int
     min_clearance_mm: float
     air_cut_gcode: str
-    air_cut_plan: Smc606MotionPlan
+    air_cut_plan: Optional[Smc606MotionPlan] = None
     frames: List[FrameRecord] = Field(default_factory=list, exclude=True, repr=False)
+    pressbrake_frames: List[Any] = Field(default_factory=list, exclude=True, repr=False)
     basic_package: Optional[Smc600CompiledPackage] = None
     pvt_package: Optional[Smc600PvtCompiledPackage] = None
+    standalone_basic_source: Optional[str] = None
 
     def to_summary_dict(self) -> Dict[str, object]:
         return {
@@ -126,8 +131,10 @@ class AirCutDryRunPackage(BaseModel):
             "collet_collision_count": self.collet_collision_count,
             "setter_collision_count": self.setter_collision_count,
             "min_clearance_mm": round(float(self.min_clearance_mm), 4),
-            "total_frames": len(self.frames),
-            "has_basic_package": self.basic_package is not None,
+            "total_frames": len(self.frames) if self.frames else len(self.pressbrake_frames),
+            "has_basic_package": (
+                self.basic_package is not None or bool(self.standalone_basic_source)
+            ),
             "has_pvt_package": self.pvt_package is not None,
         }
 
@@ -168,6 +175,16 @@ def validate_pose_within_soft_limits(
         raise SoftLimitViolationError("; ".join(violations))
 
 
+def _fmt_nc_coord(val: float) -> str:
+    """Format ISO G-code coordinate always preserving an explicit decimal point (never bare integer)."""
+    if abs(val) < 1e-9:
+        val = 0.0
+    s = f"{val:.4f}".rstrip("0")
+    if s.endswith("."):
+        s += "0"
+    return s
+
+
 def _transform_gcode_for_air_cut(
     gcode_text: str,
     *,
@@ -185,7 +202,7 @@ def _transform_gcode_for_air_cut(
         header.append("M5 (SPINDLE HARD-LOCKED OFF FOR AIR-CUT)")
 
     out_lines: List[str] = list(header)
-    in_machine_g53 = False
+    is_incremental_g91 = False
     for raw_ln in gcode_text.splitlines():
         stripped = raw_ln.strip()
         if not stripped:
@@ -204,6 +221,10 @@ def _transform_gcode_for_air_cut(
             comment_part = " " + raw_ln[c_idx:].strip()
 
         upper_code = code_part.upper()
+        if re.search(r"\bG91\b", upper_code):
+            is_incremental_g91 = True
+        if re.search(r"\bG90\b", upper_code):
+            is_incremental_g91 = False
         in_machine_g53 = "G53" in upper_code or "RETURN_HOME" in comment_part.upper()
 
         # Replace probe commands G31 / G38.2 with dry-run G1 feed move
@@ -213,7 +234,7 @@ def _transform_gcode_for_air_cut(
             code_part = _SPINDLE_ON_TOKEN_RE.sub("M5", code_part)
             comment_part = f"{comment_part} (AIR-CUT M5 LOCK)".rstrip()
 
-        if not in_machine_g53:
+        if (not in_machine_g53) and (not is_incremental_g91):
             def _shift_match(m: re.Match[str]) -> str:
                 ax_ch = m.group(1).upper()
                 v = float(m.group(2))
@@ -221,7 +242,7 @@ def _transform_gcode_for_air_cut(
                     v += dx_shift_mm
                 elif ax_ch == "Z":
                     v += dz_shift_mm
-                return f"{ax_ch}{v:.4f}".rstrip("0").rstrip(".") if "." in f"{v:.4f}" else f"{ax_ch}{v:.1f}"
+                return f"{ax_ch}{_fmt_nc_coord(v)}"
 
             code_part = _AXIS_WORD_RE.sub(_shift_match, code_part)
 
@@ -537,4 +558,450 @@ def compile_air_cut_dry_run(
         frames=frames,
         basic_package=bas_pkg,
         pvt_package=pvt_pkg,
+    )
+
+
+def _emit_standalone_air_cut_basic(
+    *,
+    machine_id: str,
+    program_name: str,
+    family: ControllerFamily,
+    axis_names_4: Sequence[str],
+    pose_waypoints: Sequence[Mapping[str, float]],
+) -> str:
+    """Emit a verified `ReviewOnly=1` `SMC604/606-BAS` Air-Cut `.bas` program for non-grinder cycles."""
+    n_ax = max(1, min(4, len(axis_names_4)))
+    max_ax = n_ax - 1
+    step_deltas: List[Tuple[int, float]] = []
+    for i in range(1, len(pose_waypoints)):
+        prev_p = pose_waypoints[i - 1]
+        curr_p = pose_waypoints[i]
+        for ax_idx, ax_name in enumerate(axis_names_4[:n_ax]):
+            d = round(float(curr_p.get(ax_name, 0.0)) - float(prev_p.get(ax_name, 0.0)), 5)
+            if abs(d) > 1e-4:
+                step_deltas.append((ax_idx, d))
+    if not step_deltas:
+        step_deltas.append((0, 0.0))
+
+    n_steps = len(step_deltas)
+    lines: List[str] = [
+        f"' {family} Safe Air-Cut Dry-Run Program (M18.2, ReviewOnly=1).",
+        f"' Machine: {machine_id} | Program: {program_name} | Process/Spindle Locked OFF.",
+        "auto:",
+        "Dim ReviewOnly",
+        "ReviewOnly=1",
+        "If ReviewOnly=1 Then",
+        '    Print "REVIEW ONLY: safe air-cut dry-run execution disabled"',
+        "    End",
+        "EndIf",
+        "",
+        f"Dim StepAxis({n_steps}),StepDelta({n_steps})",
+        "Dim Axis,StepIdx,AxisDone,StopReason,NativeResult,AppResult,JobState,AbortRc,StartTick,NowTick",
+        "JobState=0",
+        "AppResult=0",
+        "NativeResult=0",
+        "AbortRc=0",
+        "modbus_reg(202)=JobState",
+        "modbus_reg(203)=AppResult",
+        "modbus_reg(204)=1",
+        "",
+    ]
+    for s_idx, (ax_i, d_val) in enumerate(step_deltas):
+        lines.append(f"StepAxis({s_idx})={ax_i}")
+        lines.append(f"StepDelta({s_idx})={_fmt_bas_num(d_val)}")
+
+    lines.extend(
+        [
+            "",
+            "JobState=1",
+            "modbus_reg(202)=JobState",
+            f"For StepIdx=0 To {n_steps - 1}",
+            "    Axis=StepAxis(StepIdx)",
+            "    If Abs(StepDelta(StepIdx))>0.0001 Then",
+            "        NativeResult=SMCSetProfileUnit(Axis,0,15.0,0.1,0.1,0)",
+            "        If NativeResult<>0 Then",
+            "            AppResult=1003",
+            "            Goto air_fail",
+            "        EndIf",
+            "        NativeResult=SMCSetDecStopTime(Axis,0.1)",
+            "        If NativeResult<>0 Then",
+            "            AppResult=1003",
+            "            Goto air_fail",
+            "        EndIf",
+            "        NativeResult=SMCPmoveUnit(Axis,StepDelta(StepIdx),0)",
+            "        If NativeResult<>0 Then",
+            "            AppResult=1003",
+            "            Goto air_fail",
+            "        EndIf",
+            "        StartTick=ticks",
+            "        AxisDone=SMCCheckDone(Axis)",
+            "        While AxisDone=0",
+            "            NowTick=ticks",
+            "            If NowTick<StartTick Or NowTick-StartTick>30000 Then",
+            "                AppResult=1005",
+            "                Goto air_fail",
+            "            EndIf",
+            "            Delay(10)",
+            "            AxisDone=SMCCheckDone(Axis)",
+            "        Wend",
+            "        NativeResult=SMCGetStopReason(Axis,StopReason)",
+            "        If NativeResult<>0 Or StopReason<>0 Then",
+            "            AppResult=1006",
+            "            Goto air_fail",
+            "        EndIf",
+            "    EndIf",
+            "Next StepIdx",
+            "JobState=2",
+            "modbus_reg(202)=JobState",
+            'Print "SAFE AIR-CUT DRY-RUN PASSED"',
+            "End",
+            "",
+            "air_fail:",
+            f"For Axis=0 To {max_ax}",
+            "    AbortRc=SMCStop(Axis,1)",
+            "Next Axis",
+            "JobState=4",
+            "modbus_reg(202)=JobState",
+            "modbus_reg(203)=AppResult",
+            "modbus_reg(207)=NativeResult",
+            "modbus_reg(210)=AbortRc",
+            "End",
+            "",
+        ]
+    )
+    bas_src = "\n".join(lines)
+    audit = verify_smc600_basic_source(bas_src, controller_family=family)
+    if not audit.audit_pass:
+        raise ValueError("Non-grinder Air-Cut BASIC audit failed: " + "; ".join(audit.all_errors))
+    return bas_src
+
+
+def compile_non_grinder_air_cut_dry_run(
+    *,
+    manifest: MachineManifest,
+    cycle_data: Optional[Mapping[str, Any]] = None,
+    pressbrake_program: Optional[Any] = None,
+    active_frames: Optional[Sequence[FrameRecord]] = None,
+    workpiece_solid: Optional[LinkSolid] = None,
+    config: Optional[AirCutDryRunConfig] = None,
+    machine_dir: Optional[Union[str, Path]] = None,
+    allow_live_hardware: bool = False,
+) -> AirCutDryRunPackage:
+    """Compile a 3D soft-limit & collision-verified Air-Cut Dry-Run package for non-grinder machines
+    (`pressbrake`, `laser_tube`, `welder_3p2r`, `painter_3p2r`, or generic `sample_cycle.json`).
+    """
+    if allow_live_hardware:
+        raise PermissionError(
+            "Air-Cut Dry-Run compiler forbids live hardware execution (allow_live_hardware=False is hard-locked)."
+        )
+
+    cfg = config or AirCutDryRunConfig()
+    dz_shift = float(cfg.air_cut_z_offset_mm)
+    dx_retract = float(cfg.air_cut_x_retract_mm)
+    axis_bounds = extract_axis_soft_limits(manifest)
+    home_pose = home_axes_for_manifest(manifest)
+    validate_pose_within_soft_limits(home_pose, axis_bounds, context_label="home_pose")
+
+    family: ControllerFamily = (
+        "SMC604-BAS" if len(manifest.axis_mapping) <= 4 else "SMC606-BAS"
+    )
+    mapped_axes = list(manifest.axis_mapping.keys())
+    air_prog_name = f"{manifest.machine_id}_aircut"
+
+    # 1. Pressbrake 7-Axis: lift Y1/Y2 (+Y world_up) by +dz_shift, zero sheet penetration, check soft limits & 3D clearance
+    if manifest.machine_category == "pressbrake":
+        from dataclasses import replace as dc_replace
+        import json as _json
+
+        from machine_sim.drivers.pressbrake_telemetry import (
+            PressbrakeProgramRequest,
+            _default_sample_program,
+        )
+        from machine_sim.plugins.pressbrake_bending import (
+            SHEET_BODY_ID,
+            PressbrakeBendingPlugin,
+            generate_8phase_cycle,
+        )
+
+        pb_req: PressbrakeProgramRequest
+        if isinstance(pressbrake_program, PressbrakeProgramRequest):
+            pb_req = pressbrake_program
+        elif machine_dir is not None and (Path(machine_dir) / "sample_program.json").is_file():
+            pb_req = PressbrakeProgramRequest.model_validate(
+                _json.loads((Path(machine_dir) / "sample_program.json").read_text(encoding="utf-8"))
+            )
+        else:
+            pb_req = _default_sample_program()
+
+        step0 = pb_req.part.bends[0]
+        pb_plugin = PressbrakeBendingPlugin()
+        pb_plugin.initialize_workpiece(
+            {
+                "thickness_mm": float(pb_req.part.thicknessMm),
+                "bend_length_mm": float(step0.bendLengthMm),
+                "front_flange_mm": max(120.0, float(step0.backgaugeXMm) * 2.0),
+                "rear_flange_mm": float(step0.backgaugeXMm),
+                "v_opening_mm": float(pb_req.die.vOpeningMm),
+            }
+        )
+        base_pb_frames = generate_8phase_cycle(
+            part=pb_req.part,
+            punch=pb_req.punch,
+            die=pb_req.die,
+            drive=pb_req.drive,
+            calibration=pb_req.calibration,
+        )
+        solver = KinematicTreeSolver(manifest)
+        col_engine = CollisionEngine(manifest, base_dir=machine_dir)
+        sheet_solid = pb_plugin.get_link_solid()
+        if sheet_solid is not None:
+            col_engine.set_dynamic_solid(SHEET_BODY_ID, sheet_solid, mount_name="workpiece")
+
+        shifted_pb_frames: List[Any] = []
+        frames_out: List[FrameRecord] = []
+        pose_wps: List[Dict[str, float]] = [dict(home_pose)]
+        crit_count = 0
+        wp_contact_count = 0
+        min_clr = float("inf")
+
+        for idx_f, cf in enumerate(base_pb_frames):
+            new_axes = {str(k): float(v) for k, v in cf.axes.items()}
+            new_axes["Y1"] = round(new_axes.get("Y1", 0.0) + dz_shift, 5)
+            new_axes["Y2"] = round(new_axes.get("Y2", 0.0) + dz_shift, 5)
+            if dx_retract > 0.0 and "X" in new_axes:
+                new_axes["X"] = round(new_axes["X"] + dx_retract, 5)
+            validate_pose_within_soft_limits(
+                new_axes, axis_bounds, context_label=f"pressbrake_aircut[{idx_f}]({cf.cycle_phase})"
+            )
+            kin = solver.solve(new_axes, enforce_limits=True)
+            if sheet_solid is not None and "workpiece" in kin.mount_poses:
+                kin.link_poses[SHEET_BODY_ID] = kin.mount_poses["workpiece"]
+            rep = col_engine.check(kin, ProcessIOState(spindle_on=False, is_rapid=bool(cf.is_rapid)))
+            if rep.min_clearance_mm is not None:
+                min_clr = min(min_clr, float(rep.min_clearance_mm))
+            for ev in rep.events:
+                if ev.level == "CRITICAL":
+                    crit_count += 1
+                if (float(ev.overlap_volume_mm3) > 1e-6 or ev.level in ("CRITICAL", "PROCESS")) and (
+                    SHEET_BODY_ID in {ev.a, ev.b}
+                ):
+                    wp_contact_count += 1
+
+            shifted_cf = dc_replace(
+                cf,
+                cycle_phase="Positioning",
+                label=f"AIR-CUT:{cf.cycle_phase}",
+                axes=new_axes,
+                punch_tip_y_mm=round(float(cf.punch_tip_y_mm) + dz_shift, 5),
+                controller_y1_mm=round(float(cf.controller_y1_mm) + dz_shift, 5),
+                controller_y2_mm=round(float(cf.controller_y2_mm) + dz_shift, 5),
+                penetration_depth_mm=0.0,
+                bend_angle_deg=180.0,
+                force_ton=0.0,
+                is_bending=False,
+            )
+            shifted_pb_frames.append(shifted_cf)
+            frames_out.append(
+                FrameRecord(
+                    frame_index=idx_f,
+                    segment_index=idx_f,
+                    label=f"AIR-CUT:{cf.cycle_phase}",
+                    axes=new_axes,
+                    spindle_on=False,
+                    is_rapid=bool(cf.is_rapid),
+                    arm_probe=False,
+                    kin_state=kin,
+                    collision_report=rep,
+                    probe_event=None,
+                    source_line=idx_f + 1,
+                )
+            )
+            if idx_f % max(1, len(base_pb_frames) // 8) == 0 or idx_f == len(base_pb_frames) - 1:
+                pose_wps.append(new_axes)
+
+        if crit_count > 0 or wp_contact_count > 0:
+            raise AirCutCollisionViolationError(
+                f"AIR_CUT_COLLISION_DETECTED on pressbrake (critical={crit_count}, sheet={wp_contact_count})."
+            )
+
+        nc_lines = [
+            "(=== MACHINESIM STUDIO M18 PRESSBRAKE SAFE AIR-CUT DRY-RUN ===)",
+            f"(RAM LIFT +Y1/+Y2 = +{dz_shift:.3f} mm, BACKGAUGE +X = +{dx_retract:.3f} mm, PENETRATION = 0.0 mm)",
+            "G90 G21",
+            "M5",
+        ]
+        for wp in pose_wps:
+            nc_lines.append(
+                f"G1 X{_fmt_nc_coord(wp.get('X', 100.0))} Y{_fmt_nc_coord(wp.get('Y1', 83.0))} F1200.0"
+            )
+        air_nc = "\n".join(nc_lines) + "\n"
+        bas_src = _emit_standalone_air_cut_basic(
+            machine_id=manifest.machine_id,
+            program_name=air_prog_name,
+            family=family,
+            axis_names_4=mapped_axes[:4],
+            pose_waypoints=pose_wps,
+        )
+        return AirCutDryRunPackage(
+            machine_id=manifest.machine_id,
+            program_name=air_prog_name,
+            review_only=1,
+            allow_live_hardware=False,
+            air_cut_z_offset_mm=dz_shift,
+            air_cut_x_retract_mm=dx_retract,
+            force_spindle_off=True,
+            soft_limits_pass=True,
+            critical_collision_count=0,
+            workpiece_contact_count=0,
+            collet_collision_count=0,
+            setter_collision_count=0,
+            min_clearance_mm=0.0 if not math.isfinite(min_clr) else round(min_clr, 4),
+            air_cut_gcode=air_nc,
+            frames=frames_out,
+            pressbrake_frames=shifted_pb_frames,
+            standalone_basic_source=bas_src,
+        )
+
+    # 2. M6 / Generic Waypoint Cycle (`laser_tube`, `welder_3p2r`, `painter_3p2r`, or active `FrameRecord`s)
+    dx_shift = -dx_retract
+    raw_waypoints: List[Tuple[str, Dict[str, float], bool, int]] = []
+    if active_frames:
+        step_stride = max(1, len(active_frames) // 16)
+        for idx_af in range(0, len(active_frames), step_stride):
+            fr = active_frames[idx_af]
+            raw_waypoints.append((fr.label, dict(fr.axes), bool(fr.is_rapid), 2))
+        if active_frames[-1].axes != raw_waypoints[-1][1]:
+            last_fr = active_frames[-1]
+            raw_waypoints.append((last_fr.label, dict(last_fr.axes), bool(last_fr.is_rapid), 2))
+    elif cycle_data is not None and cycle_data.get("waypoints"):
+        for wp in cycle_data["waypoints"]:
+            raw_waypoints.append(
+                (
+                    str(wp.get("label", "Step")),
+                    {str(k): float(v) for k, v in dict(wp.get("axes", {})).items()},
+                    bool(wp.get("is_rapid", False)),
+                    max(2, int(wp.get("steps", 6))),
+                )
+            )
+    else:
+        raise ValueError(f"No cycle waypoints available on '{manifest.machine_id}' for Air-Cut Dry-Run.")
+
+    solver = KinematicTreeSolver(manifest)
+    col_engine = CollisionEngine(manifest, base_dir=machine_dir)
+    if workpiece_solid is not None and manifest.mounts and "workpiece" in manifest.mounts:
+        col_engine.set_dynamic_solid(WORKPIECE_ID, workpiece_solid, mount_name="workpiece")
+
+    frames_out = []
+    pose_wps = [dict(home_pose)]
+    prev_pose = dict(home_pose)
+    crit_count = 0
+    wp_contact_count = 0
+    min_clr = float("inf")
+    n_wp = len(raw_waypoints)
+
+    nc_lines = [
+        "(=== MACHINESIM STUDIO M18 SAFE AIR-CUT DRY-RUN TRANSFORM ===)",
+        f"(AIR-CUT WORK OFFSET SHIFT: dX={dx_shift:+.3f} mm, dZ={dz_shift:+.3f} mm, PROCESS/LASER/ARC/SPRAY OFF)",
+        "G90 G21 G54",
+        "M5 (PROCESS OUTPUTS HARD-LOCKED OFF FOR AIR-CUT)",
+    ]
+
+    for idx_w, (lbl, wp_axes, is_rap, n_steps) in enumerate(raw_waypoints):
+        is_return_home = idx_w == n_wp - 1 and "home" in lbl.lower()
+        target_pose = dict(home_pose)
+        for ax, val in wp_axes.items():
+            target_pose[ax] = float(val)
+        if not is_return_home:
+            if "Z" in target_pose:
+                target_pose["Z"] = round(target_pose["Z"] + dz_shift, 6)
+            if "X" in target_pose:
+                target_pose["X"] = round(target_pose["X"] + dx_shift, 6)
+
+        validate_pose_within_soft_limits(
+            target_pose, axis_bounds, context_label=f"waypoint[{idx_w}]({lbl})"
+        )
+        pose_wps.append(dict(target_pose))
+
+        coord_tokens = [
+            f"{ax}{_fmt_nc_coord(target_pose[ax])}"
+            for ax in ("X", "Y", "Z")
+            if ax in target_pose
+        ]
+        if coord_tokens:
+            g_cmd = "G53 G0" if is_return_home else ("G0" if is_rap else "G1")
+            feed_tok = "" if (is_return_home or is_rap) else " F1200.0"
+            nc_lines.append(f"{g_cmd} {' '.join(coord_tokens)}{feed_tok} ({lbl})")
+
+        for s_k in range(1, n_steps + 1):
+            u = float(s_k) / float(n_steps)
+            interp_q = {
+                ax: float(prev_pose.get(ax, 0.0))
+                + u * (float(target_pose.get(ax, 0.0)) - float(prev_pose.get(ax, 0.0)))
+                for ax in target_pose.keys()
+            }
+            validate_pose_within_soft_limits(
+                interp_q, axis_bounds, context_label=f"waypoint[{idx_w}].step[{s_k}]"
+            )
+            kin = solver.solve(interp_q, enforce_limits=True)
+            if workpiece_solid is not None and "workpiece" in kin.mount_poses:
+                kin.link_poses[WORKPIECE_ID] = kin.mount_poses["workpiece"]
+            rep = col_engine.check(kin, ProcessIOState(spindle_on=False, is_rapid=is_rap))
+            if rep.min_clearance_mm is not None:
+                min_clr = min(min_clr, float(rep.min_clearance_mm))
+            for ev in rep.events:
+                if ev.level == "CRITICAL":
+                    crit_count += 1
+                if (float(ev.overlap_volume_mm3) > 1e-6 or ev.level in ("CRITICAL", "PROCESS")) and (
+                    WORKPIECE_ID in {ev.a, ev.b}
+                ):
+                    wp_contact_count += 1
+
+            frames_out.append(
+                FrameRecord(
+                    frame_index=len(frames_out),
+                    segment_index=idx_w,
+                    label=f"AIR-CUT:{lbl}",
+                    axes=interp_q,
+                    spindle_on=False,
+                    is_rapid=is_rap,
+                    arm_probe=False,
+                    kin_state=kin,
+                    collision_report=rep,
+                    probe_event=None,
+                    source_line=len(nc_lines),
+                )
+            )
+        prev_pose = dict(target_pose)
+
+    if crit_count > 0 or wp_contact_count > 0:
+        raise AirCutCollisionViolationError(
+            f"AIR_CUT_COLLISION_DETECTED on '{manifest.machine_id}' "
+            f"(critical={crit_count}, workpiece_contacts={wp_contact_count})."
+        )
+
+    air_nc = "\n".join(nc_lines) + "\n"
+    bas_src = _emit_standalone_air_cut_basic(
+        machine_id=manifest.machine_id,
+        program_name=air_prog_name,
+        family=family,
+        axis_names_4=mapped_axes[:4],
+        pose_waypoints=pose_wps,
+    )
+    return AirCutDryRunPackage(
+        machine_id=manifest.machine_id,
+        program_name=air_prog_name,
+        review_only=1,
+        allow_live_hardware=False,
+        air_cut_z_offset_mm=dz_shift,
+        air_cut_x_retract_mm=dx_retract,
+        force_spindle_off=True,
+        soft_limits_pass=True,
+        critical_collision_count=0,
+        workpiece_contact_count=0,
+        collet_collision_count=0,
+        setter_collision_count=0,
+        min_clearance_mm=0.0 if not math.isfinite(min_clr) else round(min_clr, 4),
+        air_cut_gcode=air_nc,
+        frames=frames_out,
+        standalone_basic_source=bas_src,
     )

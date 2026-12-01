@@ -12,11 +12,12 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from machine_sim.cam.endface_synthesizer import Smc606MotionPlan
 from machine_sim.certification.grinder_cert_gate import GrinderCertificationReport
-from machine_sim.gcode import compile_gcode_to_frames
+from machine_sim.gcode import MachineStepsDocument, compile_gcode_to_msteps
 from machine_sim.hmi.air_cut import (
     AirCutDryRunConfig,
     AirCutDryRunPackage,
     compile_air_cut_dry_run,
+    compile_non_grinder_air_cut_dry_run,
 )
 from machine_sim.hmi.commissioning_pack import (
     CommissioningPackConfig,
@@ -334,6 +335,7 @@ def register_operator_hmi_routes(
         plan_opt: Optional[Smc606MotionPlan] = None
         cert_opt: Optional[GrinderCertificationReport] = None
         nc_str = body.gcode_text or ""
+        use_non_grinder_air_cut = False
 
         if body.air_cut_enabled:
             if body.smc606_plan is not None and body.certification_report is not None:
@@ -346,7 +348,14 @@ def register_operator_hmi_routes(
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
             else:
                 cached = cert_artifact_cache.get(bundle.machine_id)
-                if cached is None or not cached.smc606_bytes or not cached.json_bytes:
+                if cached is not None and cached.smc606_bytes and cached.json_bytes:
+                    plan_opt = Smc606MotionPlan.model_validate_json(cached.smc606_bytes)
+                    cert_opt = GrinderCertificationReport.model_validate_json(cached.json_bytes)
+                    if not nc_str and cached.nc_bytes:
+                        nc_str = cached.nc_bytes.decode("utf-8", errors="replace")
+                elif base_manifest.machine_category != "grinder":
+                    use_non_grinder_air_cut = True
+                else:
                     raise HTTPException(
                         status_code=404,
                         detail=(
@@ -354,10 +363,11 @@ def register_operator_hmi_routes(
                             "Synthesize a CAM cycle first or disable air_cut_enabled."
                         ),
                     )
-                plan_opt = Smc606MotionPlan.model_validate_json(cached.smc606_bytes)
-                cert_opt = GrinderCertificationReport.model_validate_json(cached.json_bytes)
-                if not nc_str and cached.nc_bytes:
-                    nc_str = cached.nc_bytes.decode("utf-8", errors="replace")
+
+        active_prog_tuple = program_manager.get_program(bundle.machine_id)
+        active_prog_frames = active_prog_tuple[1] if active_prog_tuple is not None else None
+        active_manifest_ovr = program_manager.get_manifest_override(bundle.machine_id)
+        eff_manifest_for_air = active_manifest_ovr or bundle.manifest
 
         def _exec_all() -> Tuple[Any, Optional[AirCutDryRunPackage]]:
             c_pack = generate_smc600_commissioning_pack(
@@ -367,17 +377,29 @@ def register_operator_hmi_routes(
                 allow_live_hardware=False,
             )
             a_pack: Optional[AirCutDryRunPackage] = None
-            if air_cfg is not None and plan_opt is not None and cert_opt is not None:
-                a_pack = compile_air_cut_dry_run(
-                    manifest=bundle.manifest,
-                    motion_plan=plan_opt,
-                    certification_report=cert_opt,
-                    gcode_text=nc_str,
-                    workpiece_solid=bundle.workpiece_solid,
-                    config=air_cfg,
-                    machine_dir=bundle.machine_dir,
-                    allow_live_hardware=False,
-                )
+            if air_cfg is not None:
+                if plan_opt is not None and cert_opt is not None:
+                    a_pack = compile_air_cut_dry_run(
+                        manifest=eff_manifest_for_air,
+                        motion_plan=plan_opt,
+                        certification_report=cert_opt,
+                        gcode_text=nc_str,
+                        workpiece_solid=bundle.workpiece_solid,
+                        config=air_cfg,
+                        machine_dir=bundle.machine_dir,
+                        allow_live_hardware=False,
+                    )
+                elif use_non_grinder_air_cut:
+                    a_pack = compile_non_grinder_air_cut_dry_run(
+                        manifest=eff_manifest_for_air,
+                        cycle_data=bundle.cycle_data,
+                        pressbrake_program=bundle.pressbrake_program,
+                        active_frames=active_prog_frames,
+                        workpiece_solid=bundle.workpiece_solid,
+                        config=air_cfg,
+                        machine_dir=bundle.machine_dir,
+                        allow_live_hardware=False,
+                    )
             return c_pack, a_pack
 
         try:
@@ -397,6 +419,8 @@ def register_operator_hmi_routes(
                 air_pvt_b = air_pack_opt.pvt_package.pvt_json_text.encode("utf-8")
             elif air_pack_opt.basic_package is not None:
                 air_bas_b = air_pack_opt.basic_package.basic_source.encode("utf-8")
+            elif air_pack_opt.standalone_basic_source:
+                air_bas_b = air_pack_opt.standalone_basic_source.encode("utf-8")
 
         comm_cache.put(
             bundle.machine_id,
@@ -414,39 +438,53 @@ def register_operator_hmi_routes(
         if (
             body.sync_air_cut_to_session
             and air_pack_opt is not None
-            and air_pack_opt.frames
+            and (air_pack_opt.frames or air_pack_opt.pressbrake_frames)
         ):
-            try:
-                comp_res = await asyncio.to_thread(
-                    compile_gcode_to_frames,
-                    air_pack_opt.air_cut_gcode,
-                    bundle.manifest,
-                    program_name=f"{air_pack_opt.program_name}.nc",
-                    machine_dir=bundle.machine_dir,
-                    extra_solids=(
-                        {"WORKPIECE_STOCK": bundle.workpiece_solid}
-                        if bundle.workpiece_solid is not None
-                        else None
-                    ),
-                )
+            sessions = session_registry.sessions_for_machine(bundle.machine_id)
+            bcast_frame: Optional[Dict[str, Any]] = None
+            if base_manifest.machine_category == "pressbrake" and air_pack_opt.pressbrake_frames:
+                for idx_s, sess in enumerate(sessions):
+                    if sess.pb_driver is not None:
+                        sess.pb_driver.cycle_frames = list(air_pack_opt.pressbrake_frames)
+                        sess.pb_cursor = 0
+                    if idx_s == 0:
+                        bcast_frame = sess.snapshot("Safe Air-Cut Loaded")
+            else:
+                try:
+                    comp_res = await asyncio.to_thread(
+                        compile_gcode_to_msteps,
+                        air_pack_opt.air_cut_gcode,
+                        eff_manifest_for_air,
+                        program_name=f"{air_pack_opt.program_name}.nc",
+                        touch_off_workpiece_tip=False,
+                        workpiece_solid=bundle.workpiece_solid,
+                    )
+                    msteps_doc = comp_res.msteps_doc
+                except ValueError:
+                    msteps_doc = MachineStepsDocument(
+                        machine_id=bundle.machine_id,
+                        program_name=f"{air_pack_opt.program_name}.nc",
+                        steps=[],
+                    )
+                init_pock, init_tid = program_manager.get_initial_tool(bundle.machine_id)
                 program_manager.set_program(
                     bundle.machine_id,
-                    comp_res.msteps_doc,
+                    msteps_doc,
                     air_pack_opt.frames,
                     f"{air_pack_opt.program_name}.nc",
+                    manifest_override=active_manifest_ovr,
+                    initial_pocket=init_pock,
+                    initial_tool_id=init_tid,
                 )
-                sessions = session_registry.sessions_for_machine(bundle.machine_id)
-                bcast_frame: Optional[Dict[str, Any]] = None
                 for idx_s, sess in enumerate(sessions):
                     sess.load_machine(bundle.machine_id)
                     if idx_s == 0:
                         bcast_frame = sess.snapshot("Safe Air-Cut Loaded")
-                if bcast_frame is not None:
-                    await sim_subscribers.broadcast(
-                        bundle.machine_id, bcast_frame, None, throttle_mesh=False
-                    )
-            except Exception:
-                pass
+
+            if bcast_frame is not None:
+                await sim_subscribers.broadcast(
+                    bundle.machine_id, bcast_frame, None, throttle_mesh=False
+                )
 
         return {
             "machine_id": bundle.machine_id,
