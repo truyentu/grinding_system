@@ -7,6 +7,7 @@ import { parseEmbedQueryParams } from "../src/utils/embedBridge.ts";
 import {
   buildOperatorCamRequestForGrinder,
   extractInitialHmiValues,
+  resolveRecommendedAirCutOffsets,
   validateOperatorHmiDraft,
 } from "../src/utils/operatorHmiHelpers.ts";
 import { getCameraPresetPose } from "../src/utils/viewportHelpers.ts";
@@ -267,4 +268,71 @@ test("M19.3 Operator HMI 2..6 equal/unequal flute modes, default endface_only, f
   // Frozen ?embed=true contract preserved
   const embed = parseEmbedQueryParams("?embed=true&machine=mr_ae20_dualwheel_grinder");
   assert.equal(embed.embed, true);
+});
+
+test("M19.3 buildOperatorCamRequestForGrinder secondary_clearance_deg parity with default_profiles.py & Ø20 Air-Cut offsets", () => {
+  // Ø16..20 mm with >= 4 flutes defaults secondary_clearance_deg to 18.0 (matching default_profiles.py)
+  const spec20SixUnequal = buildOperatorCamRequestForGrinder(
+    "mr_ae20_dualwheel_grinder",
+    {
+      diameter_mm: 20.0,
+      flute_mode: "6_unequal",
+      helix_angle_deg: 42.0,
+      cycle_mode: "complete_single_setup_regrind",
+      include_corner_chamfer: true,
+    },
+  );
+  assert.equal(spec20SixUnequal.request.tool_recipe?.secondary_clearance_deg, 18.0);
+
+  const spec16FourEqual = buildOperatorCamRequestForGrinder(
+    "mr_ae20_dualwheel_grinder",
+    {
+      diameter_mm: 16.0,
+      flute_mode: "4_equal",
+    },
+  );
+  assert.equal(spec16FourEqual.request.tool_recipe?.secondary_clearance_deg, 18.0);
+
+  // < 16 mm or < 4 flutes keeps secondary_clearance_deg at 20.0; explicit override is honored
+  const spec12SixUnequal = buildOperatorCamRequestForGrinder(
+    "mr_ae20_dualwheel_grinder",
+    {
+      diameter_mm: 12.0,
+      flute_mode: "6_unequal",
+    },
+  );
+  assert.equal(spec12SixUnequal.request.tool_recipe?.secondary_clearance_deg, 20.0);
+
+  const spec20TwoEqual = buildOperatorCamRequestForGrinder(
+    "mr_ae20_dualwheel_grinder",
+    {
+      diameter_mm: 20.0,
+      flute_mode: "2_equal",
+    },
+  );
+  assert.equal(spec20TwoEqual.request.tool_recipe?.secondary_clearance_deg, 20.0);
+
+  const spec20Explicit20 = buildOperatorCamRequestForGrinder(
+    "mr_ae20_dualwheel_grinder",
+    {
+      diameter_mm: 20.0,
+      flute_mode: "6_unequal",
+      secondary_clearance_deg: 20.0,
+    },
+  );
+  assert.equal(spec20Explicit20.request.tool_recipe?.secondary_clearance_deg, 20.0);
+
+  // Recommended Air-Cut offsets for complete_single_setup_regrind under J_Z.limits = [-65.0, +77.5]
+  const recOffsets = resolveRecommendedAirCutOffsets(
+    {
+      machine_id: "mr_ae20_dualwheel_grinder",
+      default_air_cut_z_offset_mm: 15.0,
+      default_air_cut_x_retract_mm: 20.0,
+    },
+    "complete_single_setup_regrind",
+  );
+  assert.deepEqual(recOffsets, {
+    airCutZOffsetMm: 0.0,
+    airCutXRetractMm: 55.0,
+  });
 });

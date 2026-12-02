@@ -886,3 +886,117 @@ def test_m19_3_configurator_custom_registers_around_ieee434_448_and_6step_air_cu
     assert air_pkg.critical_collision_count == 0
     assert air_pkg.setter_collision_count == 0
 
+
+def test_m19_2_d20_6unequal_explicit_sec20_beta42_and_complete_regrind_aircut_dry_run() -> None:
+    """Regression test: explicit `secondary_clearance_deg = 20.0` (including Studio `targets` payload)
+    on `Ø20 mm` `6_unequal` `β = 42°` `complete_single_setup_regrind` + `include_corner_chamfer = True`
+    passes certification with zero `cutting_edge_overcut`, AND `compile_air_cut_dry_run` with
+    `resolveRecommendedAirCutOffsets` (`air_cut_z_offset_mm = 0.0`, `air_cut_x_retract_mm = 55.0`)
+    passes soft limits & 0 collisions under `J_Z.limits = [-65.0, +77.5]`.
+    """
+    from machine_sim.cam.mr_ae20_dualwheel_synthesizer import _calibrate_two_pass_helical_od_on_wheel2
+    from machine_sim.hmi.air_cut import AirCutDryRunConfig, compile_air_cut_dry_run
+
+    manifest = MachineManifest.load_file(DUALWHEEL_DIR / "machine.json")
+    j_z = manifest.get_joint(manifest.axis_mapping["Z"])
+    assert j_z.limits == (-65.0, 77.5)
+
+    recipe_20_sec20, params_20 = build_mr_ae20_cam_params_from_hmi_values(
+        {
+            "diameter_mm": 20.0,
+            "flute_mode": "6_unequal",
+            "helix_angle_deg": 42.0,
+            "secondary_clearance_deg": 20.0,
+            "cycle_mode": "complete_single_setup_regrind",
+            "include_corner_chamfer": True,
+            "faceoff_stock_mm": 0.10,
+            "rough_passes": 0,
+            "finish_passes": 1,
+            "spark_out_passes": 0,
+        }
+    )
+    assert recipe_20_sec20.secondary_clearance_deg == pytest.approx(20.0)
+    # Emulate Studio GcodeDebuggerPanel passing explicit CertificationTargets with secondary=20.0
+    studio_like_targets = CertificationTargets.model_validate(
+        {
+            **CertificationTargets.from_tool_recipe(recipe_20_sec20).model_dump(),
+            "target_primary_clearance_deg": 8.0,
+            "target_secondary_clearance_deg": 20.0,
+            "target_land_width_mm": float(recipe_20_sec20.primary_land_width_mm),
+        }
+    )
+    syn_20 = synthesize_mr_ae20_dualwheel_cam(
+        manifest,
+        recipe_20_sec20,
+        params=params_20,
+        mounting=MrAe20MountingUncertainty(stickout_offset_mm=-0.35, actual_c0_deg=110.0),
+        targets=studio_like_targets,
+        machine_dir=DUALWHEEL_DIR,
+    )
+    assert syn_20.certification.verdict == "PASS", (
+        f"Failed Ø20 6_unequal β=42.0 with secondary_clearance_deg=20.0: "
+        f"{syn_20.certification.failure_reasons}"
+    )
+    assert len(syn_20.certification.radial_slice_results) >= 2
+    for rs in syn_20.certification.radial_slice_results:
+        assert rs.slice_pass is True
+        for fr in rs.flute_results:
+            assert fr.overcut_detected is False, fr.overcut_reasons
+            assert fr.measured_outer_diameter_mm >= 19.92
+
+    # Also verify left-hand β = -42° envelope calibration & HMI stickout stay within [-150, +140] Air-Cut budget
+    rec_neg42, _ = build_mr_ae20_cam_params_from_hmi_values(
+        {
+            "diameter_mm": 20.0,
+            "flute_mode": "6_unequal",
+            "helix_angle_deg": -42.0,
+            "secondary_clearance_deg": 20.0,
+            "cycle_mode": "complete_single_setup_regrind",
+        }
+    )
+    assert float(rec_neg42.stickout_mm) <= 82.0
+    p_neg, s_neg = _calibrate_two_pass_helical_od_on_wheel2(
+        r_tool_mm=10.0,
+        beta_deg=-42.0,
+        r_wheel2_mm=62.5 * math.cos(math.pi / 256.0),
+        w_wheel2_mm=10.0,
+        spacer_width_mm=4.5,
+        r_wheel1_mm=60.0,
+        num_flutes=6,
+        alpha1_deg=8.0,
+        alpha2_deg=18.0,
+        w1_mm=round(0.68 * float(rec_neg42.primary_land_width_mm), 4),
+        w2_mm=round(0.68 * float(rec_neg42.primary_land_width_mm), 4),
+        v0_mm=10.0 - 0.0126,
+        dz_chord_comp_mm=0.0,
+        x_w0_mm=80.0,
+        y_w0_mm=0.0,
+    )
+    assert abs(p_neg[3] - 80.0) <= 4.0 and abs(s_neg[3] - 80.0) <= 4.0
+
+    air_pkg_20 = compile_air_cut_dry_run(
+        manifest=syn_20.effective_manifest,
+        motion_plan=syn_20.motion_plan,
+        certification_report=syn_20.certification,
+        gcode_text=syn_20.gcode_text,
+        workpiece_solid=syn_20.initial_workpiece_solid,
+        config=AirCutDryRunConfig(
+            air_cut_z_offset_mm=0.0,
+            air_cut_x_retract_mm=55.0,
+            force_spindle_off=True,
+        ),
+        machine_dir=DUALWHEEL_DIR,
+        allow_live_hardware=False,
+    )
+    assert air_pkg_20.review_only == 1
+    assert air_pkg_20.allow_live_hardware is False
+    assert air_pkg_20.soft_limits_pass is True
+    assert air_pkg_20.critical_collision_count == 0
+    assert air_pkg_20.workpiece_contact_count == 0
+    assert air_pkg_20.collet_collision_count == 0
+    assert air_pkg_20.setter_collision_count == 0
+    assert air_pkg_20.pvt_package is not None
+    assert air_pkg_20.pvt_package.static_audit.audit_pass is True
+    assert air_pkg_20.pvt_package.kinematic_audit.audit_pass is True
+
+

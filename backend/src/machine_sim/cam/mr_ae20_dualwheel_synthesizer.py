@@ -451,7 +451,9 @@ def _calibrate_two_pass_helical_od_on_wheel2(
         yb = ub * math.cos(ar) - vb * math.sin(ar)
         mt = k_h * yt
         raw_dxs = r_wheel2_mm * mt / math.sqrt(1.0 + mt * mt)
-        steep_large_56f = int(num_flutes) >= 5 and abs(beta_deg) >= 39.5
+        steep_large_56f = (int(num_flutes) >= 5 and abs(beta_deg) >= 39.5) or (
+            int(num_flutes) >= 6 and r_tool_mm >= 9.0 and abs(beta_deg) >= 30.0
+        )
         if tight_small_4f:
             if int(num_flutes) >= 6:
                 eff_max_dx = (0.05 if r_tool_mm <= 2.3 else 0.18) if _is_sec else (0.45 if r_tool_mm <= 2.3 else 0.72)
@@ -513,7 +515,9 @@ def _calibrate_two_pass_helical_od_on_wheel2(
         elif r_tool_mm <= 3.6 and abs(k_h) > 0.22:
             eff_a1 = float(alpha1_deg) + (5.25 if int(num_flutes) >= 6 else 2.80)
             eff_a2 = float(alpha2_deg) + (6.35 if int(num_flutes) >= 6 else 4.65)
-        elif int(num_flutes) >= 6 and r_tool_mm >= 7.5 and abs(beta_deg) >= 39.5:
+        elif int(num_flutes) >= 6 and r_tool_mm >= 7.5 and (
+            abs(beta_deg) >= 39.5 or (r_tool_mm >= 9.0 and abs(beta_deg) >= 30.0)
+        ):
             eff_a1 = float(alpha1_deg) + 2.85
             eff_a2 = float(alpha2_deg) + 8.35
         elif abs(beta_deg) >= 39.5:
@@ -672,7 +676,11 @@ def _calibrate_two_pass_helical_od_on_wheel2(
             break
 
     assert best_pair is not None
-    if int(num_flutes) >= 6 and r_tool_mm >= 2.6 and (r_tool_mm <= 4.5 or abs(beta_deg) >= 39.5):
+    if int(num_flutes) >= 6 and r_tool_mm >= 2.6 and (
+        r_tool_mm <= 4.5
+        or abs(beta_deg) >= 39.5
+        or (r_tool_mm >= 9.0 and abs(beta_deg) >= 30.0)
+    ):
         p_ac_adj = (best_pair[0][2] - 90.0) + (2.35 if r_tool_mm <= 4.5 else 0.85)
         s_ac_adj = best_pair[1][2] - 90.0
         vk_p_adj = v0_mm - w1_mm * math.tan(math.radians(p_ac_adj))
@@ -680,7 +688,12 @@ def _calibrate_two_pass_helical_od_on_wheel2(
         u_anch = w1_mm if r_tool_mm <= 4.5 else u_a_sec
         vk_s_adj = float(np.interp(u_anch, us[0], np.minimum(v_cyl, vp_adj))) - kink_relief
         vs_end_adj = vk_s_adj - w2_mm * math.tan(math.radians(s_ac_adj))
-        s_adj, _ = _eval_single_pass(s_ac_adj, u_anch, vk_s_adj, u_anch + w2_mm, vs_end_adj, True)
+        s_adj, vs_adj = _eval_single_pass(s_ac_adj, u_anch, vk_s_adj, u_anch + w2_mm, vs_end_adj, True)
+        if r_tool_mm >= 7.5 and float(vs_adj[0]) < float(vp_adj[0]) - 0.010:
+            dqz_guard = (float(vp_adj[0]) - 0.010 - float(vs_adj[0])) * math.cos(
+                math.radians(s_ac_adj)
+            )
+            s_adj = (s_adj[0], s_adj[1] + dqz_guard, s_adj[2], s_adj[3])
         best_pair = (p_adj, s_adj)
     (yp, qzp, cbp, x0p), (ys, qzs, cbs, x0s) = best_pair
     return (
@@ -1744,13 +1757,19 @@ def synthesize_mr_ae20_dualwheel_cam(
     # ------------------------------------------------------------------
     helix_deg = float(eff_recipe.helix_angle_deg)
     explicit_od_land_target = (
-        targets is not None and "target_od_land_width_mm" in targets.model_fields_set
+        targets is not None
+        and "target_od_land_width_mm" in targets.model_fields_set
+        and targets.target_od_land_width_mm is not None
     )
     explicit_od_prim_target = (
-        targets is not None and "target_od_primary_clearance_deg" in targets.model_fields_set
+        targets is not None
+        and "target_od_primary_clearance_deg" in targets.model_fields_set
+        and targets.target_od_primary_clearance_deg is not None
     )
     explicit_od_sec_target = (
-        targets is not None and "target_od_secondary_clearance_deg" in targets.model_fields_set
+        targets is not None
+        and "target_od_secondary_clearance_deg" in targets.model_fields_set
+        and targets.target_od_secondary_clearance_deg is not None
     )
     w1_od = (
         float(targets.target_od_land_width_mm)
@@ -1770,7 +1789,11 @@ def synthesize_mr_ae20_dualwheel_cam(
     alpha1_od_solve = alpha1_od
     alpha2_od_solve = alpha2_od
     w1_od_solve = w1_od
-    if min_pitch < 75.0 and r_tool >= 2.5 and (r_tool <= 4.5 or abs(helix_deg) >= 39.5):
+    if min_pitch < 75.0 and r_tool >= 2.5 and (
+        r_tool <= 4.5
+        or abs(helix_deg) >= 39.5
+        or (min_pitch < 63.0 and r_tool >= 9.0 and abs(helix_deg) >= 30.0)
+    ):
         # Adapt helical OD relief & land on narrow 5-6 flute high-helix tools to the
         # interference-free envelope limit of MR-AE20's fixed 90-deg Y-spindle Wheel #2 (1A1).
         if not explicit_od_prim_target and min_pitch < 63.0 and abs(helix_deg) >= 40.0 and r_tool <= 4.5:
@@ -1786,11 +1809,13 @@ def synthesize_mr_ae20_dualwheel_cam(
                 2,
             )
             alpha2_od = min(alpha2_od, alpha2_od_cap)
+            if r_tool >= 7.5:
+                alpha2_od_solve = min(alpha2_od_solve, 18.0)
         if not explicit_od_land_target:
             if r_tool <= 4.5:
                 w1_od = round(max(w1_od, 0.65), 4)
             elif min_pitch < 63.0 and r_tool >= 7.5:
-                w1_od = round(max(w1_od, 1.22), 4)
+                w1_od = round(max(w1_od, 0.122 * r_tool), 4)
     z_hel_start = 0.0
     z_hel_end = measured_stickout
     radial_z_slices: List[float] = []
@@ -1859,11 +1884,14 @@ def synthesize_mr_ae20_dualwheel_cam(
             v0_od = r_tool - max(0.0025, 1.05 * sag_blank_64)
             w2_od = max(min(0.38, 0.62 * w1_od_solve), min(1.05, 0.88 * w1_od_solve))
             if int(eff_recipe.num_flutes) >= 6:
+                is_steep_or_large_6f = (r_tool >= 5.0 and abs(helix_deg) >= 39.5) or (
+                    r_tool >= 9.0 and abs(helix_deg) >= 30.0
+                )
                 w2_od = min(
                     w2_od,
                     max(
                         0.36,
-                        (0.68 if (r_tool >= 5.0 and abs(helix_deg) >= 39.5) else (0.48 if r_tool < 5.0 else 0.44))
+                        (0.68 if is_steep_or_large_6f else (0.48 if r_tool < 5.0 else 0.44))
                         * w1_od_solve,
                     ),
                 )
@@ -1874,7 +1902,15 @@ def synthesize_mr_ae20_dualwheel_cam(
                     w2_od = max(0.28, min(w2_od, u_avail_od - w1_od_solve - 0.05))
             w1_od_cal = (
                 round((0.68 if r_tool >= 7.5 else 0.82) * w1_od_solve, 4)
-                if (int(eff_recipe.num_flutes) >= 5 and r_tool >= 2.6 and (r_tool <= 4.5 or abs(helix_deg) >= 39.5))
+                if (
+                    int(eff_recipe.num_flutes) >= 5
+                    and r_tool >= 2.6
+                    and (
+                        r_tool <= 4.5
+                        or abs(helix_deg) >= 39.5
+                        or (int(eff_recipe.num_flutes) >= 6 and r_tool >= 9.0 and abs(helix_deg) >= 30.0)
+                    )
+                )
                 else w1_od_solve
             )
             (
@@ -2010,7 +2046,16 @@ def synthesize_mr_ae20_dualwheel_cam(
 
         max_qz_od = max(spec_item[2] for spec_item in od_facet_specs)
         qz_od_safe = _clamp_ax("Z", max(max_qz_od + 6.5, float(home["Z"])), bounds_map, margin=0.8)
-        x_od_park = _clamp_ax("X", min(float(curr_q["X"]), (x_w0 - r_eff2 - 15.0) - x_collet_0 - measured_stickout), bounds_map)
+        x_od_park = _clamp_ax(
+            "X",
+            min(
+                float(curr_q["X"]),
+                (x_w0 - max(r_eff1, r_eff2) - float(cfg.safe_retract_mm))
+                - x_collet_0
+                - measured_stickout,
+            ),
+            bounds_map,
+        )
 
         # Retract -X & lift +Z safely before shifting to Wheel #2 12 o'clock station
         _emit_seg(
@@ -2410,7 +2455,12 @@ def synthesize_mr_ae20_dualwheel_cam(
         )
         x_ch_park = _clamp_ax(
             "X",
-            min(float(curr_q["X"]), (x_w0 - r_eff2 - 15.0) - x_collet_0 - measured_stickout),
+            min(
+                float(curr_q["X"]),
+                (x_w0 - max(r_eff1, r_eff2) - float(cfg.safe_retract_mm))
+                - x_collet_0
+                - measured_stickout,
+            ),
             bounds_map,
         )
         qx_ch_safe = _clamp_ax("X", qx_ch_0 - float(cfg.safe_retract_mm), bounds_map)

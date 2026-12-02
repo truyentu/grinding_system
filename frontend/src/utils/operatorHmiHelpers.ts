@@ -389,6 +389,8 @@ export function buildOperatorCamRequestForGrinder(
     const stickout = Math.max(minStickout, Math.round((34 + 2.4 * diam) * 100) / 100);
     const landRatio = fluteAngles.length >= 5 ? 0.082 : 0.095;
     const landCap = fluteAngles.length >= 5 ? 0.95 : 1.15;
+    const defaultSecClearanceDeg =
+      diam >= 16.0 && fluteAngles.length >= 4 ? 18.0 : 20.0;
 
     return {
       endpointKind: "mr_ae20_dualwheel",
@@ -405,8 +407,10 @@ export function buildOperatorCamRequestForGrinder(
           flute_length_mm: Math.min(22, Math.max(12, 1.6 * diam)),
           overall_length_mm: Math.max(75, stickout + 22),
           shank_diameter_mm: diam,
-          primary_clearance_deg: 8.0,
-          secondary_clearance_deg: 20.0,
+          primary_clearance_deg: Number(values.primary_clearance_deg ?? 8.0),
+          secondary_clearance_deg: Number(
+            values.secondary_clearance_deg ?? defaultSecClearanceDeg,
+          ),
           primary_land_width_mm:
             Math.round(Math.max(0.42, Math.min(landCap, landRatio * diam)) * 1000) /
             1000,
@@ -652,8 +656,8 @@ export function resolveRecommendedAirCutOffsets(
   >,
   activeCycleMode?: string,
 ): { airCutZOffsetMm: number; airCutXRetractMm: number } {
-  // On mr_ae20_dualwheel_grinder helical OD modes, J_Z safe crown clearance sits near +74mm (J_Z max=+85mm)
-  // and x_od_park sits at -87.5mm (J_X min=-150mm), so safe Air-Cut uses pure -X axial retract (+55mm)!
+  // On mr_ae20_dualwheel_grinder helical OD modes, J_Z safe crown clearance sits near +74mm (J_Z max=+77.5mm)
+  // and x_od_park sits within [-94mm, -75.5mm] (J_X min=-150mm), so safe Air-Cut uses pure -X axial retract (+55mm)!
   if (
     profile.machine_id === "mr_ae20_dualwheel_grinder" &&
     activeCycleMode &&

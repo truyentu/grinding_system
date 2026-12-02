@@ -442,6 +442,20 @@ def compile_air_cut_dry_run(
             length_mm=float(rec.effective_length_mm),
             stickout_mm=float(rec.effective_stickout_mm),
         )
+    elif wp_solid is not None and wp_solid.manifold.num_tri() > 600:
+        # Conservative axisymmetric bounding-cylinder superset (FlutedSolid ⊆ BoundingCylinder)
+        # avoids O(N_tri) pruned-triangle watchlist scans on 12k-tri helical meshes during Air-Cut
+        lb = wp_solid.local_bounds
+        z_min_wp = float(lb[0, 2])
+        z_max_wp = float(lb[1, 2])
+        pts_xy = wp_solid.surface_points[:, :2]
+        r_env = float((pts_xy[:, 0] ** 2 + pts_xy[:, 1] ** 2).max() ** 0.5) if len(pts_xy) > 0 else 0.0
+        if r_env > 0.25 and z_max_wp > 0.5 and (z_max_wp - z_min_wp) >= z_max_wp - 1e-6:
+            wp_solid = build_workpiece_blank_solid(
+                diameter_mm=2.0 * r_env,
+                length_mm=max(z_max_wp, z_max_wp - z_min_wp),
+                stickout_mm=z_max_wp,
+            )
 
     solver = KinematicTreeSolver(manifest)
     col_engine = CollisionEngine(manifest, base_dir=machine_dir)
@@ -458,7 +472,14 @@ def compile_air_cut_dry_run(
     n_sub = int(cfg.interpolation_samples_per_segment)
 
     for seg in transformed_segs:
-        steps_k = 1 if seg.motion_domain == "stationary" else n_sub
+        steps_k = (
+            1
+            if (
+                seg.motion_domain == "stationary"
+                or (float(seg.distance_mm) <= 2.5 and float(seg.rotary_span_deg) <= 6.0)
+            )
+            else n_sub
+        )
         for s_i in range(1, steps_k + 1):
             u = float(s_i) / float(steps_k)
             pose_q = {
