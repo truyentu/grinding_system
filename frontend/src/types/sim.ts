@@ -1634,6 +1634,10 @@ export type Smc600LatchFamily = "channel_20170308" | "legacy_axis";
 
 export interface MrAe20ProbingSummaryDTO {
   latched_x0_mm: number;
+  raw_latched_x0_mm?: number;
+  latched_x0_squared_mm?: number;
+  raw_measured_stickout_mm?: number;
+  faceoff_stock_removed_mm?: number;
   measured_stickout_mm: number;
   nominal_stickout_mm: number;
   stickout_offset_measured_mm?: number;
@@ -1672,6 +1676,7 @@ export interface MrAe20DualWheelSummaryDTO {
   x_axis_secondary_finish_mm: number;
   min_y_inner_edge_mm: number;
   used_y_step_traverse: boolean;
+  faceoff_removed_volume_mm3?: number;
   gash_removed_volume_mm3: number;
   od_removed_volume_mm3?: number;
   chamfer_removed_volume_mm3?: number;
@@ -1854,6 +1859,12 @@ export interface GrinderCamSynthesizeRequestDTO {
   include_ball_gash?: boolean;
   include_end_gash?: boolean;
   include_gullet_pass?: boolean;
+  faceoff_stock_mm?: number;
+  setter_offset_xyz_mm?: [number, number, number];
+  pocket_x_approach_clearance_mm?: number;
+  max_search_distance_mm?: number;
+  probe_fast_feed_mm_min?: number;
+  probe_latch_feed_mm_min?: number;
   rough_stock_mm?: number;
   rough_passes?: number;
   finish_passes?: number;

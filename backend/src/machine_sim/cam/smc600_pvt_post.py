@@ -1659,7 +1659,7 @@ def compile_smc600_pvt_package(
             [
                 "        LatchPosX=LatchPos",
                 "        StoppedPosX=StoppedPos",
-                "        DatumOffsetX=LatchPosX-NominalLatchX",
+                "        DatumOffsetX=DatumOffsetX+LatchPosX-NominalLatchX",
                 "        If Abs(StoppedPosX-LatchPosX)>1.5 Then",
                 "            AppResult=1006",
                 "            Goto CycleFault",

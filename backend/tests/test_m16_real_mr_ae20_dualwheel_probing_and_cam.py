@@ -594,13 +594,12 @@ def test_m16_3_smc604_basic_dual_latch_post_sdk_arities_and_bench_sil() -> None:
 
         in20_steps = [s for s in pkg.hmi_recipe.steps if s.arm_probe_in20]
         in21_steps = [s for s in pkg.hmi_recipe.steps if s.arm_probe_in21]
-        assert len(in20_steps) == 1
+        assert len(in20_steps) == 2
         assert len(in21_steps) == 1
-        assert in20_steps[0].probe_axis_index == 0
-        assert in20_steps[0].probe_input_no == 20
+        assert all(s.probe_axis_index == 0 and s.probe_input_no == 20 for s in in20_steps)
         assert in21_steps[0].probe_axis_index == 3
         assert in21_steps[0].probe_input_no == 21
-        assert in20_steps[0].step_index < in21_steps[0].step_index
+        assert in20_steps[0].step_index < in20_steps[1].step_index < in21_steps[0].step_index
 
         assert "ElseIf StepKind(StepIdx)=3 Then" in pkg.basic_source
         assert "ElseIf StepKind(StepIdx)=4 Then" in pkg.basic_source

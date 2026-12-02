@@ -555,6 +555,12 @@ class MrAe20DualWheelSynthesizeRequest(BaseModel):
     wheel2_nominal_diameter_mm: float = Field(default=125.0, gt=50.0, le=250.0)
     spacer_width_mm: float = Field(default=4.5, ge=2.0, le=15.0)
     setter_offset_xyz_mm: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    faceoff_stock_mm: float = Field(default=0.10, ge=0.0, le=1.5)
+    pocket_x_approach_clearance_mm: float = Field(default=3.5, ge=0.5, le=40.0)
+    max_search_distance_mm: float = Field(default=8.5, ge=0.5, le=40.0)
+    probe_fast_feed_mm_min: float = Field(default=480.0, gt=5.0, le=5000.0)
+    probe_feed_mm_min: float = Field(default=60.0, gt=1.0, le=600.0)
+    probe_latch_feed_mm_min: Optional[float] = Field(default=None, gt=1.0, le=600.0)
     gash_quadrant_angle_deg: float = Field(default=28.0, ge=12.0, le=48.0)
     gash_axial_depth_mm: Optional[float] = Field(default=None, gt=0.1, le=4.0)
     rough_stock_mm: float = Field(default=0.08, ge=0.0, le=2.0)
@@ -4573,6 +4579,14 @@ def create_app(
                     and cached_cert_obj.targets.endface_u_max_mm is not None
                 ):
                     query_dict["u_max"] = float(cached_cert_obj.targets.endface_u_max_mm)
+                if (
+                    "reference_tip_z_mm" not in query_dict
+                    and cached_cert_obj is not None
+                    and cached_cert_obj.targets.reference_tip_z_mm is not None
+                ):
+                    query_dict["reference_tip_z_mm"] = float(
+                        cached_cert_obj.targets.reference_tip_z_mm
+                    )
         try:
             report = session.inspect_metrology(query_dict)
         except ValueError as exc:
@@ -4639,6 +4653,14 @@ def create_app(
                     and cached_cert_obj.targets.endface_u_max_mm is not None
                 ):
                     query_dict["u_max"] = float(cached_cert_obj.targets.endface_u_max_mm)
+                if (
+                    "reference_tip_z_mm" not in query_dict
+                    and cached_cert_obj is not None
+                    and cached_cert_obj.targets.reference_tip_z_mm is not None
+                ):
+                    query_dict["reference_tip_z_mm"] = float(
+                        cached_cert_obj.targets.reference_tip_z_mm
+                    )
         try:
             if session.pb_driver is not None:
                 report = session.pb_driver.plugin.inspect_result(query_dict)
@@ -6678,8 +6700,14 @@ def create_app(
                 if body.dressing_calibration is not None
                 else None
             )
+            eff_probe_latch_feed = (
+                float(body.probe_latch_feed_mm_min)
+                if body.probe_latch_feed_mm_min is not None
+                else float(body.probe_feed_mm_min)
+            )
             dw_params = MrAe20DualWheelCamParams(
                 cycle_mode=body.cycle_mode,
+                faceoff_stock_mm=body.faceoff_stock_mm,
                 verify_all_flutes_integrity=body.verify_all_flutes_integrity,
                 max_radial_runout_mm=body.max_radial_runout_mm,
                 max_radial_chip_mm=body.max_radial_chip_mm,
@@ -6694,6 +6722,10 @@ def create_app(
                 wheel2_width_mm=body.wheel2_width_mm,
                 spacer_width_mm=body.spacer_width_mm,
                 setter_offset_xyz_mm=body.setter_offset_xyz_mm,
+                pocket_x_approach_clearance_mm=body.pocket_x_approach_clearance_mm,
+                max_search_distance_mm=body.max_search_distance_mm,
+                probe_fast_feed_mm_min=body.probe_fast_feed_mm_min,
+                probe_feed_mm_min=eff_probe_latch_feed,
                 gash_quadrant_angle_deg=body.gash_quadrant_angle_deg,
                 gash_axial_depth_mm=body.gash_axial_depth_mm,
                 rough_stock_mm=body.rough_stock_mm,
@@ -6974,12 +7006,24 @@ def create_app(
         true_stickout_mm = float(syn_res.probing.nominal_stickout_mm) + float(
             body.stickout_offset_mm
         )
+        true_squared_stickout_mm = true_stickout_mm - float(
+            syn_res.probing.faceoff_stock_removed_mm
+        )
         stickout_err_um = round(
-            abs(float(syn_res.probing.measured_stickout_mm) - true_stickout_mm) * 1000.0,
+            abs(float(syn_res.probing.measured_stickout_mm) - true_squared_stickout_mm) * 1000.0,
             4,
         )
         sym_p = max(1e-6, float(syn_res.probing.symmetry_period_deg))
-        raw_c_diff = abs(float(syn_res.probing.c0_datum_deg) - float(body.actual_c0_deg)) % sym_p
+        d_eff_prob = max(0.5, float(syn_res.tool_recipe.effective_diameter_mm))
+        fo_removed = float(syn_res.probing.faceoff_stock_removed_mm)
+        c0_helix_shift_deg = (
+            360.0
+            * fo_removed
+            * math.tan(math.radians(float(syn_res.tool_recipe.helix_angle_deg)))
+            / (math.pi * d_eff_prob)
+        )
+        true_c0_at_squared_deg = float(body.actual_c0_deg) + c0_helix_shift_deg
+        raw_c_diff = abs(float(syn_res.probing.c0_datum_deg) - true_c0_at_squared_deg) % sym_p
         c0_err_deg = round(min(raw_c_diff, sym_p - raw_c_diff), 5)
         ax_ots = [
             float(st.overtravel_mm)
@@ -6993,6 +7037,10 @@ def create_app(
         ]
         payload["probing_summary"] = {
             "latched_x0_mm": syn_res.probing.latched_x0_axis_mm,
+            "raw_latched_x0_mm": syn_res.probing.raw_latched_x0_axis_mm,
+            "latched_x0_squared_mm": syn_res.probing.latched_x0_squared_axis_mm,
+            "raw_measured_stickout_mm": syn_res.probing.raw_measured_stickout_mm,
+            "faceoff_stock_removed_mm": syn_res.probing.faceoff_stock_removed_mm,
             "measured_stickout_mm": syn_res.probing.measured_stickout_mm,
             "nominal_stickout_mm": syn_res.probing.nominal_stickout_mm,
             "stickout_offset_measured_mm": syn_res.probing.stickout_offset_measured_mm,
@@ -7030,6 +7078,7 @@ def create_app(
             "x_axis_secondary_finish_mm": syn_res.x_axis_secondary_finish_mm,
             "min_y_inner_edge_mm": syn_res.min_y_inner_edge_mm,
             "used_y_step_traverse": syn_res.used_y_step_traverse,
+            "faceoff_removed_volume_mm3": syn_res.faceoff_removed_volume_mm3,
             "gash_removed_volume_mm3": syn_res.gash_removed_volume_mm3,
             "od_removed_volume_mm3": syn_res.od_removed_volume_mm3,
             "chamfer_removed_volume_mm3": syn_res.chamfer_removed_volume_mm3,

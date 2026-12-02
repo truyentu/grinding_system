@@ -438,9 +438,9 @@ def compile_air_cut_dry_run(
     if wp_solid is None and manifest.mounts and "workpiece" in manifest.mounts:
         rec = certification_report.tool_recipe
         wp_solid = build_workpiece_blank_solid(
-            WORKPIECE_ID,
             diameter_mm=float(rec.effective_diameter_mm),
-            length_mm=float(rec.effective_stickout_mm),
+            length_mm=float(rec.effective_length_mm),
+            stickout_mm=float(rec.effective_stickout_mm),
         )
 
     solver = KinematicTreeSolver(manifest)

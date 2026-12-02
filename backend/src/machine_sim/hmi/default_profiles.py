@@ -183,8 +183,8 @@ def _build_mr_ae20_dualwheel_profile() -> OperatorHmiProfile:
             "MR-AE20 Coaxial Dual-Wheel — Shop-Floor Operator HMI",
         ),
         subtitle=_lbl(
-            "Dò 2 Trạm IN20/IN21 · Mài Mặt Đầu + Thân Xoắn + Vát Góc · SMC604-BAS PVT",
-            "2-Station IN20/IN21 Probe · End-Face + Helical OD + Chamfer · SMC604-BAS PVT",
+            "Chu Trình 6 Bước Thực Tế (IN20×2 + IN21) · 2..6 Me Đều/Lệch · Mặt Đầu + Thân Xoắn · SMC604-BAS",
+            "6-Step Real Workflow (IN20×2 + IN21) · 2..6 Equal/Unequal Flutes · End-Face + Helical OD · SMC604-BAS",
         ),
         engineer_pin_sha256=hash_engineer_pin(DEFAULT_ENGINEER_PIN),
         default_air_cut_z_offset_mm=15.0,
@@ -204,9 +204,15 @@ def _build_mr_ae20_dualwheel_profile() -> OperatorHmiProfile:
                         "4_equal",
                         [
                             ("2_equal", "2 me chia đều (0°, 180°)", "2 Flutes Equal (0°, 180°)"),
+                            ("2_unequal", "2 me lệch (0°, 172°)", "2 Flutes Unequal (0°, 172°)"),
                             ("3_equal", "3 me chia đều (120°)", "3 Flutes Equal (120°)"),
+                            ("3_unequal", "3 me lệch (0/115/235°)", "3 Flutes Unequal (0/115/235°)"),
                             ("4_equal", "4 me chia đều (90°)", "4 Flutes Equal (90°)"),
                             ("4_unequal_85_95", "4 me lệch (0/85/180/265°)", "4 Flutes Unequal (0/85/180/265°)"),
+                            ("5_equal", "5 me chia đều (72°)", "5 Flutes Equal (72°)"),
+                            ("5_unequal", "5 me lệch (0/68/140/214/286°)", "5 Flutes Unequal (0/68/140/214/286°)"),
+                            ("6_equal", "6 me chia đều (60°)", "6 Flutes Equal (60°)"),
+                            ("6_unequal", "6 me lệch (0/56/120/176/240/296°)", "6 Flutes Unequal (0/56/120/176/240/296°)"),
                         ],
                         addr=402,
                     ),
@@ -214,9 +220,9 @@ def _build_mr_ae20_dualwheel_profile() -> OperatorHmiProfile:
                         "cycle_mode",
                         "Chế độ mài sửa chu trình",
                         "Regrind Cycle Mode",
-                        "complete_single_setup_regrind",
+                        "endface_only",
                         [
-                            ("endface_only", "Mài Mặt Đầu (Gash + Sec + Prim)", "End-Face Only (Gash + Sec + Prim)"),
+                            ("endface_only", "Mài Mặt Đầu 6 Bước (Vạt Z=0 + Gash + Sec + Prim)", "6-Step End-Face Only (Z=0 Face-Off + Gash + Sec + Prim)"),
                             ("helical_od_only", "Mài Thân Xoắn OD (Đá #2)", "Helical OD Relief Only (Wheel #2)"),
                             ("complete_single_setup_regrind", "Đại Tu Toàn Bộ + Vát Góc", "Complete Single-Setup Regrind + Chamfer"),
                         ],
@@ -233,6 +239,7 @@ def _build_mr_ae20_dualwheel_profile() -> OperatorHmiProfile:
                 label=_lbl("Lượng Mài Sửa & Công Nghệ Cắt", "Regrind Stock & Cutting Process"),
                 tab_target="recipe",
                 fields=[
+                    _f_num("faceoff_stock_mm", "Lượng mài phẳng mặt đầu (Op 1 Z=0)", "End-Face Squaring Stock (Op 1 Z=0)", 0.10, 0.00, 1.00, 0.01, "mm", addr=434),
                     _f_num("rough_stock_mm", "Lượng mài sửa (ăn dư)", "Regrind Stock Allowance", 0.08, 0.00, 0.80, 0.01, "mm", addr=412),
                     _f_num("rough_passes", "Số lượt mài thô", "Rough Passes", 1, 0, 10, 1, "pass", addr=414, reg_type="INT32"),
                     _f_num("finish_passes", "Số lượt mài tinh", "Finish Passes", 1, 1, 5, 1, "pass", addr=416, reg_type="INT32"),
@@ -252,6 +259,23 @@ def _build_mr_ae20_dualwheel_profile() -> OperatorHmiProfile:
                     _f_num("spacer_measured_width_mm", "Chiều dày thực vòng đệm Spacer", "Measured Spacer Gap Width", 4.5, 2.0, 15.0, 0.05, "mm", addr=428, pin=True),
                     _f_num("wheel1_bevel_angle_deg", "Góc côn Đá #1", "Wheel #1 Bevel Angle", 44.53, 20.0, 70.0, 0.1, "deg", addr=430, pin=True),
                     _f_num("stickout_offset_mm", "Bù chiều dài gá dao ΔX", "Mounting Stickout Offset ΔX", 0.0, -1.5, 1.5, 0.05, "mm", addr=432, pin=True),
+                ],
+            ),
+            HmiParameterGroup(
+                group_id="ae20_probe_origin_and_search",
+                label=_lbl(
+                    "Hiệu Chuẩn Vị Trí Gốc 2 Probe (LTC0/LTC1 so với Home & Đá) & Hành Trình Dò An Toàn",
+                    "2-Station Probe Origin (LTC0/LTC1 vs Home & Wheel) & Safe Search Calibration",
+                ),
+                tab_target="calibration",
+                fields=[
+                    _f_num("setter_offset_x_mm", "Bù vị trí gốc Probe theo X (so với Home/Đá)", "Probe Origin Offset X (vs Home/Wheel)", 0.0, -15.0, 15.0, 0.005, "mm", addr=436, pin=True),
+                    _f_num("setter_offset_y_mm", "Bù vị trí gốc Probe theo Y (so với Home/Đá)", "Probe Origin Offset Y (vs Home/Wheel)", 0.0, -15.0, 15.0, 0.005, "mm", addr=438, pin=True),
+                    _f_num("setter_offset_z_mm", "Bù cao độ gốc Probe theo Z (so với tâm Đá)", "Probe Origin Elevation Offset Z (vs Wheel Center)", 0.0, -15.0, 15.0, 0.005, "mm", addr=440, pin=True),
+                    _f_num("pocket_x_approach_clearance_mm", "Khoảng đệm dừng chạy nhanh trước Probe", "Rapid Approach Safety Clearance", 3.5, 0.5, 20.0, 0.1, "mm", addr=442, pin=True),
+                    _f_num("max_search_distance_mm", "Quãng đường bò tìm chạm tối đa", "Max Probe Search Distance", 8.0, 1.5, 25.0, 0.1, "mm", addr=444, pin=True),
+                    _f_num("probe_fast_feed_mm_min", "Tốc độ tiếp cận dò thô (F_fast)", "Probe Coarse Approach Feed (F_fast)", 480.0, 60.0, 3000.0, 10.0, "mm/min", addr=446, pin=True),
+                    _f_num("probe_latch_feed_mm_min", "Tốc độ bò chạm chốt tinh (F_latch)", "Probe Fine Latch Feed (F_latch)", 60.0, 5.0, 300.0, 5.0, "mm/min", addr=448, pin=True),
                 ],
             ),
         ],
@@ -930,32 +954,36 @@ def build_mr_ae20_cam_params_from_hmi_values(
         seed = best_match
 
     flute_mode = str(hmi_values.get("flute_mode", "4_equal"))
-    if flute_mode == "2_equal":
-        flutes = [0.0, 180.0]
-        n_flutes = 2
-    elif flute_mode == "3_equal":
-        flutes = [0.0, 120.0, 240.0]
-        n_flutes = 3
-    elif flute_mode == "4_unequal_85_95":
-        flutes = [0.0, 85.0, 180.0, 265.0]
-        n_flutes = 4
-    else:
-        flutes = [0.0, 90.0, 180.0, 270.0]
-        n_flutes = 4
+    flute_table: Dict[str, List[float]] = {
+        "2_equal": [0.0, 180.0],
+        "2_unequal": [0.0, 172.0],
+        "3_equal": [0.0, 120.0, 240.0],
+        "3_unequal": [0.0, 115.0, 235.0],
+        "4_equal": [0.0, 90.0, 180.0, 270.0],
+        "4_unequal_85_95": [0.0, 85.0, 180.0, 265.0],
+        "5_equal": [0.0, 72.0, 144.0, 216.0, 288.0],
+        "5_unequal": [0.0, 68.0, 140.0, 214.0, 286.0],
+        "6_equal": [0.0, 60.0, 120.0, 180.0, 240.0, 300.0],
+        "6_unequal": [0.0, 56.0, 120.0, 176.0, 240.0, 296.0],
+    }
+    flutes = list(flute_table.get(flute_mode, [0.0, 90.0, 180.0, 270.0]))
+    n_flutes = len(flutes)
 
-    raw_mode = str(hmi_values.get("cycle_mode", "complete_single_setup_regrind"))
+    raw_mode = str(hmi_values.get("cycle_mode", "endface_only"))
     cycle_mode: MrAe20DualWheelCycleMode = (
         raw_mode  # type: ignore[assignment]
         if raw_mode in ("endface_only", "helical_od_only", "complete_single_setup_regrind")
-        else "complete_single_setup_regrind"
+        else "endface_only"
     )
 
     helix = float(hmi_values.get("helix_angle_deg", seed.helix_angle_deg))
+    default_land_ratio = 0.082 if n_flutes >= 5 else 0.095
+    default_land_cap = 0.95 if n_flutes >= 5 else 1.15
     land_w = round(
         float(
             hmi_values.get(
                 "primary_land_width_mm",
-                max(0.45, min(1.15, 0.095 * diam)),
+                max(0.42, min(default_land_cap, default_land_ratio * diam)),
             )
         ),
         4,
@@ -980,12 +1008,14 @@ def build_mr_ae20_cam_params_from_hmi_values(
         )
     )
 
-    resolved_recipe = seed.model_copy(
-        update={
+    resolved_recipe = GrinderToolRecipe.model_validate(
+        {
+            **seed.model_dump(mode="python"),
             "diameter_mm": diam,
             "measured_diameter_mm": diam,
             "num_flutes": n_flutes,
             "flute_c_angles_deg": flutes,
+            "pitch_mode": "unequal" if "unequal" in flute_mode else "equal",
             "helix_angle_deg": helix,
             "flute_length_mm": flute_len,
             "primary_land_width_mm": land_w,
@@ -1013,8 +1043,21 @@ def build_mr_ae20_cam_params_from_hmi_values(
         spacer_width_mm=spacer_w,
     )
 
+    setter_offset_xyz = (
+        float(hmi_values.get("setter_offset_x_mm", 0.0)),
+        float(hmi_values.get("setter_offset_y_mm", 0.0)),
+        float(hmi_values.get("setter_offset_z_mm", 0.0)),
+    )
+    latch_feed = float(
+        hmi_values.get(
+            "probe_latch_feed_mm_min",
+            hmi_values.get("probe_feed_mm_min", 60.0),
+        )
+    )
+
     cam_params = MrAe20DualWheelCamParams(
         cycle_mode=cycle_mode,
+        faceoff_stock_mm=float(hmi_values.get("faceoff_stock_mm", 0.10)),
         verify_all_flutes_integrity=bool(hmi_values.get("verify_all_flutes_integrity", False)),
         dressing_calibration=dressing_cal,
         include_corner_chamfer=bool(hmi_values.get("include_corner_chamfer", False))
@@ -1028,6 +1071,13 @@ def build_mr_ae20_cam_params_from_hmi_values(
         wheel2_width_mm=w2_width,
         wheel1_bevel_angle_deg=bevel_deg,
         spacer_width_mm=spacer_w,
+        setter_offset_xyz_mm=setter_offset_xyz,
+        pocket_x_approach_clearance_mm=float(
+            hmi_values.get("pocket_x_approach_clearance_mm", 3.5)
+        ),
+        max_search_distance_mm=float(hmi_values.get("max_search_distance_mm", 8.5)),
+        probe_fast_feed_mm_min=float(hmi_values.get("probe_fast_feed_mm_min", 480.0)),
+        probe_feed_mm_min=latch_feed,
         rough_stock_mm=float(hmi_values.get("rough_stock_mm", 0.08)),
         rough_passes=int(hmi_values.get("rough_passes", 1)),
         finish_passes=int(hmi_values.get("finish_passes", 1)),

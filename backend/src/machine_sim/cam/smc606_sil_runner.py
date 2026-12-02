@@ -293,9 +293,11 @@ def run_smc606_closed_loop_sil(
     sync_engine: Optional[PlcLiveSyncEngine] = None
 
     total_scans = 0
-    ltc0_expected = any(s.phase == "probe_search_ltc0" for s in plan.segments)
+    expected_in20_count = sum(1 for s in plan.segments if s.phase == "probe_search_ltc0")
+    ltc0_expected = expected_in20_count > 0
     ltc1_expected = any(s.phase == "probe_search_ltc1" for s in plan.segments)
     probe_expected = ltc0_expected or ltc1_expected
+    in20_latch_count = 0
     ltc0_latched = False
     ltc1_latched = False
     probe_latched = False
@@ -349,6 +351,9 @@ def run_smc606_closed_loop_sil(
         unsafe_sil_tool_change = False
 
         for seg in plan.segments:
+            if seg.arm_probe:
+                # Ensure any prior cutting stroke (e.g. Step 2 Op 1 Face-Off) is flushed & synced to VirtualSensorEngine!
+                session.flush_plc_sil_stroke()
             seg_pkt = str(seg.active_pocket).strip().upper() if seg.active_pocket else None
             if seg_pkt and seg_pkt in pocket_wheel_assets and seg_pkt != active_sil_pocket:
                 if seg.spindle_on:
@@ -382,7 +387,11 @@ def run_smc606_closed_loop_sil(
                     and "B" not in manifest.axis_mapping
                     and float(seg.rotary_span_deg) <= 2.2
                 )
-                rot_step_deg = 2.5 if is_multiwheel_plan else 2.0
+                rot_step_deg = (
+                    15.0
+                    if seg.phase == "faceoff_pass"
+                    else (2.5 if is_multiwheel_plan else 2.0)
+                )
                 base_cut_sub = (
                     1
                     if (is_multiwheel_plan or is_pre_segmented_helix)
@@ -467,7 +476,8 @@ def run_smc606_closed_loop_sil(
                         probe_latched = True
                         probe_released = False
                         if seg.phase == "probe_search_ltc0":
-                            ltc0_latched = True
+                            in20_latch_count += 1
+                            ltc0_latched = in20_latch_count >= expected_in20_count
                             ltc0_released = False
                             active_station_waiting_release = "ltc0"
                         else:
@@ -595,6 +605,8 @@ def run_smc606_closed_loop_sil(
             }
             if ef_u_max is not None:
                 ef_q["u_max"] = ef_u_max
+            if resolved_targets.reference_tip_z_mm is not None:
+                ef_q["reference_tip_z_mm"] = float(resolved_targets.reference_tip_z_mm)
             met = post_plugin.inspect_result(ef_q)
             m_prim = met.get("primary_clearance_deg")
             m_sec = met.get("secondary_clearance_deg")

@@ -356,23 +356,28 @@ export function buildOperatorCamRequestForGrinder(
   const helix = Number(values.helix_angle_deg ?? 35);
 
   const fluteMode = String(values.flute_mode ?? "4_equal");
-  const fluteAngles =
-    fluteMode === "2_equal"
-      ? [0, 180]
-      : fluteMode === "3_equal"
-        ? [0, 120, 240]
-        : fluteMode === "4_unequal_85_95"
-          ? [0, 85, 180, 265]
-          : [0, 90, 180, 270];
+  const fluteModeTable: Record<string, number[]> = {
+    "2_equal": [0, 180],
+    "2_unequal": [0, 172],
+    "3_equal": [0, 120, 240],
+    "3_unequal": [0, 115, 235],
+    "4_equal": [0, 90, 180, 270],
+    "4_unequal_85_95": [0, 85, 180, 265],
+    "5_equal": [0, 72, 144, 216, 288],
+    "5_unequal": [0, 68, 140, 214, 286],
+    "6_equal": [0, 60, 120, 180, 240, 300],
+    "6_unequal": [0, 56, 120, 176, 240, 296],
+  };
+  const fluteAngles = fluteModeTable[fluteMode] ?? [0, 90, 180, 270];
 
   if (machineId === "mr_ae20_dualwheel_grinder") {
-    const rawSub = String(values.cycle_mode ?? "complete_single_setup_regrind");
+    const rawSub = String(values.cycle_mode ?? "endface_only");
     const cycleMode =
       rawSub === "endface_only" ||
       rawSub === "helical_od_only" ||
       rawSub === "complete_single_setup_regrind"
         ? rawSub
-        : "complete_single_setup_regrind";
+        : "endface_only";
 
     const panme = computeDualWheelMicrometerPreview({
       wheel1MeasuredDiameterMm: Number(values.wheel1_measured_diameter_mm ?? 120.0),
@@ -382,6 +387,8 @@ export function buildOperatorCamRequestForGrinder(
     });
     const minStickout = cycleMode === "endface_only" ? 38.0 : 58.0;
     const stickout = Math.max(minStickout, Math.round((34 + 2.4 * diam) * 100) / 100);
+    const landRatio = fluteAngles.length >= 5 ? 0.082 : 0.095;
+    const landCap = fluteAngles.length >= 5 ? 0.95 : 1.15;
 
     return {
       endpointKind: "mr_ae20_dualwheel",
@@ -401,12 +408,13 @@ export function buildOperatorCamRequestForGrinder(
           primary_clearance_deg: 8.0,
           secondary_clearance_deg: 20.0,
           primary_land_width_mm:
-            Math.round(Math.max(0.45, Math.min(1.15, 0.095 * diam)) * 1000) /
+            Math.round(Math.max(0.42, Math.min(landCap, landRatio * diam)) * 1000) /
             1000,
         },
         flute_c_angles_deg: fluteAngles,
         helix_angle_deg: Number.isFinite(helix) ? helix : 35,
         cycle_mode: cycleMode,
+        faceoff_stock_mm: Math.max(0, Number(values.faceoff_stock_mm ?? 0.10)),
         verify_all_flutes_integrity: Boolean(
           values.verify_all_flutes_integrity ?? false,
         ),
@@ -416,6 +424,27 @@ export function buildOperatorCamRequestForGrinder(
         chamfer_width_mm: Number(values.chamfer_width_mm ?? 0.35),
         chamfer_angle_deg: Number(values.chamfer_angle_deg ?? 45.0),
         stickout_offset_mm: Number(values.stickout_offset_mm ?? 0.0),
+        setter_offset_xyz_mm: [
+          Number(values.setter_offset_x_mm ?? 0.0),
+          Number(values.setter_offset_y_mm ?? 0.0),
+          Number(values.setter_offset_z_mm ?? 0.0),
+        ],
+        pocket_x_approach_clearance_mm: Math.max(
+          0.5,
+          Number(values.pocket_x_approach_clearance_mm ?? 3.5),
+        ),
+        max_search_distance_mm: Math.max(
+          0.5,
+          Number(values.max_search_distance_mm ?? 8.0),
+        ),
+        probe_fast_feed_mm_min: Math.max(
+          20.0,
+          Number(values.probe_fast_feed_mm_min ?? 480.0),
+        ),
+        probe_latch_feed_mm_min: Math.max(
+          5.0,
+          Number(values.probe_latch_feed_mm_min ?? 60.0),
+        ),
         wheel1_wear_mm: panme.wheel1WearMm,
         wheel2_wear_mm: panme.wheel2WearMm,
         wheel2_width_mm: panme.wheel2WidthMm,

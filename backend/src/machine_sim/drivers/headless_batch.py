@@ -438,6 +438,18 @@ class ConservativeCollisionEvaluator:
                     continue
                 self._candidate_pairs.append((a, b))
 
+    def refresh_dynamic_solid(self, body_id: str, solid: LinkSolid) -> None:
+        """Refresh geometry/AABB/KDTree cache for a dynamically modified solid (e.g. cut stock)."""
+        self._geom_caches[body_id] = _build_body_geom_cache(
+            solid,
+            is_box=False,
+            kdtree=self.engine._local_kdtrees.get(body_id),
+            tri_cache=self.engine._local_tri_caches.get(body_id),
+        )
+        stale_keys = [k for k in self._pair_certs if body_id in k]
+        for k in stale_keys:
+            self._pair_certs.pop(k, None)
+
     def exact_pair_overlap(
         self,
         a: str,
@@ -1085,6 +1097,7 @@ class HeadlessBatchRunner:
         self.sensors = sensors
         self.solids: Dict[str, LinkSolid] = solids or {}
         self.workpiece_solid = workpiece_solid
+        self._initial_workpiece_solid = workpiece_solid
         self.cycle_name = cycle_name
         self.process_plugin = process_plugin
         self.nominal_fps = max(1.0, float(nominal_fps))
@@ -1102,6 +1115,7 @@ class HeadlessBatchRunner:
                 spindle_on=f.spindle_on,
                 is_rapid=f.is_rapid,
                 arm_probe=f.arm_probe,
+                source_line=f.source_line,
             )
             for f in frames
         ]
@@ -1199,6 +1213,7 @@ class HeadlessBatchRunner:
                 spindle_on=f.spindle_on,
                 is_rapid=f.is_rapid,
                 arm_probe=f.arm_probe,
+                source_line=f.source_line,
             )
             for f in self._initial_frames_template
         ]
@@ -1339,14 +1354,145 @@ class HeadlessBatchRunner:
         self,
         *,
         metrology_query: Optional[Mapping[str, Any]] = None,
+        _reset_plugin: bool = True,
     ) -> BatchReport:
         """Execute every frame from start to finish without stopping early on crashes."""
         t_start = time.perf_counter()
         self._restore_frames()
-        if self.process_plugin is not None:
-            self.process_plugin.reset()
+        if _reset_plugin:
+            if self.process_plugin is not None:
+                self.process_plugin.reset()
+            if self._initial_workpiece_solid is not None:
+                self.workpiece_solid = self._initial_workpiece_solid
+                self.collision.set_dynamic_solid(
+                    WORKPIECE_ID, self._initial_workpiece_solid, mount_name="workpiece"
+                )
+                self.sensors.set_dynamic_solid(
+                    WORKPIECE_ID, self._initial_workpiece_solid, mount_name="workpiece"
+                )
+                self._evaluator.refresh_dynamic_solid(WORKPIECE_ID, self._initial_workpiece_solid)
 
         n_frames = len(self.frames)
+        if _reset_plugin and self.process_plugin is not None and n_frames > 0:
+            stage_ranges: List[Tuple[int, int]] = []
+            st_start = 0
+            saw_cut = False
+            for idx_s, rec_s in enumerate(self.frames):
+                if rec_s.spindle_on and (not rec_s.is_rapid):
+                    saw_cut = True
+                elif saw_cut and rec_s.arm_probe:
+                    stage_ranges.append((st_start, idx_s))
+                    st_start = idx_s
+                    saw_cut = False
+            stage_ranges.append((st_start, n_frames))
+
+            if len(stage_ranges) > 1:
+                all_probes: List[ProbeTriggerEvent] = []
+                all_violations: List[BatchViolation] = []
+                tot_crit = 0
+                tot_adv = 0
+                tot_guard = 0
+                tot_proc = 0
+                min_clr: Optional[float] = None
+                cur_wp = self.workpiece_solid
+
+                for st_idx, (s_f, e_f) in enumerate(stage_ranges):
+                    stage_start_ax = (
+                        dict(self.frames[s_f - 1].axes) if s_f > 0 else dict(self._start_axes)
+                    )
+                    sub_frames = self.frames[s_f:e_f]
+                    sub_runner = HeadlessBatchRunner(
+                        manifest=self.manifest,
+                        solver=self.solver,
+                        collision=self.collision,
+                        sensors=self.sensors,
+                        frames=sub_frames,
+                        solids=self.solids,
+                        workpiece_solid=cur_wp,
+                        cycle_name=f"{self.cycle_name}:stage{st_idx}",
+                        start_axes=stage_start_ax,
+                        process_plugin=self.process_plugin,
+                        nominal_fps=self.nominal_fps,
+                    )
+                    sub_rep = sub_runner.run(_reset_plugin=False)
+                    for loc_i, r_rec in enumerate(sub_runner.frames):
+                        r_rec.frame_index = s_f + loc_i
+                        self.frames[s_f + loc_i] = r_rec
+                    all_probes.extend(sub_rep.probe_events)
+                    tot_crit += int(sub_rep.critical_crash_count)
+                    tot_adv += int(sub_rep.advisory_count)
+                    tot_guard += int(sub_rep.guard_trip_count)
+                    tot_proc += int(sub_rep.process_contact_frames)
+                    if sub_rep.min_clearance_mm is not None:
+                        min_clr = (
+                            sub_rep.min_clearance_mm
+                            if min_clr is None
+                            else min(min_clr, sub_rep.min_clearance_mm)
+                        )
+                    for sv in sub_rep.violations:
+                        all_violations.append(
+                            BatchViolation(
+                                frame_index=s_f + int(sv.frame_index),
+                                segment_index=sv.segment_index,
+                                label=sv.label,
+                                a=sv.a,
+                                b=sv.b,
+                                level=sv.level,
+                                severity=sv.severity,
+                                overlap_volume_mm3=sv.overlap_volume_mm3,
+                                message=sv.message,
+                                point=sv.point,
+                                axes=dict(sv.axes),
+                            )
+                        )
+
+                    # Synchronize dynamically cut stock mesh to CollisionEngine & VirtualSensorEngine
+                    if (st_idx + 1) < len(stage_ranges) and hasattr(
+                        self.process_plugin, "get_link_solid"
+                    ):
+                        cut_solid = self.process_plugin.get_link_solid()
+                        if cut_solid is not None:
+                            cur_wp = cut_solid
+                            self.workpiece_solid = cut_solid
+                            self.collision.set_dynamic_solid(
+                                WORKPIECE_ID, cut_solid, mount_name="workpiece"
+                            )
+                            self.sensors.set_dynamic_solid(
+                                WORKPIECE_ID, cut_solid, mount_name="workpiece"
+                            )
+                            self._evaluator.refresh_dynamic_solid(WORKPIECE_ID, cut_solid)
+
+                rem_v = float(self.process_plugin.removed_volume_mm3)
+                rem_stock = float(self.process_plugin.remaining_volume_mm3)
+                met_rep = (
+                    self.process_plugin.inspect_result(dict(metrology_query))
+                    if metrology_query is not None
+                    else None
+                )
+                elapsed_s = max(1e-9, time.perf_counter() - t_start)
+                sim_dur_s = float(n_frames) / self.nominal_fps
+                staged_report = BatchReport(
+                    machine_id=self.manifest.machine_id,
+                    cycle_name=self.cycle_name,
+                    total_frames=n_frames,
+                    total_frames_executed=n_frames,
+                    has_critical_crash=tot_crit > 0,
+                    critical_crash_count=tot_crit,
+                    advisory_count=tot_adv,
+                    guard_trip_count=tot_guard,
+                    process_contact_frames=tot_proc,
+                    violations=all_violations,
+                    min_clearance_mm=min_clr,
+                    probe_events=all_probes,
+                    removed_volume_mm3=rem_v,
+                    remaining_volume_mm3=rem_stock,
+                    metrology_report=met_rep,
+                    elapsed_wall_s=elapsed_s,
+                    simulated_duration_s=sim_dur_s,
+                    speedup_factor=sim_dur_s / elapsed_s,
+                )
+                self.last_report = staged_report
+                return staged_report
         link_poses_batch, mount_poses_batch = _batch_solve_rigid_fk(self.solver, self.frames)
         probe_events, latched_segments = self._resolve_probes_in_place(
             link_poses_batch, mount_poses_batch

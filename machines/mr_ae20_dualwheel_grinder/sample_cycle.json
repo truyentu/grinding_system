@@ -1,5 +1,5 @@
 {
-  "cycle_name": "MR-AE20 Real Dual-Wheel 2-Station Probing & Gash-Secondary-Primary Demo",
+  "cycle_name": "MR-AE20 Real 6-Step Motor-Top Probe -> Z=0 Face-Off -> Re-Probe -> Rotary Probe -> Gash -> Dual-Relief Demo",
   "workpiece": {
     "diameter_mm": 12.0,
     "length_mm": 75.0,
@@ -7,132 +7,196 @@
   },
   "waypoints": [
     {
-      "label": "1. Load Pose",
+      "label": "0. Home Load Pose",
       "axes": { "X": -120.0, "Y": 0.0, "Z": 65.0, "C": 0.0 },
+      "spindle_on": false,
+      "is_rapid": true,
+      "arm_probe": false,
+      "steps": 8
+    },
+    {
+      "label": "1A. Step 1 — Motor-Top LTC0 (IN20) Rapid Approach (q_Z=-45.8)",
+      "axes": { "X": -13.0, "Y": -68.0, "Z": -45.8, "C": 0.0 },
+      "spindle_on": false,
+      "is_rapid": true,
+      "arm_probe": false,
+      "steps": 14
+    },
+    {
+      "label": "1B. Step 1 — Probe 1 Pass 1 Latch X0_raw (LTC0 / IN20)",
+      "axes": { "X": -9.2, "Y": -68.0, "Z": -45.8, "C": 0.0 },
+      "spindle_on": false,
+      "is_rapid": false,
+      "arm_probe": true,
+      "steps": 24
+    },
+    {
+      "label": "1C. Step 1 — Retract -X From LTC0",
+      "axes": { "X": -22.0, "Y": -68.0, "Z": -45.8, "C": 0.0 },
+      "spindle_on": false,
+      "is_rapid": true,
+      "arm_probe": false,
+      "steps": 8
+    },
+    {
+      "label": "2A. Step 2 — Raise Z UP +45.8 to q_Z=0.0 & Align Flat Wheel #2 (M3)",
+      "axes": { "X": -45.0, "Y": 1.0, "Z": 0.0, "C": 0.0 },
+      "spindle_on": true,
+      "is_rapid": true,
+      "arm_probe": false,
+      "steps": 12
+    },
+    {
+      "label": "2B. Step 2 — Op 1 Flat End-Face Approach",
+      "axes": { "X": -37.38, "Y": 1.0, "Z": 0.0, "C": 0.0 },
+      "spindle_on": true,
+      "is_rapid": false,
+      "arm_probe": false,
+      "steps": 12
+    },
+    {
+      "label": "2C. Step 2 — Op 1 Flat End-Face Squaring C+360 deg at q_Z=0.0",
+      "axes": { "X": -37.38, "Y": 1.0, "Z": 0.0, "C": 360.0 },
+      "spindle_on": true,
+      "is_rapid": false,
+      "arm_probe": false,
+      "steps": 36
+    },
+    {
+      "label": "2D. Step 2 — Retract -X & Spindle OFF (M5)",
+      "axes": { "X": -45.0, "Y": 1.0, "Z": 0.0, "C": 360.0 },
+      "spindle_on": false,
+      "is_rapid": true,
+      "arm_probe": false,
+      "steps": 8
+    },
+    {
+      "label": "3A. Step 3 — Lower Z to -45.8 & Rapid Near Squared Face (M5)",
+      "axes": { "X": -11.6, "Y": -68.0, "Z": -45.8, "C": 360.0 },
+      "spindle_on": false,
+      "is_rapid": true,
+      "arm_probe": false,
+      "steps": 12
+    },
+    {
+      "label": "3B. Step 3 — Probe 1 Pass 2 Fine Latch X0_squared (LTC0 / IN20)",
+      "axes": { "X": -9.2, "Y": -68.0, "Z": -45.8, "C": 360.0 },
+      "spindle_on": false,
+      "is_rapid": false,
+      "arm_probe": true,
+      "steps": 24
+    },
+    {
+      "label": "3C. Step 3 — Retract -X From LTC0",
+      "axes": { "X": -22.0, "Y": -68.0, "Z": -45.8, "C": 360.0 },
+      "spindle_on": false,
+      "is_rapid": true,
+      "arm_probe": false,
+      "steps": 8
+    },
+    {
+      "label": "4A. Step 4 — Align Station 2 LTC1 Outside Pocket at Safe High Z",
+      "axes": { "X": -22.0, "Y": -39.0, "Z": -35.0, "C": 360.0 },
       "spindle_on": false,
       "is_rapid": true,
       "arm_probe": false,
       "steps": 10
     },
     {
-      "label": "2. Station 1 Axial Setter Approach",
-      "axes": { "X": -19.0, "Y": 95.0, "Z": 40.0, "C": 0.0 },
-      "spindle_on": false,
-      "is_rapid": true,
-      "arm_probe": false,
-      "steps": 15
-    },
-    {
-      "label": "3. Station 1 Probe X0 (LTC0 / IN20)",
-      "axes": { "X": -15.2, "Y": 95.0, "Z": 40.0, "C": 0.0 },
+      "label": "4B. Step 4 (1/5) — Enter +X Into Lower-Left Recess at Safe High Z",
+      "axes": { "X": -2.0, "Y": -39.0, "Z": -35.0, "C": 360.0 },
       "spindle_on": false,
       "is_rapid": false,
-      "arm_probe": true,
-      "steps": 25
-    },
-    {
-      "label": "4. Retract & Align Station 2 Safe High Z",
-      "axes": { "X": -25.0, "Y": 95.0, "Z": 8.0, "C": 0.0 },
-      "spindle_on": false,
-      "is_rapid": true,
       "arm_probe": false,
-      "steps": 12
+      "steps": 10
     },
     {
-      "label": "5. Station 2 Enter +X Pocket at Safe High Z",
-      "axes": { "X": 4.0, "Y": 95.0, "Z": 8.0, "C": 0.0 },
-      "spindle_on": false,
-      "is_rapid": true,
-      "arm_probe": false,
-      "steps": 12
-    },
-    {
-      "label": "6. Station 2 Probe Touch Pad (LTC1 / IN21)",
-      "axes": { "X": 4.0, "Y": 95.0, "Z": -0.6, "C": 0.0 },
+      "label": "4C. Step 4 (2-3/5) — Latch LTC1 Horizontal Blade (IN21)",
+      "axes": { "X": -2.0, "Y": -39.0, "Z": -39.6, "C": 360.0 },
       "spindle_on": false,
       "is_rapid": false,
       "arm_probe": true,
       "steps": 20
     },
     {
-      "label": "7. Mandatory +Z Lift Clear Before -X Retract",
-      "axes": { "X": 4.0, "Y": 95.0, "Z": 8.0, "C": 0.0 },
+      "label": "4D. Step 4 (4/5) — Mandatory +Z Lift Clear Before -X Retract",
+      "axes": { "X": -2.0, "Y": -39.0, "Z": -35.0, "C": 360.0 },
+      "spindle_on": false,
+      "is_rapid": true,
+      "arm_probe": false,
+      "steps": 8
+    },
+    {
+      "label": "4E. Step 4 (5/5) — Safe -X Retract Out of Pocket",
+      "axes": { "X": -45.0, "Y": -39.0, "Z": -35.0, "C": 360.0 },
       "spindle_on": false,
       "is_rapid": true,
       "arm_probe": false,
       "steps": 10
     },
     {
-      "label": "8. Safe -X Retract From Station 2 & Align Wheel #1",
-      "axes": { "X": -45.0, "Y": 22.0, "Z": 28.0, "C": 0.0 },
+      "label": "5A. Step 5 — Raise Z > 0 & Align Outer Sharp Wheel #1 (M3)",
+      "axes": { "X": -45.0, "Y": 21.1, "Z": 30.6, "C": 428.0 },
       "spindle_on": true,
       "is_rapid": true,
       "arm_probe": false,
-      "steps": 15
+      "steps": 14
     },
     {
-      "label": "9. Phase 2A Wheel #1 (+Y) Lower-Quadrant End-Face Gash",
-      "axes": { "X": -29.2, "Y": 22.0, "Z": 28.0, "C": 0.0 },
+      "label": "5B. Step 5 — Op 2 End-Face Center Gash on Wheel #1",
+      "axes": { "X": -27.2, "Y": 21.1, "Z": 30.6, "C": 428.0 },
       "spindle_on": true,
       "is_rapid": false,
       "arm_probe": false,
-      "steps": 18
+      "steps": 16
     },
     {
-      "label": "10. Feed Backoff From Wheel #1",
-      "axes": { "X": -42.0, "Y": 22.0, "Z": 28.0, "C": 0.0 },
+      "label": "5C. Step 5 — Retract -X From Wheel #1",
+      "axes": { "X": -45.0, "Y": 21.1, "Z": 30.6, "C": 428.0 },
       "spindle_on": true,
       "is_rapid": false,
       "arm_probe": false,
       "steps": 10
     },
     {
-      "label": "11. Shift to Wheel #2 (-Y 1A1) Secondary Low-Z",
-      "axes": { "X": -42.0, "Y": -0.3, "Z": -22.5, "C": 0.0 },
+      "label": "6A. Step 6 — Shift to Inner Flat Wheel #2 Secondary Low-Z",
+      "axes": { "X": -45.0, "Y": -0.3, "Z": -22.5, "C": 540.0 },
       "spindle_on": true,
       "is_rapid": true,
       "arm_probe": false,
       "steps": 12
     },
     {
-      "label": "12. Phase 2B Wheel #2 Secondary Clearance Plunge",
-      "axes": { "X": -33.7, "Y": -0.3, "Z": -22.5, "C": 0.0 },
+      "label": "6B. Step 6 — Op 3A Secondary Clearance alpha2",
+      "axes": { "X": -33.6, "Y": -0.3, "Z": -22.5, "C": 540.0 },
       "spindle_on": true,
       "is_rapid": false,
       "arm_probe": false,
-      "steps": 18
+      "steps": 16
     },
     {
-      "label": "13. Feed Backoff & Shift to Wheel #2 Primary Mid-Z",
-      "axes": { "X": -42.0, "Y": -0.3, "Z": -9.2, "C": 0.0 },
+      "label": "6C. Step 6 — Backoff & Nudge Z Up to Primary Mid-Z",
+      "axes": { "X": -45.0, "Y": -0.3, "Z": -9.2, "C": 540.0 },
       "spindle_on": true,
       "is_rapid": false,
       "arm_probe": false,
       "steps": 10
     },
     {
-      "label": "14. Phase 2C Wheel #2 Primary Clearance Wipe",
-      "axes": { "X": -36.9, "Y": -0.3, "Z": -9.2, "C": 0.0 },
+      "label": "6D. Step 6 — Op 3B Primary Clearance alpha1 Wiping 0-deg Flat",
+      "axes": { "X": -36.8, "Y": -0.3, "Z": -9.2, "C": 540.0 },
       "spindle_on": true,
       "is_rapid": false,
       "arm_probe": false,
-      "steps": 18
+      "steps": 16
     },
     {
-      "label": "15. Feed Backoff Clear of Wheel #2",
-      "axes": { "X": -45.0, "Y": -0.3, "Z": -9.2, "C": 0.0 },
-      "spindle_on": true,
-      "is_rapid": false,
-      "arm_probe": false,
-      "steps": 8
-    },
-    {
-      "label": "16. Rapid Return Load Pose",
-      "axes": { "X": -120.0, "Y": 0.0, "Z": 65.0, "C": 0.0 },
+      "label": "6E. Step 6 — Feed Backoff & Return Home (M5)",
+      "axes": { "X": -120.0, "Y": 0.0, "Z": 65.0, "C": 540.0 },
       "spindle_on": false,
       "is_rapid": true,
       "arm_probe": false,
-      "steps": 15
+      "steps": 14
     }
   ]
 }

@@ -44,7 +44,7 @@
       "id": "y_saddle",
       "geometry": {
         "type": "box",
-        "size": [320.0, 220.0, 36.0],
+        "size": [210.0, 220.0, 36.0],
         "color_hex": "#475569"
       },
       "visibility_group": "ACTUATOR",
@@ -54,7 +54,7 @@
       "id": "x_table",
       "geometry": {
         "type": "box",
-        "size": [240.0, 200.0, 34.0],
+        "size": [156.0, 190.0, 34.0],
         "color_hex": "#64748b"
       },
       "visibility_group": "ACTUATOR",
@@ -95,7 +95,7 @@
       "id": "z_slide_head",
       "geometry": {
         "type": "box",
-        "size": [130.0, 120.0, 120.0],
+        "size": [120.0, 120.0, 80.0],
         "color_hex": "#0f172a"
       },
       "visibility_group": "ACTUATOR",
@@ -132,16 +132,14 @@
       "geometry": {
         "type": "extruded_profile",
         "profile_xy": [
-          [-10.0, -18.0],
-          [18.0, -18.0],
-          [18.0, 32.0],
-          [-18.0, 32.0],
-          [-18.0, 22.0],
-          [8.0, 22.0],
-          [8.0, -10.0],
-          [-10.0, -10.0]
+          [9.5, 0.0],
+          [29.0, 0.0],
+          [29.0, 25.0],
+          [-28.0, 25.0],
+          [-28.0, 17.5],
+          [9.5, 17.5]
         ],
-        "extrude_depth": 22.0,
+        "extrude_depth": 34.0,
         "color_hex": "#334155"
       },
       "visibility_group": "SENSOR",
@@ -151,8 +149,8 @@
       "id": "ltc0_axial_setter",
       "geometry": {
         "type": "cylinder",
-        "radius": 11.0,
-        "length": 16.0,
+        "radius": 4.5,
+        "length": 6.0,
         "sections": 64,
         "color_hex": "#ef4444"
       },
@@ -163,7 +161,7 @@
       "id": "ltc1_rotary_setter",
       "geometry": {
         "type": "box",
-        "size": [0.4, 14.0, 0.6],
+        "size": [0.4, 9.5, 1.2],
         "color_hex": "#f59e0b"
       },
       "visibility_group": "SENSOR",
@@ -184,7 +182,7 @@
       "type": "prismatic",
       "parent": "base",
       "child": "y_saddle",
-      "origin_xyz": [-90.0, 0.0, 43.0],
+      "origin_xyz": [-145.0, 0.0, 43.0],
       "origin_rpy": [0.0, 0.0, 0.0],
       "axis": [0.0, 1.0, 0.0],
       "limits": [-140.0, 140.0],
@@ -195,7 +193,7 @@
       "type": "prismatic",
       "parent": "y_saddle",
       "child": "x_table",
-      "origin_xyz": [0.0, 0.0, 35.0],
+      "origin_xyz": [35.0, 0.0, 35.0],
       "origin_rpy": [0.0, 0.0, 0.0],
       "axis": [1.0, 0.0, 0.0],
       "limits": [-150.0, 140.0],
@@ -206,7 +204,7 @@
       "type": "fixed",
       "parent": "x_table",
       "child": "c_workhead",
-      "origin_xyz": [0.0, 0.0, 82.0],
+      "origin_xyz": [20.0, 0.0, 82.0],
       "origin_rpy": [0.0, 90.0, 0.0]
     },
     {
@@ -233,10 +231,10 @@
       "type": "prismatic",
       "parent": "z_column",
       "child": "z_slide_head",
-      "origin_xyz": [-105.0, 0.0, -95.0],
+      "origin_xyz": [-101.0, 0.0, -99.0],
       "origin_rpy": [0.0, 0.0, 0.0],
       "axis": [0.0, 0.0, 1.0],
-      "limits": [-60.0, 85.0],
+      "limits": [-65.0, 77.5],
       "home": 65.0
     },
     {
@@ -244,7 +242,7 @@
       "type": "fixed",
       "parent": "z_slide_head",
       "child": "grinding_wheel",
-      "origin_xyz": [-40.0, 85.0, 0.0],
+      "origin_xyz": [-44.0, 85.0, 4.0],
       "origin_rpy": [-90.0, 0.0, 0.0]
     },
     {
@@ -252,15 +250,15 @@
       "type": "fixed",
       "parent": "z_slide_head",
       "child": "setter_housing",
-      "origin_xyz": [-55.0, 187.0, -10.0],
-      "origin_rpy": [90.0, 0.0, 0.0]
+      "origin_xyz": [-57.0, 30.0, 40.0],
+      "origin_rpy": [90.0, 0.0, -90.0]
     },
     {
       "id": "J_Axial_Setter_Mount",
       "type": "fixed",
       "parent": "z_slide_head",
       "child": "ltc0_axial_setter",
-      "origin_xyz": [-73.0, 180.0, -40.0],
+      "origin_xyz": [-76.0, 17.0, 49.8],
       "origin_rpy": [0.0, 90.0, 0.0]
     },
     {
@@ -268,7 +266,7 @@
       "type": "fixed",
       "parent": "z_slide_head",
       "child": "ltc1_rotary_setter",
-      "origin_xyz": [-64.0, 187.0, 6.3],
+      "origin_xyz": [-73.8, 46.0, 49.6],
       "origin_rpy": [0.0, 0.0, 0.0]
     }
   ],
@@ -348,6 +346,11 @@
       {
         "a": "ltc0_axial_setter",
         "b": "ltc1_rotary_setter",
+        "policy": "IGNORE"
+      },
+      {
+        "a": "c_workhead",
+        "b": "WORKPIECE_STOCK",
         "policy": "IGNORE"
       },
       {

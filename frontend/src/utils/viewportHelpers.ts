@@ -140,8 +140,62 @@ export function getCameraPresetPose(
   preset: CameraPreset,
   worldUp: WorldUp,
   machineCategory?: MachineCategory,
+  machineId?: string,
 ): CameraPresetPose {
   const up = getWorldUpVector(worldUp);
+
+  if (worldUp === "+Z" && machineId === "mr_ae20_dualwheel_grinder") {
+    // Real MR-AE20 operator stands on (-X, +Y, +Z) front side:
+    // Left-to-right: Outer Wheel #1 (+Y) -> Inner Wheel #2 -> Motor-top 2-Probe Box (ltc1 -> ltc0) -> ER32 Workhead (-X)
+    switch (preset) {
+      case "FRONT_OPERATOR":
+        return {
+          position: [-145, 520, 195],
+          target: [20, -25, 165],
+          up,
+          fov: 38,
+          near: 2,
+          far: 8000,
+        };
+      case "SIDE_THROAT_CUTAWAY":
+        return {
+          position: [-520, -15, 185],
+          target: [40, -15, 165],
+          up,
+          fov: 35,
+          near: 2,
+          far: 8000,
+        };
+      case "REAR_BACKGAUGE":
+        return {
+          position: [460, -420, 340],
+          target: [20, -25, 165],
+          up,
+          fov: 42,
+          near: 2,
+          far: 8000,
+        };
+      case "TOP_DRIVETRAIN":
+        return {
+          position: [-40, 65, 760],
+          target: [20, -25, 160],
+          up,
+          fov: 40,
+          near: 2,
+          far: 8000,
+        };
+      case "ISO_FRONT_RIGHT":
+      default:
+        return {
+          position: [-380, 440, 330],
+          target: [20, -25, 165],
+          up,
+          fov: 40,
+          near: 2,
+          far: 8000,
+        };
+    }
+  }
 
   if (worldUp === "+Y") {
     const isPressbrake = machineCategory === "pressbrake";

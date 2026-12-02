@@ -83,6 +83,7 @@ class CertificationTargets(BaseModel):
     land_tol_mm: float = Field(default=0.15, gt=0.0)
     min_land_width_mm: float = Field(default=0.30, gt=0.0)
     max_apex_drop_mm: float = Field(default=0.25, gt=0.0)
+    reference_tip_z_mm: Optional[float] = Field(default=None, gt=0.0)
     slice_radius_mm: Optional[float] = Field(default=None, gt=0.0)
     endface_u_max_mm: Optional[float] = Field(default=None, gt=0.0)
     trailing_relief_sign: int = 1
@@ -488,7 +489,14 @@ def _infer_workhead_reference_azimuth_deg(
             )
             if dc_step <= 1e-4:
                 stationary_c_frames.append(cf)
-    candidate_pool = stationary_c_frames if stationary_c_frames else cutting_frames
+    non_faceoff_stationary = [
+        f for f in stationary_c_frames if "faceoff" not in str(f.label or "").lower()
+    ]
+    candidate_pool = (
+        non_faceoff_stationary
+        if non_faceoff_stationary
+        else (stationary_c_frames if stationary_c_frames else cutting_frames)
+    )
 
     best_f = min(
         candidate_pool,
@@ -1697,8 +1705,21 @@ def run_grinder_cam_certification(
     hard_limit_count = 0
     index_retract_safe = True
     violations: List[Dict[str, Any]] = []
+    sensor_link_ids = {s.sensor_link for s in manifest.virtual_sensors}
+    valid_latched_segments = {
+        rf.segment_index
+        for rf in executed_frames_list
+        if rf.probe_event is not None and (not rf.probe_event.overtravel_exceeded)
+    }
 
     for base_off, v in raw_batch_violations:
+        if (
+            v.level == "GUARD_TRIP"
+            and v.segment_index in valid_latched_segments
+            and bool({v.a, v.b} & sensor_link_ids)
+        ):
+            guard_trip_count = max(0, guard_trip_count - 1)
+            continue
         if v.level in ("CRITICAL", "GUARD_TRIP") and len(violations) < 100:
             g_idx = base_off + v.frame_index
             src_line = frames[g_idx].source_line if g_idx < len(frames) else None
@@ -1803,6 +1824,8 @@ def run_grinder_cam_certification(
             }
             if ef_u_max is not None:
                 ef_q["u_max"] = ef_u_max
+            if resolved_targets.reference_tip_z_mm is not None:
+                ef_q["reference_tip_z_mm"] = float(resolved_targets.reference_tip_z_mm)
             met = plugin.inspect_result(ef_q)
             m_prim = met.get("primary_clearance_deg")
             m_sec = met.get("secondary_clearance_deg")

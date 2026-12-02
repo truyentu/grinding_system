@@ -1834,10 +1834,12 @@ class Smc600PvtLoopbackBenchHarness:
         self._rot_pocket_immersed = bool(immersed)
 
     def clear_fault_state(self) -> None:
-        """Reset `JobState` & `AppResult` in SIL harness after intentional fault-injection checks."""
+        """Reset `JobState`, `AppResult`, and fault-injected datum offsets in SIL harness."""
         self._job_state = 0
         self._axis_done = [1] * self.axis_count
         self._stop_reasons = [0] * self.axis_count
+        self.datum_offset_x = 0.0
+        self.datum_offset_c = 0.0
         self._write_u16(202, 0)
         self._write_u16(203, 0)
         self._write_u16(209, 0)
@@ -2059,7 +2061,9 @@ class Smc600PvtLoopbackBenchHarness:
                         if job_mode == 6:
                             self.latch_pos_x = lat_p
                             self.stopped_pos_x = stp_p
-                            self.datum_offset_x = lat_p - (pre_p + nom_d)
+                            self.datum_offset_x = round(
+                                self.datum_offset_x + (lat_p - (pre_p + nom_d)), 9
+                            )
                         else:
                             self.latch_pos_c = lat_p
                             self.stopped_pos_c = stp_p
@@ -2360,6 +2364,36 @@ def run_smc600_pvt_bench_sil(
                 p_bench.step_controller(1.0)
                 ack_ad1 = hmi_cli.poll_ack()
                 assert ack_ad1.reg202_job_state == 2
+
+                # If plan performs 2-pass IN20 squaring + re-probe (M19.2), verify 2nd IN20 latch accumulates DatumOffsetX
+                in20_seg_count = (
+                    sum(1 for s in plan.segments if s.phase == "probe_search_ltc0")
+                    if plan is not None
+                    else 1
+                )
+                if in20_seg_count >= 2:
+                    p_bench.configure_virtual_latch(
+                        0, nominal_delta=10.0, trigger_delta=10.015, stop_overtravel=0.06
+                    )
+                    hmi_cli.send_start_async(
+                        Smc600HmiJobPayload(
+                            mode_reg0=6, dx=13.0, feed=3.0, tacc_s=0.08, tdec_s=0.08, timeout_s=15.0
+                        )
+                    )
+                    p_bench.step_controller(0.2)
+                    ack_lx2 = hmi_cli.poll_ack()
+                    assert ack_lx2.reg202_job_state == 2 and ack_lx2.reg203_app_result == 0
+                    sim_datum_x = p_bench.datum_offset_x  # +0.35 + 0.015 = +0.365 mm
+                    adj_dx_1b = -10.0 + (p_bench.latch_pos_x - p_bench.stopped_pos_x)
+                    hmi_cli.send_start_async(
+                        Smc600HmiJobPayload(
+                            mode_reg0=1, dx=adj_dx_1b, dy=0.0, dz=0.0, feed=40.0, tacc_s=0.08, tdec_s=0.08, timeout_s=15.0
+                        )
+                    )
+                    p_bench.step_controller(1.0)
+                    ack_ad1 = hmi_cli.poll_ack()
+                    assert ack_ad1.reg202_job_state == 2
+                    executed_steps += 2
 
                 p_bench.configure_virtual_latch(
                     1,

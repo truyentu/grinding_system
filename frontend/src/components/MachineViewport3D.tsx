@@ -913,6 +913,7 @@ JointOriginGizmo.displayName = "JointOriginGizmo";
 // ---------------------------------------------------------------------------
 
 interface CameraRigProps {
+  machineId: string;
   worldUp: WorldUp;
   machineCategory?: MachineCategory;
   cameraPreset: CameraPreset;
@@ -922,6 +923,7 @@ interface CameraRigProps {
 
 const CameraRig: React.FC<CameraRigProps> = React.memo(
   ({
+    machineId,
     worldUp,
     machineCategory,
     cameraPreset,
@@ -937,9 +939,10 @@ const CameraRig: React.FC<CameraRigProps> = React.memo(
   const goalFovRef = useRef(42);
   const initializedRef = useRef(false);
   const prevWorldUpRef = useRef<WorldUp>(worldUp);
+  const prevMachineIdRef = useRef<string>(machineId);
 
   useEffect(() => {
-    const pose = getCameraPresetPose(cameraPreset, worldUp, machineCategory);
+    const pose = getCameraPresetPose(cameraPreset, worldUp, machineCategory, machineId);
     camera.up.set(pose.up[0], pose.up[1], pose.up[2]);
 
     if (camera instanceof THREE.PerspectiveCamera) {
@@ -953,10 +956,12 @@ const CameraRig: React.FC<CameraRigProps> = React.memo(
     goalFovRef.current = pose.fov;
 
     const worldUpChanged = prevWorldUpRef.current !== worldUp;
+    const machineChanged = prevMachineIdRef.current !== machineId;
     prevWorldUpRef.current = worldUp;
+    prevMachineIdRef.current = machineId;
 
-    // Snap immediately on first mount or world_up change; smooth-lerp between presets.
-    if (!initializedRef.current || worldUpChanged) {
+    // Snap immediately on first mount, world_up change, or machine switch; smooth-lerp between presets.
+    if (!initializedRef.current || worldUpChanged || machineChanged) {
       initializedRef.current = true;
       camera.position.copy(goalPosRef.current);
       if (camera instanceof THREE.PerspectiveCamera) {
@@ -973,7 +978,7 @@ const CameraRig: React.FC<CameraRigProps> = React.memo(
     } else {
       isTransitioningRef.current = true;
     }
-  }, [camera, worldUp, machineCategory, cameraPreset, cameraTriggerNonce]);
+  }, [camera, machineId, worldUp, machineCategory, cameraPreset, cameraTriggerNonce]);
 
   useFrame((_state, delta) => {
     if (!isTransitioningRef.current) return;
@@ -1118,7 +1123,7 @@ export const MachineViewport3D: React.FC<MachineViewport3DProps> = ({
   const effectiveWorldUp: WorldUp = simState?.world_up ?? worldUp;
 
   const initialPose = useMemo(
-    () => getCameraPresetPose(cameraPreset, effectiveWorldUp, machineCategory),
+    () => getCameraPresetPose(cameraPreset, effectiveWorldUp, machineCategory, machineId),
     // Initial camera mount configuration only; CameraRig updates dynamically thereafter.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
@@ -1307,12 +1312,19 @@ export const MachineViewport3D: React.FC<MachineViewport3DProps> = ({
         rim: [1250, 600, 2600],
       };
     }
+    if (machineId === "mr_ae20_dualwheel_grinder") {
+      return {
+        key: [-420, 460, 580],
+        fill: [340, 260, 380],
+        rim: [120, -320, 560],
+      };
+    }
     return {
       key: [420, -340, 620],
       fill: [-340, 420, 340],
       rim: [0, -180, 580],
     };
-  }, [effectiveWorldUp, machineCategory]);
+  }, [effectiveWorldUp, machineCategory, machineId]);
 
   const axesSize =
     machineCategory === "pressbrake" ? 320 : isM6Category ? 260 : 110;
@@ -1492,6 +1504,7 @@ export const MachineViewport3D: React.FC<MachineViewport3DProps> = ({
         )}
 
         <CameraRig
+          machineId={machineId}
           worldUp={effectiveWorldUp}
           machineCategory={machineCategory}
           cameraPreset={cameraPreset}

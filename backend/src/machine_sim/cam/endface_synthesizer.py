@@ -78,6 +78,7 @@ SegmentPhase = Literal[
     "rough_pass",
     "finish_pass",
     "spark_out_pass",
+    "faceoff_pass",
     "gullet_pass",
     "gash_pass",
     "helical_od_pass",
@@ -149,7 +150,7 @@ class Smc606MotionSegment(BaseModel):
     motion_domain: MotionDomain
     flute_index: Optional[int] = None
     facet_kind: Optional[
-        Literal["primary", "secondary", "gullet", "gash", "rake_flute", "corner_chamfer"]
+        Literal["primary", "secondary", "gullet", "gash", "faceoff", "rake_flute", "corner_chamfer"]
     ] = None
     pass_index: Optional[int] = None
     active_pocket: Optional[str] = None

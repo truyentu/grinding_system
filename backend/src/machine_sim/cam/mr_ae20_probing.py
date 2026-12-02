@@ -89,7 +89,12 @@ class MrAe20ProbingConfig(BaseModel):
     probe_linear_step_mm: float = Field(default=0.80, gt=0.05, le=1.2)
     max_peripheral_step_mm: float = Field(default=0.85, gt=0.05, le=1.2)
     safe_z_clearance_mm: float = Field(default=4.0, ge=1.5, le=20.0)
-    pocket_x_approach_clearance_mm: float = Field(default=8.0, ge=2.0, le=40.0)
+    pocket_x_approach_clearance_mm: float = Field(default=4.0, ge=0.5, le=40.0)
+    max_search_distance_mm: float = Field(default=8.5, ge=0.5, le=40.0)
+    probe_fast_feed_mm_min: float = Field(default=480.0, gt=5.0, le=5000.0)
+    probe_latch_feed_mm_min: float = Field(default=60.0, gt=1.0, le=600.0)
+    initial_c_deg: float = 0.0
+    run_station2: bool = True
     max_pitch_mismatch_deg: float = Field(default=1.5, gt=0.05, le=15.0)
     max_radial_runout_mm: float = Field(default=0.06, gt=0.002, le=1.0)
     max_radial_chip_mm: float = Field(default=0.08, gt=0.002, le=1.5)
@@ -153,6 +158,10 @@ class MrAe20ProbingResult(BaseModel):
     measured_stickout_mm: float
     stickout_offset_measured_mm: float
     latched_x0_axis_mm: float
+    raw_measured_stickout_mm: float = 0.0
+    raw_latched_x0_axis_mm: float = 0.0
+    latched_x0_squared_axis_mm: float = 0.0
+    faceoff_stock_removed_mm: float = 0.0
     latched_c_raw_deg: List[float]
     c0_datum_deg: float
     flute_c_angles_deg: List[float]
@@ -241,6 +250,14 @@ def compute_pad_elevation_compensation_deg(
     return math.degrees(math.asin(ratio))
 
 
+def _effective_gullet_span_deg(min_pitch_deg: float) -> float:
+    """Compute helical gullet angular span (`deg`) across `2..6` equal & unequal flutes."""
+    mp = float(min_pitch_deg)
+    if mp >= 65.0:
+        return min(56.0, max(32.0, 0.46 * mp))
+    return min(32.0, max(21.0, 0.44 * mp))
+
+
 def compute_rotary_pad_left_offset_ratio(
     pad_angle_deg: float,
     min_recipe_pitch_deg: float,
@@ -255,7 +272,7 @@ def compute_rotary_pad_left_offset_ratio(
        (never wedges between adjacent tooth lands even at `15°`),
     3. Inner corner radius `sqrt(Y_left^2 + Z_immerse^2) >= 0.85 * R_tool >> R_core` (never touches flute web).
     """
-    gullet_span_deg = min(56.0, max(32.0, 0.46 * float(min_recipe_pitch_deg)))
+    gullet_span_deg = _effective_gullet_span_deg(min_recipe_pitch_deg)
     corridor_span_deg = min(18.0, 0.36 * gullet_span_deg)
     theta_top_deg = min(82.0, max(20.0, float(pad_angle_deg) + corridor_span_deg))
     return math.cos(math.radians(theta_top_deg))
@@ -568,8 +585,13 @@ def build_prefluted_endmill_solid(
         ]
         min_pitch = min(p for p in pitches if p > 1e-3)
 
-    gullet_span_deg = min(56.0, max(32.0, 0.46 * min_pitch))
-    r_core = max(0.35 * r_tool, min(0.70 * r_tool, float(core_ratio) * r_tool))
+    gullet_span_deg = _effective_gullet_span_deg(min_pitch)
+    eff_core_ratio = (
+        max(float(core_ratio), 0.56 if n_flutes == 5 else 0.60)
+        if n_flutes >= 5
+        else float(core_ratio)
+    )
+    r_core = max(0.35 * r_tool, min(0.70 * r_tool, eff_core_ratio * r_tool))
     r_outer_cut = 1.22 * r_flute_blank
 
     eps_top = 0.25
@@ -851,21 +873,44 @@ def _execute_blind_two_station_probe(
         return q_end, ev
 
     curr_q = home_axes_for_manifest(manifest)
-    curr_q["C"] = 0.0
+    curr_q["C"] = float(config.initial_c_deg)
 
     # ------------------------------------------------------------------
     # STATION 1: Axial Stickout Touch-Off (`LTC0_AXIAL_SETTER` / `IN20`)
     # ------------------------------------------------------------------
+    approach_clr = float(config.pocket_x_approach_clearance_mm)
+    max_srch = float(config.max_search_distance_mm)
     x_expected_touch = x_s1_face - x_collet_at_zero - nominal_stickout
-    x_s1_approach = x_expected_touch - 4.0  # safely separated even at +3.5 mm stickout error
-    x_s1_max_search = x_expected_touch + 4.5
+    x_s1_approach = x_expected_touch - approach_clr
+    x_s1_max_search = x_s1_approach + max_srch
 
+    # Safety Guard 1: Reject premature rapid G0 contact along +X approach before slow search starts!
+    q_s1_far_safe = {
+        "X": min(float(curr_q["X"]), x_s1_approach - 15.0),
+        "Y": y_s1_axis_align,
+        "Z": z_s1_axis_align,
+        "C": float(config.initial_c_deg),
+    }
     q_s1_align = {
         "X": x_s1_approach,
         "Y": y_s1_axis_align,
         "Z": z_s1_axis_align,
-        "C": 0.0,
+        "C": float(config.initial_c_deg),
     }
+    early_rapid_hit = sensor_engine.check_step(
+        q_s1_far_safe,
+        q_s1_align,
+        ProcessIOState(spindle_on=False, is_rapid=True, armed_probes={s1_spec.id}),
+        auto_disarm=False,
+    )
+    if early_rapid_hit is not None:
+        raise ValueError(
+            "STATION1_RAPID_APPROACH_PREMATURE_CONTACT: workpiece contacted LTC0_AXIAL_SETTER "
+            f"during rapid G0 approach at X={float(early_rapid_hit.latched_axes['X']):.4f} mm "
+            f"before reaching approach stop X={x_s1_approach:.4f} mm "
+            f"(increase pocket_x_approach_clearance_mm={approach_clr:.2f} mm or check tool stickout)."
+        )
+
     curr_q, _ = _record_and_check_step("s1_rapid_align", "station1_axial", "rapid", curr_q, q_s1_align)
 
     latched_s1_ev: Optional[ProbeTriggerEvent] = None
@@ -881,14 +926,49 @@ def _execute_blind_two_station_probe(
             break
 
     if latched_s1_ev is None:
-        raise RuntimeError("Station 1 (LTC0_AXIAL_SETTER) failed to latch workpiece tip within search window")
+        raise ValueError(
+            "STATION1_MAX_SEARCH_DISTANCE_EXCEEDED: Station 1 (LTC0_AXIAL_SETTER) failed to latch "
+            f"workpiece tip within max_search_distance_mm={max_srch:.3f} mm from approach X={x_s1_approach:.4f} mm."
+        )
 
     latched_x0_axis = float(latched_s1_ev.latched_axes["X"])
     measured_stickout_mm = x_s1_face - (x_collet_at_zero + latched_x0_axis)
 
     # Retract -X from Station 1
-    q_s1_retract = {**curr_q, "X": x_s1_approach - 4.0}
+    q_s1_retract = {**curr_q, "X": min(x_s1_approach, latched_x0_axis) - 4.0}
     curr_q, _ = _record_and_check_step("s1_retract_x", "station1_axial", "rapid", curr_q, q_s1_retract)
+
+    if not config.run_station2:
+        sym_p_s1 = compute_flute_pattern_symmetry_period_deg(tool_recipe.flute_c_angles_deg)
+        nom_fl = [round(float(a) % 360.0, 6) for a in tool_recipe.flute_c_angles_deg]
+        return MrAe20ProbingResult(
+            nominal_stickout_mm=round(nominal_stickout, 6),
+            measured_stickout_mm=round(measured_stickout_mm, 6),
+            stickout_offset_measured_mm=round(measured_stickout_mm - nominal_stickout, 6),
+            latched_x0_axis_mm=round(latched_x0_axis, 6),
+            raw_measured_stickout_mm=round(measured_stickout_mm, 6),
+            raw_latched_x0_axis_mm=round(latched_x0_axis, 6),
+            latched_x0_squared_axis_mm=round(latched_x0_axis, 6),
+            faceoff_stock_removed_mm=0.0,
+            latched_c_raw_deg=[],
+            c0_datum_deg=0.0,
+            flute_c_angles_deg=nom_fl,
+            recovered_commanded_c_deg=nom_fl,
+            symmetry_period_deg=sym_p_s1,
+            axial_probe_depth_mm=0.0,
+            pad_elevation_mm=0.0,
+            helix_twist_comp_deg=0.0,
+            pad_elevation_comp_deg=0.0,
+            max_overtravel_mm=round(max_overtravel, 6),
+            max_peripheral_sweep_mm=0.0,
+            z_lifted_before_x_retract=True,
+            safe_z_floor_mm=round((z_wp_center + r_tool + 1.0) - z_s2_bottom_at_z0, 6),
+            critical_collision_count=critical_crashes,
+            gullet_seek_retries=0,
+            all_flutes_integrity_verified=False,
+            detected_flute_count=len(nom_fl),
+            steps=steps,
+        )
 
     # ------------------------------------------------------------------
     # STATION 2: 5-Step Helical Flute `C0` Latch (`LTC1_ROTARY_SETTER` / `IN21`)
@@ -898,8 +978,6 @@ def _execute_blind_two_station_probe(
         if config.axial_probe_depth_mm is not None
         else min(5.5, max(1.8, 0.25 * float(tool_recipe.flute_length_mm)))
     )
-    pad_angle_deg = float(config.target_pad_angle_deg)
-    pad_elevation_mm = r_tool * math.sin(math.radians(pad_angle_deg))
 
     sorted_nom = sorted(float(a) % 360.0 for a in tool_recipe.flute_c_angles_deg)
     if len(sorted_nom) <= 1:
@@ -912,6 +990,11 @@ def _execute_blind_two_station_probe(
         ]
         min_recipe_pitch = min(pitches_nom)
         max_recipe_pitch = max(pitches_nom)
+
+    pad_angle_deg = float(config.target_pad_angle_deg)
+    if "target_pad_angle_deg" not in config.model_fields_set and min_recipe_pitch < 75.0:
+        pad_angle_deg = max(pad_angle_deg, 44.0 if min_recipe_pitch < 64.0 else 40.0)
+    pad_elevation_mm = r_tool * math.sin(math.radians(pad_angle_deg))
 
     effective_corridor_pitch = (
         min(min_recipe_pitch, 85.0) if config.verify_all_flutes_integrity else min_recipe_pitch
@@ -943,13 +1026,20 @@ def _execute_blind_two_station_probe(
 
     full_integrity = bool(config.verify_all_flutes_integrity)
     n_flutes_target = (
-        12
+        max(12, int(tool_recipe.num_flutes) + 4)
         if full_integrity
         else (int(tool_recipe.num_flutes) if config.probe_all_flutes else 1)
     )
-    gullet_seek_step_deg = (
-        5.5 if full_integrity else min(6.5, max(4.5, 0.08 * min_recipe_pitch))
-    )
+    gullet_span_s2 = _effective_gullet_span_deg(min_recipe_pitch)
+    if full_integrity:
+        gullet_seek_step_deg = (
+            5.5 if min_recipe_pitch >= 75.0 else min(3.8, max(2.8, 0.14 * gullet_span_s2))
+        )
+    else:
+        gullet_seek_step_deg = min(
+            6.5,
+            max(3.2 if min_recipe_pitch < 75.0 else 4.5, 0.08 * min_recipe_pitch),
+        )
     r_sensor_origin = math.hypot(
         pad_y_left_ratio * r_tool + float(s2_world_he[1]),
         pad_elevation_mm + float(s2_world_he[2]),
@@ -968,7 +1058,7 @@ def _execute_blind_two_station_probe(
     for flute_probe_idx in range(n_flutes_target):
         # STEP (2): Plunge -Z immersing horizontal ceiling pad into flute gullet (armed for land protection!)
         immersed_cleanly = False
-        max_seek_tries = 78 if full_integrity else 60
+        max_seek_tries = 115 if min_recipe_pitch < 75.0 else (78 if full_integrity else 60)
         for _seek_try in range(max_seek_tries):
             land_hit = False
             while float(curr_q["Z"]) > z_s2_immerse + 1e-9:
@@ -1044,7 +1134,10 @@ def _execute_blind_two_station_probe(
         )
         s2_trace_for_guard.append({"step": "lift_z_clear", "axes": dict(curr_q)})
 
-        if full_integrity and latched_c_raw and (latched_c_val - latched_c_raw[0]) >= 342.0:
+        rev_complete_deg = (
+            342.0 if min_recipe_pitch >= 65.0 else (360.0 - 0.35 * min_recipe_pitch)
+        )
+        if full_integrity and latched_c_raw and (latched_c_val - latched_c_raw[0]) >= rev_complete_deg:
             # Completed full 360-deg revolution and re-latched Flute 1
             break
 
@@ -1053,9 +1146,15 @@ def _execute_blind_two_station_probe(
         # Advance past current rake edge at safe high Z if probing additional flutes
         if full_integrity or (flute_probe_idx + 1 < n_flutes_target):
             min_next_step = (
-                18.0
+                (18.0 if min_recipe_pitch >= 70.0 else max(11.0, 0.26 * min_recipe_pitch))
                 if full_integrity
-                else max(8.0, min(max(32.0, min_recipe_pitch - 20.0), 0.72 * min_recipe_pitch))
+                else max(
+                    8.0,
+                    min(
+                        max(32.0 if min_recipe_pitch >= 75.0 else 18.0, min_recipe_pitch - 20.0),
+                        0.72 * min_recipe_pitch,
+                    ),
+                )
             )
             q_next_gullet = {**curr_q, "C": latched_c_val + min_next_step}
             curr_q, _ = _record_and_check_step(
@@ -1280,6 +1379,10 @@ def _execute_blind_two_station_probe(
         measured_stickout_mm=round(measured_stickout_mm, 6),
         stickout_offset_measured_mm=round(measured_stickout_mm - nominal_stickout, 6),
         latched_x0_axis_mm=round(latched_x0_axis, 6),
+        raw_measured_stickout_mm=round(measured_stickout_mm, 6),
+        raw_latched_x0_axis_mm=round(latched_x0_axis, 6),
+        latched_x0_squared_axis_mm=round(latched_x0_axis, 6),
+        faceoff_stock_removed_mm=0.0,
         latched_c_raw_deg=latched_c_raw,
         c0_datum_deg=c0_rec,
         flute_c_angles_deg=flute_rel_rec,
