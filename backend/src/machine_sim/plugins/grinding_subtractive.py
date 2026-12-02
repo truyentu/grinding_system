@@ -2356,14 +2356,25 @@ class GrindingSubtractivePlugin:
             # 2. Stop at gullet valley minimum or deep (>72 deg) gullet-core drop wall before climbing
             #    wheel exit arc / adjacent rake face
             if t_sgn < 0:
+                valley_u_stop = (
+                    0.34 * r_apex if pitch_span_deg < 65.0 else min(1.15, 0.48 * r_apex)
+                )
                 if (
-                    (u_n - u_apex) > max(min(1.15, 0.48 * r_apex), 2.2 * min_land_width_mm)
+                    (u_n - u_apex) > max(valley_u_stop, 2.2 * min_land_width_mm)
                     and min_seen_r < r_apex - max(0.068, 0.016 * r_apex)
                     and r_n > min_seen_r + 0.015
                 ):
                     break
+                tooth_u_stop = (
+                    0.38 * r_apex if pitch_span_deg < 65.0 else min(1.45, 0.58 * r_apex)
+                )
+                land_u_stop = (
+                    1.35 * min_land_width_mm
+                    if pitch_span_deg < 65.0
+                    else 1.75 * min_land_width_mm
+                )
                 if (
-                    (u_n - u_apex) > max(min(1.45, 0.58 * r_apex), 1.75 * min_land_width_mm)
+                    (u_n - u_apex) > max(tooth_u_stop, land_u_stop)
                     and (
                         (u_n - u_p) <= 0.0
                         or (

@@ -7169,6 +7169,10 @@ def create_app(
             else None
         )
 
+        eff_export_manifest = (
+            program_manager.get_manifest_override(bundle.machine_id) or base_manifest
+        )
+
         def _exec_export() -> Tuple[Any, Any, str]:
             pkg = compile_smc600_basic_package(
                 plan_obj,
@@ -7178,7 +7182,7 @@ def create_app(
             )
             bench_rep = run_smc600_bench_sil_qualification(
                 plan=plan_obj,
-                manifest=base_manifest,
+                manifest=eff_export_manifest,
                 tool_recipe=cert_obj.tool_recipe,
                 wheel_recipe=resolved_wheel,
                 host="127.0.0.1",

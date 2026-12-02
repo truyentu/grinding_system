@@ -659,3 +659,230 @@ def test_m19_3_operator_hmi_profile_probe_calibration_registers_and_fastapi_brid
     )
     assert r_slice.status_code == 200, r_slice.text
     assert r_slice.json()["report"]["undercut_detected"] is False
+
+    # Re-exporting SMC600 package from cache must preserve effective manifest (setter_offset_xyz_mm)
+    r_exp = client.post(
+        "/api/machines/mr_ae20_dualwheel_grinder/cam/export-smc600-package",
+        json={"allow_live_hardware": False},
+    )
+    assert r_exp.status_code == 200, r_exp.text
+    assert r_exp.json()["smc600_package"]["bench_sil_status"] == "SIL_SIMULATED_PASS"
+
+
+@pytest.mark.parametrize(
+    ("diameter_mm", "flute_mode", "helix_deg", "cycle_mode", "include_chamfer"),
+    [
+        (4.0, "6_unequal", -42.0, "endface_only", False),
+        (4.0, "6_unequal", -42.0, "complete_single_setup_regrind", True),
+        (6.0, "5_unequal", -40.0, "complete_single_setup_regrind", True),
+        (6.0, "6_unequal", -42.0, "complete_single_setup_regrind", True),
+        (20.0, "6_unequal", 42.0, "complete_single_setup_regrind", True),
+    ],
+)
+def test_m19_2_hmi_small_and_large_5_to_6_unequal_flutes_complete_regrind_with_chamfer(
+    diameter_mm: float,
+    flute_mode: str,
+    helix_deg: float,
+    cycle_mode: str,
+    include_chamfer: bool,
+) -> None:
+    """Verify HMI defaults (`primary=10°` on Ø4-6 mm, `include_corner_chamfer=True`, `|β|=40..42°`)
+    pass both End-Face & Radial OD Metrology with zero neighbor-flute gouging across `5..6` unequal flutes.
+    """
+    manifest = MachineManifest.load_file(DUALWHEEL_DIR / "machine.json")
+    hmi_input: Dict[str, object] = {
+        "diameter_mm": diameter_mm,
+        "flute_mode": flute_mode,
+        "helix_angle_deg": helix_deg,
+        "cycle_mode": cycle_mode,
+        "include_corner_chamfer": include_chamfer,
+        "faceoff_stock_mm": 0.10,
+        "rough_passes": 0,
+        "finish_passes": 1,
+        "spark_out_passes": 0,
+    }
+    if cycle_mode == "endface_only":
+        hmi_input["primary_clearance_deg"] = 10.0
+        hmi_input["secondary_clearance_deg"] = 22.0
+    recipe, params = build_mr_ae20_cam_params_from_hmi_values(hmi_input)
+    syn = synthesize_mr_ae20_dualwheel_cam(
+        manifest,
+        recipe,
+        params=params,
+        mounting=MrAe20MountingUncertainty(stickout_offset_mm=-0.35, actual_c0_deg=110.0),
+        machine_dir=DUALWHEEL_DIR,
+    )
+    assert syn.certification.verdict == "PASS", (
+        f"Failed D={diameter_mm} {flute_mode} β={helix_deg} {cycle_mode} ch={include_chamfer}: "
+        f"{syn.certification.failure_reasons}"
+    )
+    if include_chamfer and cycle_mode == "complete_single_setup_regrind":
+        assert syn.chamfer_removed_volume_mm3 > 0.0
+
+
+def test_m19_2_large_faceoff_stock_negative_stickout_armed_window_and_frame_metadata() -> None:
+    """Verify large `faceoff_stock_mm = 1.20 mm` + `stickout_offset_mm = -1.50 mm` + pre-populated
+    `measured_stickout_mm` completes quickly, arms Step 1 across full approach clearance, and preserves
+    `FrameRecord` source metadata across multi-stage `HeadlessBatchRunner` sync.
+    """
+    import time
+
+    manifest = MachineManifest.load_file(DUALWHEEL_DIR / "machine.json")
+    recipe, params = build_mr_ae20_cam_params_from_hmi_values(
+        {
+            "diameter_mm": 10.0,
+            "flute_mode": "4_unequal_85_95",
+            "cycle_mode": "endface_only",
+            "faceoff_stock_mm": 1.20,
+            "pocket_x_approach_clearance_mm": 3.5,
+            "max_search_distance_mm": 8.0,
+            "rough_passes": 0,
+            "finish_passes": 1,
+            "spark_out_passes": 0,
+        }
+    )
+    recipe_with_stale_meas = recipe.model_copy(update={"measured_stickout_mm": 38.0})
+    t0 = time.perf_counter()
+    syn = synthesize_mr_ae20_dualwheel_cam(
+        manifest,
+        recipe_with_stale_meas,
+        params=params,
+        mounting=MrAe20MountingUncertainty(stickout_offset_mm=-1.50, actual_c0_deg=77.0),
+        machine_dir=DUALWHEEL_DIR,
+    )
+    elapsed_s = time.perf_counter() - t0
+    assert elapsed_s < 120.0, f"Large faceoff_stock_mm=1.20 took {elapsed_s:.2f}s (>= 120s)"
+    assert syn.certification.verdict == "PASS", syn.certification.failure_reasons
+    expected_raw = float(recipe.stickout_mm) - 1.50
+    assert syn.probing.raw_measured_stickout_mm == pytest.approx(expected_raw, abs=0.003)
+    assert syn.probing.measured_stickout_mm == pytest.approx(expected_raw - 1.20, abs=0.004)
+    assert syn.probing.faceoff_stock_removed_mm == pytest.approx(1.20, abs=0.005)
+
+    # Step 1 armed search must begin >= 3.0 mm before raw_latched_x0 so +1.5 mm proud tools never hit unarmed!
+    first_in20 = next(s for s in syn.motion_plan.segments if s.phase == "probe_search_ltc0")
+    armed_pre_margin = float(syn.probing.raw_latched_x0_axis_mm) - float(first_in20.start_axes["X"])
+    assert armed_pre_margin >= 3.0, (
+        f"Step 1 armed G38.2 pre-latch margin {armed_pre_margin:.3f} mm < 3.0 mm (unarmed crash risk!)"
+    )
+
+    # Multi-stage HeadlessBatchRunner must preserve G-code debugger FrameRecord metadata
+    assert any(bool(f.source_text) for f in syn.frames)
+    assert any(f.step_id is not None for f in syn.frames)
+
+
+def test_m19_3_configurator_custom_registers_around_ieee434_448_and_6step_air_cut() -> None:
+    """Verify HMI Configurator overlap guard around `IEEE434..448`, custom `IEEE450` Weintek/MCGS export,
+    and Safe `Air-Cut Dry-Run` on 6-step `mr_ae20_dualwheel_grinder` cycle (`0` collisions, `soft_limits_pass`).
+    """
+    from machine_sim.hmi.air_cut import AirCutDryRunConfig, compile_air_cut_dry_run
+    from machine_sim.hmi.pin_auth import DEFAULT_ENGINEER_PIN
+
+    client = TestClient(create_app())
+    prof = client.get("/api/machines/mr_ae20_dualwheel_grinder/operator-hmi").json()
+
+    # 1. Attempting to add a custom field at address 449 (overlapping probe_latch_feed_mm_min [448..449]) must fail 400
+    bad_prof = json.loads(json.dumps(prof))
+    bad_prof["parameter_groups"][-1]["fields"].append(
+        {
+            "field_id": "custom_overlap_449",
+            "label": {"label_vi": "Trùng 449", "label_en": "Overlap 449"},
+            "field_type": "number",
+            "default_value": 1.0,
+            "min_value": 0.0,
+            "max_value": 10.0,
+            "step": 0.1,
+            "unit": "mm",
+            "options": [],
+            "requires_pin": True,
+            "visible": True,
+            "modbus_register": {
+                "register_type": "IEEE_FLOAT32",
+                "address": 449,
+                "description": "overlaps 448..449",
+            },
+        }
+    )
+    r_bad = client.put(
+        "/api/machines/mr_ae20_dualwheel_grinder/operator-hmi",
+        json={"profile": bad_prof, "engineer_pin": DEFAULT_ENGINEER_PIN, "persist": False},
+    )
+    assert r_bad.status_code == 400
+
+    # 2. Adding a custom field at IEEE450 succeeds and exports 1:1 in JSON/CSV/MD
+    good_prof = json.loads(json.dumps(prof))
+    good_prof["parameter_groups"][-1]["fields"].append(
+        {
+            "field_id": "custom_spark_dwell_s",
+            "label": {"label_vi": "Thời gian dừng bóng", "label_en": "Spark Dwell Time"},
+            "field_type": "number",
+            "default_value": 0.25,
+            "min_value": 0.0,
+            "max_value": 5.0,
+            "step": 0.05,
+            "unit": "s",
+            "options": [],
+            "requires_pin": True,
+            "visible": True,
+            "modbus_register": {
+                "register_type": "IEEE_FLOAT32",
+                "address": 450,
+                "description": "IEEE450 custom dwell",
+            },
+        }
+    )
+    r_good = client.put(
+        "/api/machines/mr_ae20_dualwheel_grinder/operator-hmi",
+        json={"profile": good_prof, "engineer_pin": DEFAULT_ENGINEER_PIN, "persist": False},
+    )
+    assert r_good.status_code == 200, r_good.text
+
+    reg_json = client.get(
+        "/api/machines/mr_ae20_dualwheel_grinder/operator-hmi/register-map/json"
+    ).json()
+    assert reg_json["zero_overlap_verified"] is True
+    assert any(
+        e["entry_id"] == "hmi_custom_spark_dwell_s" and e["weintek_address_1based"] == "4x_451"
+        for e in reg_json["entries"]
+    )
+    reg_csv = client.get(
+        "/api/machines/mr_ae20_dualwheel_grinder/operator-hmi/register-map/csv"
+    ).text
+    assert "hmi_custom_spark_dwell_s" in reg_csv and "400451" in reg_csv
+
+    # Reset back to factory default
+    r_rst = client.post(
+        "/api/machines/mr_ae20_dualwheel_grinder/operator-hmi/reset-default",
+        json={"engineer_pin": DEFAULT_ENGINEER_PIN, "persist": False},
+    )
+    assert r_rst.status_code == 200
+
+    # 3. Safe Air-Cut Dry-Run on 6-step cycle passes soft limits & 0 collisions
+    manifest = MachineManifest.load_file(DUALWHEEL_DIR / "machine.json")
+    rec_air, prm_air = build_mr_ae20_cam_params_from_hmi_values(
+        {
+            "diameter_mm": 10.0,
+            "flute_mode": "5_unequal",
+            "cycle_mode": "endface_only",
+            "faceoff_stock_mm": 0.12,
+            "rough_passes": 0,
+            "finish_passes": 1,
+            "spark_out_passes": 0,
+        }
+    )
+    syn_air = synthesize_mr_ae20_dualwheel_cam(
+        manifest, rec_air, params=prm_air, machine_dir=DUALWHEEL_DIR
+    )
+    air_pkg = compile_air_cut_dry_run(
+        manifest=syn_air.effective_manifest,
+        motion_plan=syn_air.motion_plan,
+        certification_report=syn_air.certification,
+        gcode_text=syn_air.gcode_text,
+        config=AirCutDryRunConfig(air_cut_z_offset_mm=15.0, air_cut_x_retract_mm=20.0),
+        machine_dir=DUALWHEEL_DIR,
+        workpiece_solid=syn_air.initial_workpiece_solid,
+    )
+    assert air_pkg.review_only == 1
+    assert air_pkg.soft_limits_pass is True
+    assert air_pkg.critical_collision_count == 0
+    assert air_pkg.setter_collision_count == 0
+

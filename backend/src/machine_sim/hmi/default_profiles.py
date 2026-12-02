@@ -1008,6 +1008,21 @@ def build_mr_ae20_cam_params_from_hmi_values(
         )
     )
 
+    resolved_prim_deg = float(
+        hmi_values.get(
+            "primary_clearance_deg",
+            8.0 if n_flutes >= 4 else float(seed.primary_clearance_deg),
+        )
+    )
+    resolved_sec_deg = float(
+        hmi_values.get(
+            "secondary_clearance_deg",
+            (18.0 if diam >= 16.0 else 20.0)
+            if n_flutes >= 4
+            else float(seed.secondary_clearance_deg or 20.0),
+        )
+    )
+
     resolved_recipe = GrinderToolRecipe.model_validate(
         {
             **seed.model_dump(mode="python"),
@@ -1018,6 +1033,8 @@ def build_mr_ae20_cam_params_from_hmi_values(
             "pitch_mode": "unequal" if "unequal" in flute_mode else "equal",
             "helix_angle_deg": helix,
             "flute_length_mm": flute_len,
+            "primary_clearance_deg": resolved_prim_deg,
+            "secondary_clearance_deg": resolved_sec_deg,
             "primary_land_width_mm": land_w,
             "stickout_mm": eff_stickout,
         }

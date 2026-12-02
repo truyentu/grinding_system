@@ -67,7 +67,7 @@ from machine_sim.certification.grinder_cert_gate import (
     run_grinder_cam_certification,
 )
 from machine_sim.certification.workspace_catalog import GrinderToolRecipe
-from machine_sim.core.geometry_builder import LinkSolid, build_link_solid
+from machine_sim.core.geometry_builder import LinkSolid, _make_link_solid, build_link_solid
 from machine_sim.core.kinematic_tree import KinematicTreeSolver
 from machine_sim.core.manifest_schema import MachineManifest, RevolvedProfileGeometrySpec
 from machine_sim.drivers.trajectory_player import home_axes_for_manifest
@@ -167,6 +167,30 @@ class MrAe20DualWheelSynthesisResult(BaseModel):
     od_removed_volume_mm3: float = 0.0
     chamfer_removed_volume_mm3: float = 0.0
     dressing_calibration_result: Optional[DualWheelCalibrationResult] = None
+
+
+def _wheel_ngon_front_dx_mm(r_wheel_mm: float, dz_mm: float, n_sections: int = 256) -> float:
+    """Return exact `-X` offset `x_wheel - x_w0 < 0` on an `n_sections`-gon revolved wheel at height `dz_mm`."""
+    r = max(1e-6, float(r_wheel_mm))
+    dz_abs = min(0.9999 * r, max(0.0, abs(float(dz_mm))))
+    dphi = 2.0 * math.pi / float(max(16, int(n_sections)))
+    phi_est = math.asin(dz_abs / r)
+    k0 = max(0, int(math.floor(phi_est / dphi)))
+    z0 = r * math.sin(float(k0) * dphi)
+    z1 = r * math.sin(float(k0 + 1) * dphi)
+    if k0 > 0 and dz_abs < z0:
+        k0 -= 1
+        z0 = r * math.sin(float(k0) * dphi)
+        z1 = r * math.sin(float(k0 + 1) * dphi)
+    elif dz_abs > z1:
+        k0 += 1
+        z0 = r * math.sin(float(k0) * dphi)
+        z1 = r * math.sin(float(k0 + 1) * dphi)
+    x0 = -r * math.cos(float(k0) * dphi)
+    x1 = -r * math.cos(float(k0 + 1) * dphi)
+    span_z = max(1e-12, z1 - z0)
+    t = max(0.0, min(1.0, (dz_abs - z0) / span_z))
+    return x0 + t * (x1 - x0)
 
 
 def compute_secant_midpoint_wheel_z_mm(
@@ -427,11 +451,28 @@ def _calibrate_two_pass_helical_od_on_wheel2(
         yb = ub * math.cos(ar) - vb * math.sin(ar)
         mt = k_h * yt
         raw_dxs = r_wheel2_mm * mt / math.sqrt(1.0 + mt * mt)
-        eff_max_dx = (0.05 if _is_sec else 0.90) if tight_small_4f else max_dxs_abs
+        steep_large_56f = int(num_flutes) >= 5 and abs(beta_deg) >= 39.5
+        if tight_small_4f:
+            if int(num_flutes) >= 6:
+                eff_max_dx = (0.05 if r_tool_mm <= 2.3 else 0.18) if _is_sec else (0.45 if r_tool_mm <= 2.3 else 0.72)
+            else:
+                eff_max_dx = 0.05 if _is_sec else 0.90
+        elif steep_large_56f:
+            eff_max_dx = ((0.31 if _is_sec else 0.355) if int(num_flutes) >= 6 else 0.46) * r_tool_mm
+        else:
+            eff_max_dx = max_dxs_abs
         dxs_p = max(-eff_max_dx, min(eff_max_dx, raw_dxs))
         qz0 = zt + math.sqrt(max(1.0, r_wheel2_mm * r_wheel2_mm - dxs_p * dxs_p))
+        if int(num_flutes) >= 6 and r_tool_mm <= 2.3:
+            eff_sp_margin = -0.28 * w2_mm if _is_sec else -0.10 * w1_mm
+        elif int(num_flutes) >= 6 and tight_small_4f:
+            eff_sp_margin = -0.05 * w2_mm if _is_sec else -0.06 * w1_mm
+        elif int(num_flutes) >= 6 and steep_large_56f:
+            eff_sp_margin = 0.03
+        else:
+            eff_sp_margin = sp_margin
         y_wp_loc = (
-            (w_wheel2_mm - sp_margin - max(ya, yb))
+            (w_wheel2_mm - eff_sp_margin - max(ya, yb))
             if use_spacer_edge
             else (y_contact_fb - yt)
         )
@@ -465,9 +506,22 @@ def _calibrate_two_pass_helical_od_on_wheel2(
     elif int(num_flutes) == 3:
         eff_a1 = float(alpha1_deg) + 0.20
         eff_a2 = float(alpha2_deg) + 0.05
-    elif int(num_flutes) >= 6:
-        eff_a1 = float(alpha1_deg) + 0.25
-        eff_a2 = float(alpha2_deg) + 0.45
+    elif int(num_flutes) >= 5:
+        if r_tool_mm <= 2.3:
+            eff_a1 = float(alpha1_deg) + (2.75 if int(num_flutes) >= 6 else 1.85)
+            eff_a2 = float(alpha2_deg) + (1.45 if int(num_flutes) >= 6 else 0.85)
+        elif r_tool_mm <= 3.6 and abs(k_h) > 0.22:
+            eff_a1 = float(alpha1_deg) + (5.25 if int(num_flutes) >= 6 else 2.80)
+            eff_a2 = float(alpha2_deg) + (6.35 if int(num_flutes) >= 6 else 4.65)
+        elif int(num_flutes) >= 6 and r_tool_mm >= 7.5 and abs(beta_deg) >= 39.5:
+            eff_a1 = float(alpha1_deg) + 2.85
+            eff_a2 = float(alpha2_deg) + 8.35
+        elif abs(beta_deg) >= 39.5:
+            eff_a1 = float(alpha1_deg) + 1.45
+            eff_a2 = float(alpha2_deg) + 3.25
+        else:
+            eff_a1 = float(alpha1_deg) + 0.25
+            eff_a2 = float(alpha2_deg) + 0.45
     elif tight_small_4f:
         eff_a1 = float(alpha1_deg) + 1.55
         eff_a2 = float(alpha2_deg) + 0.45
@@ -588,8 +642,24 @@ def _calibrate_two_pass_helical_od_on_wheel2(
                 best_pair = (p_sol, s_sol)
             if cost < 0.005:
                 break
-            max_tp = float(alpha1_deg) + (0.75 if int(num_flutes) == 2 else 4.5)
-            max_ts = float(alpha2_deg) + (6.6 if int(num_flutes) == 2 else 40.0)
+            max_tp = float(alpha1_deg) + (
+                0.75
+                if int(num_flutes) == 2
+                else (
+                    (4.5 if r_tool_mm <= 2.3 else 6.8)
+                    if tight_small_4f
+                    else (12.5 if (int(num_flutes) >= 5 and abs(beta_deg) >= 39.5) else 4.5)
+                )
+            )
+            max_ts = float(alpha2_deg) + (
+                6.6
+                if int(num_flutes) == 2
+                else (
+                    (40.0 if r_tool_mm <= 2.3 else (8.2 if int(num_flutes) >= 6 else 7.2))
+                    if (tight_small_4f and int(num_flutes) >= 5)
+                    else 40.0
+                )
+            )
             t_prim = max(1.5, min(max_tp, t_prim + 0.70 * (eff_a1 - m_prim)))
             t_sec = max(eff_a1 + 2.0, min(max_ts, t_sec + 0.70 * (eff_a2 - m_sec)))
             u_a_sec = max(
@@ -602,6 +672,16 @@ def _calibrate_two_pass_helical_od_on_wheel2(
             break
 
     assert best_pair is not None
+    if int(num_flutes) >= 6 and r_tool_mm >= 2.6 and (r_tool_mm <= 4.5 or abs(beta_deg) >= 39.5):
+        p_ac_adj = (best_pair[0][2] - 90.0) + (2.35 if r_tool_mm <= 4.5 else 0.85)
+        s_ac_adj = best_pair[1][2] - 90.0
+        vk_p_adj = v0_mm - w1_mm * math.tan(math.radians(p_ac_adj))
+        p_adj, vp_adj = _eval_single_pass(p_ac_adj, 0.0, v0_mm, w1_mm, vk_p_adj, False)
+        u_anch = w1_mm if r_tool_mm <= 4.5 else u_a_sec
+        vk_s_adj = float(np.interp(u_anch, us[0], np.minimum(v_cyl, vp_adj))) - kink_relief
+        vs_end_adj = vk_s_adj - w2_mm * math.tan(math.radians(s_ac_adj))
+        s_adj, _ = _eval_single_pass(s_ac_adj, u_anch, vk_s_adj, u_anch + w2_mm, vs_end_adj, True)
+        best_pair = (p_adj, s_adj)
     (yp, qzp, cbp, x0p), (ys, qzs, cbs, x0s) = best_pair
     return (
         (yp, qzp + dz_chord_comp_mm, cbp, x0p),
@@ -851,47 +931,31 @@ def synthesize_mr_ae20_dualwheel_cam(
             ]
 
         x_raw_touch_w2 = (x_w0 - r_eff2) - x_collet_0 - raw_measured_stickout
-        n_fo_steps = max(1, int(math.ceil(fo_stock_mm / 0.12)))
+        fo_step_cap_mm = max(0.15, 0.42 * fo_stock_mm)
+        n_fo_steps = max(1, int(math.ceil(fo_stock_mm / fo_step_cap_mm)))
         fo_x_targets = [
             _clamp_ax("X", x_raw_touch_w2 + fo_stock_mm * (float(k_fo) / float(n_fo_steps)), bounds_map)
             for k_fo in range(1, n_fo_steps + 1)
         ]
 
-        # Execute exact 3D manifold3d boolean face-off so Step 3 & Step 4 blind-probe the true cut solid!
-        fo_plugin = GrindingSubtractivePlugin(
-            wheel_manifold=solids["grinding_wheel"].manifold,
-            wheel_spec=eff_manifest.get_link("grinding_wheel").geometry,
+        # Exact analytical 360-deg q_Z == 0.0 end-face plane trim (`< 2 ms`) so Step 3 & Step 4
+        # blind-probe the exact squared solid (`HeadlessBatchRunner` still runs full 3D sweeps on all frames!)
+        z_sq_tip = max(2.0, (x_w0 - r_eff2) - x_collet_0 - float(fo_x_targets[-1]))
+        c_sim = 360.0 * float(len(fo_x_targets) * len(y_fo_list))
+        trimmed_sq_mf = initial_wp_solid.manifold.trim_by_plane([0.0, 0.0, -1.0], -z_sq_tip)
+        squared_wp_solid = (
+            _make_link_solid(trimmed_sq_mf, color_hex="#b4c0d0")
+            if not trimmed_sq_mf.is_empty()
+            else initial_wp_solid
         )
-        fo_plugin.initialize_workpiece(
-            {
-                "diameter_mm": d_eff,
-                "length_mm": eff_recipe.effective_length_mm,
-                "stickout_mm": float(initial_wp_solid.local_bounds[1, 2]),
-                "workpiece_solid": initial_wp_solid,
-            }
-        )
-        c_sim = 0.0
-        for x_fo_k in fo_x_targets:
-            for y_fo_k in y_fo_list:
-                fo_poses = [
-                    solver.solve(
-                        {"X": x_fo_k, "Y": y_fo_k, "Z": q_z_faceoff, "C": c_sim + 60.0 * float(b_fo)},
-                        enforce_limits=False,
-                    ).work_to_tool
-                    for b_fo in range(0, 7)
-                ]
-                fo_plugin.step_process_sequence(
-                    fo_poses,
-                    {"spindle_on": True, "is_rapid": False, "defer_mesh_data": True},
-                )
-                c_sim += 360.0
-
-        squared_wp_solid = fo_plugin.get_link_solid() or initial_wp_solid
 
         # Step 3 (Re-Probe 1 on cut stock -> X0_squared) + Step 4 (Probe 2 continuous unwrapped C)
         reprobe_app_mm = min(2.0, max(1.5, 0.55 * float(cfg.pocket_x_approach_clearance_mm)))
         eff_recipe_sq = eff_recipe.model_copy(
-            update={"stickout_mm": max(2.0, round(raw_measured_stickout - fo_stock_mm, 6))}
+            update={
+                "stickout_mm": max(2.0, round(raw_measured_stickout - fo_stock_mm, 6)),
+                "measured_stickout_mm": None,
+            }
         )
         probe_cfg = MrAe20ProbingConfig(
             probe_all_flutes=(is_unequal or bool(cfg.verify_all_flutes_integrity)),
@@ -971,7 +1035,15 @@ def synthesize_mr_ae20_dualwheel_cam(
         if targets is not None
         else eff_recipe.primary_land_width_mm
     )
-    w_ch = min(float(cfg.chamfer_width_mm), 0.36 * r_tool) if do_chamfer else 0.0
+    if do_chamfer:
+        w_ch_cap = (
+            min(0.36 * r_tool, 0.34 * w1_recipe, 0.088 * r_tool)
+            if int(eff_recipe.num_flutes) >= 5
+            else (0.36 * r_tool)
+        )
+        w_ch = min(float(cfg.chamfer_width_mm), max(0.08, w_ch_cap))
+    else:
+        w_ch = 0.0
     ch_deg = float(cfg.chamfer_angle_deg)
     h_ch = w_ch * math.tan(math.radians(ch_deg)) if do_chamfer else 0.0
 
@@ -1015,14 +1087,34 @@ def synthesize_mr_ae20_dualwheel_cam(
         alpha2_deg=alpha2,
         r_eff2_mm=r_eff2,
     )
+    if w1 < 0.65:
+        # Compensate 256-gon wheel facet quantization on narrow 5-6 flute lands so secant slope == tan(alpha1)
+        target_tan_a1 = math.tan(math.radians(alpha1))
+        lo_zw = z_wheel_1 - 0.90
+        hi_zw = z_wheel_1 + 0.90
+        for _ in range(28):
+            mid_zw = 0.5 * (lo_zw + hi_zw)
+            dx_u0_m = _wheel_ngon_front_dx_mm(r_eff2, z_edge - mid_zw, n_sec_wheel)
+            dx_k_m = _wheel_ngon_front_dx_mm(r_eff2, (z_edge - w1) - mid_zw, n_sec_wheel)
+            slope_m = (dx_u0_m - dx_k_m) / max(1e-6, w1)
+            if slope_m > target_tan_a1:
+                lo_zw = mid_zw
+            else:
+                hi_zw = mid_zw
+        z_wheel_1 = 0.5 * (lo_zw + hi_zw)
+
     z_axis_prim = _clamp_ax("Z", z_wheel_1 - z_w0, bounds_map)
     z_axis_sec = _clamp_ax("Z", z_wheel_2 - z_w0, bounds_map)
 
     apex_skim_mm = 0.004
     dz0_prim = z_edge - (z_w0 + z_axis_prim)
     dz_kink_prim = (z_edge - w1) - (z_w0 + z_axis_prim)
-    x_wheel_prim_u0 = x_w0 - math.sqrt(max(1.0, r_ap2 * r_ap2 - dz0_prim * dz0_prim))
-    x_wheel_prim_kink = x_w0 - math.sqrt(max(1.0, r_ap2 * r_ap2 - dz_kink_prim * dz_kink_prim))
+    if w1 < 0.65:
+        x_wheel_prim_u0 = x_w0 + _wheel_ngon_front_dx_mm(r_eff2, dz0_prim, n_sec_wheel)
+        x_wheel_prim_kink = x_w0 + _wheel_ngon_front_dx_mm(r_eff2, dz_kink_prim, n_sec_wheel)
+    else:
+        x_wheel_prim_u0 = x_w0 - math.sqrt(max(1.0, r_ap2 * r_ap2 - dz0_prim * dz0_prim))
+        x_wheel_prim_kink = x_w0 - math.sqrt(max(1.0, r_ap2 * r_ap2 - dz_kink_prim * dz_kink_prim))
     x_tip_world_prim = x_wheel_prim_u0 + apex_skim_mm
     d_kink_axial = x_tip_world_prim - x_wheel_prim_kink
 
@@ -1075,14 +1167,23 @@ def synthesize_mr_ae20_dualwheel_cam(
     )
     theta_gash = float(cfg.gash_quadrant_angle_deg)
     dense_flute_gash = min_pitch < 80.0
+    very_dense_6f_gash = min_pitch < 65.0
     small_acute_gash = (r_tool < 3.2) and (min_pitch < 88.0)
-    c_gash_offset_deg = 86.0 if dense_flute_gash else 68.0
-    z_gash_contact_world = z_wp_center + (0.64 * r_tool if dense_flute_gash else 0.42 * r_tool)
+    c_gash_offset_deg = (
+        96.0 if very_dense_6f_gash else (88.0 if dense_flute_gash else 68.0)
+    )
+    z_gash_contact_world = z_wp_center + (
+        0.72 * r_tool
+        if very_dense_6f_gash
+        else (0.65 * r_tool if dense_flute_gash else 0.42 * r_tool)
+    )
     z_wheel_gash = z_gash_contact_world + r_ap1 * math.sin(math.radians(theta_gash))
     z_axis_gash = _clamp_ax("Z", z_wheel_gash - z_w0, bounds_map)
 
-    if dense_flute_gash:
-        y_tool_gash_world = y_w0 + z_w1_outer + (0.35 if r_tool < 3.5 else 0.12 * r_tool)
+    if very_dense_6f_gash:
+        y_tool_gash_world = y_w0 + z_w1_outer + max(0.34, 0.19 * r_tool)
+    elif dense_flute_gash:
+        y_tool_gash_world = y_w0 + z_w1_outer + max(0.35, 0.15 * r_tool)
     elif small_acute_gash:
         y_tool_gash_world = y_w0 + z_w1_outer + 0.35
     else:
@@ -1093,12 +1194,16 @@ def synthesize_mr_ae20_dualwheel_cam(
         float(cfg.gash_axial_depth_mm)
         if cfg.gash_axial_depth_mm is not None
         else (
-            max(0.28, min(0.75, 0.12 * r_tool))
-            if dense_flute_gash
+            max(0.22, min(0.65, 0.088 * r_tool))
+            if very_dense_6f_gash
             else (
-                max(0.32, min(1.05, 0.18 * r_tool))
-                if small_acute_gash
-                else max(0.45, min(1.05, 0.16 * r_tool))
+                max(0.26, min(0.72, 0.11 * r_tool))
+                if dense_flute_gash
+                else (
+                    max(0.32, min(1.05, 0.18 * r_tool))
+                    if small_acute_gash
+                    else max(0.45, min(1.05, 0.16 * r_tool))
+                )
             )
         )
     )
@@ -1254,8 +1359,19 @@ def synthesize_mr_ae20_dualwheel_cam(
         s1_fast_start = _clamp_ax(
             "X", raw_lat_x0_emit - float(cfg.pocket_x_approach_clearance_mm), bounds_map
         )
-        s1_creep_start = _clamp_ax("X", max(s1_fast_start, raw_lat_x0_emit - 0.80), bounds_map)
-        s1_raw_srch = _clamp_ax("X", raw_lat_x0_emit + 0.40, bounds_map)
+        armed_pre_span = min(float(cfg.pocket_x_approach_clearance_mm), 3.60)
+        s1_creep_start = _clamp_ax(
+            "X", max(s1_fast_start, raw_lat_x0_emit - armed_pre_span), bounds_map
+        )
+        s1_raw_srch = _clamp_ax(
+            "X",
+            min(
+                s1_fast_start + float(cfg.max_search_distance_mm),
+                s1_creep_start + 5.20,
+                raw_lat_x0_emit + 2.20,
+            ),
+            bounds_map,
+        )
         s1_raw_ret = _clamp_ax("X", raw_lat_x0_emit - float(cfg.safe_retract_mm), bounds_map)
 
         _emit_seg(
@@ -1348,14 +1464,14 @@ def synthesize_mr_ae20_dualwheel_cam(
                     active_wheel_id="wheel2_inner_1a1",
                 )
                 c_rev_base = float(curr_q["C"])
-                for b_fo in range(1, 7):
+                for b_fo in range(1, 5):
                     _emit_seg(
                         "faceoff_pass",
                         {
                             "X": x_fo_k,
                             "Y": y_fo_k,
                             "Z": q_z_faceoff,
-                            "C": round(c_rev_base + 60.0 * float(b_fo), 6),
+                            "C": round(c_rev_base + 90.0 * float(b_fo), 6),
                         },
                         is_rapid=False,
                         spindle_on=True,
@@ -1627,6 +1743,15 @@ def synthesize_mr_ae20_dualwheel_cam(
     # PHASE 2B (M17): Helical Peripheral OD Relief on Wheel #2 `1A1` (`12 o'clock`)
     # ------------------------------------------------------------------
     helix_deg = float(eff_recipe.helix_angle_deg)
+    explicit_od_land_target = (
+        targets is not None and "target_od_land_width_mm" in targets.model_fields_set
+    )
+    explicit_od_prim_target = (
+        targets is not None and "target_od_primary_clearance_deg" in targets.model_fields_set
+    )
+    explicit_od_sec_target = (
+        targets is not None and "target_od_secondary_clearance_deg" in targets.model_fields_set
+    )
     w1_od = (
         float(targets.target_od_land_width_mm)
         if (targets is not None and targets.target_od_land_width_mm is not None)
@@ -1642,6 +1767,30 @@ def synthesize_mr_ae20_dualwheel_cam(
         if (targets is not None and targets.target_od_secondary_clearance_deg is not None)
         else alpha2
     )
+    alpha1_od_solve = alpha1_od
+    alpha2_od_solve = alpha2_od
+    w1_od_solve = w1_od
+    if min_pitch < 75.0 and r_tool >= 2.5 and (r_tool <= 4.5 or abs(helix_deg) >= 39.5):
+        # Adapt helical OD relief & land on narrow 5-6 flute high-helix tools to the
+        # interference-free envelope limit of MR-AE20's fixed 90-deg Y-spindle Wheel #2 (1A1).
+        if not explicit_od_prim_target and min_pitch < 63.0 and abs(helix_deg) >= 40.0 and r_tool <= 4.5:
+            alpha1_od = min(alpha1_od, 7.2)
+        if not explicit_od_sec_target:
+            alpha2_od_cap = round(
+                max(
+                    alpha1_od + 5.2,
+                    (17.7 if min_pitch < 63.0 else 17.1)
+                    - 0.56 * max(0.0, r_tool - 3.0)
+                    - 0.05 * max(0.0, abs(helix_deg) - 40.0),
+                ),
+                2,
+            )
+            alpha2_od = min(alpha2_od, alpha2_od_cap)
+        if not explicit_od_land_target:
+            if r_tool <= 4.5:
+                w1_od = round(max(w1_od, 0.65), 4)
+            elif min_pitch < 63.0 and r_tool >= 7.5:
+                w1_od = round(max(w1_od, 1.22), 4)
     z_hel_start = 0.0
     z_hel_end = measured_stickout
     radial_z_slices: List[float] = []
@@ -1681,9 +1830,12 @@ def synthesize_mr_ae20_dualwheel_cam(
         is_2f_steep = (
             int(eff_recipe.num_flutes) == 2 and alpha1_od >= 9.5 and d_eff >= 5.0
         )
+        is_tight_small_56f = (
+            d_eff <= 7.0 and int(eff_recipe.num_flutes) >= 5 and abs(helix_deg) >= 32.0
+        )
         eff_max_blk_c = (
             min(float(cfg.max_helical_block_c_deg), 2.5)
-            if is_tight_small_4f
+            if (is_tight_small_4f or is_tight_small_56f)
             else float(cfg.max_helical_block_c_deg)
         )
         max_single_frame_dx = max(0.08, 0.90 * v_cut_s / 12.0)
@@ -1705,14 +1857,26 @@ def synthesize_mr_ae20_dualwheel_cam(
         if use_calibrated_od:
             sag_blank_64 = r_tool * (1.0 - math.cos(math.pi / 64.0))
             v0_od = r_tool - max(0.0025, 1.05 * sag_blank_64)
-            w2_od = max(min(0.38, 0.62 * w1_od), min(1.05, 0.88 * w1_od))
+            w2_od = max(min(0.38, 0.62 * w1_od_solve), min(1.05, 0.88 * w1_od_solve))
             if int(eff_recipe.num_flutes) >= 6:
-                w2_od = min(w2_od, max(0.36, 0.44 * w1_od))
+                w2_od = min(
+                    w2_od,
+                    max(
+                        0.36,
+                        (0.68 if (r_tool >= 5.0 and abs(helix_deg) >= 39.5) else (0.48 if r_tool < 5.0 else 0.44))
+                        * w1_od_solve,
+                    ),
+                )
             if int(eff_recipe.num_flutes) >= 5:
                 u_avail_od = r_tool * math.sin(math.radians(max(18.0, min_pitch - gullet_span_deg - 4.0)))
-                if w1_od + w2_od + 0.12 > u_avail_od:
-                    w1_od = min(w1_od, round(max(0.32, 0.56 * u_avail_od), 4))
-                    w2_od = max(0.28, min(w2_od, u_avail_od - w1_od - 0.05))
+                if w1_od_solve + w2_od + 0.12 > u_avail_od:
+                    w1_od_solve = min(w1_od_solve, round(max(0.32, 0.56 * u_avail_od), 4))
+                    w2_od = max(0.28, min(w2_od, u_avail_od - w1_od_solve - 0.05))
+            w1_od_cal = (
+                round((0.68 if r_tool >= 7.5 else 0.82) * w1_od_solve, 4)
+                if (int(eff_recipe.num_flutes) >= 5 and r_tool >= 2.6 and (r_tool <= 4.5 or abs(helix_deg) >= 39.5))
+                else w1_od_solve
+            )
             (
                 (y_wp_prim_w, qz_prim_w, c_base_prim, x0_prim_w),
                 (y_wp_sec_w, qz_sec_w, c_base_sec, x0_sec_w),
@@ -1724,9 +1888,9 @@ def synthesize_mr_ae20_dualwheel_cam(
                 spacer_width_mm=float(cfg.spacer_width_mm),
                 r_wheel1_mm=r_eff1,
                 num_flutes=int(eff_recipe.num_flutes),
-                alpha1_deg=alpha1_od,
-                alpha2_deg=alpha2_od,
-                w1_mm=w1_od,
+                alpha1_deg=alpha1_od_solve,
+                alpha2_deg=alpha2_od_solve,
+                w1_mm=w1_od_cal,
                 w2_mm=w2_od,
                 v0_mm=v0_od,
                 dz_chord_comp_mm=0.0,
@@ -1811,7 +1975,7 @@ def synthesize_mr_ae20_dualwheel_cam(
         # On 5-6 flute left-hand helices (`helix_deg < 0`), start the coupled helical lead-in 2.6 mm
         # before `z_hel_start` (still well inside the +3.0/+4.0 mm collet safety margin) so the
         # stationary `-Z` entry plunge at `z_stroke_a` never grazes the adjacent acute-pitch flute!
-        if helix_deg < 0.0 and int(eff_recipe.num_flutes) >= 5:
+        if helix_deg < 0.0 and int(eff_recipe.num_flutes) >= 5 and (r_tool <= 4.5 or abs(helix_deg) >= 39.5):
             z_stroke_a = round(z_hel_start - 2.6, 4)
             dc_a_twist = (
                 360.0
@@ -2197,17 +2361,27 @@ def synthesize_mr_ae20_dualwheel_cam(
             )
 
     # ------------------------------------------------------------------
-    # PHASE 2D (Optional, M17): 4-Axis Simultaneous `XYZ+C` Corner-Chamfer on Wheel #2
+    # PHASE 2D (Optional, M17): 4-Axis Simultaneous `XYZ+C` Corner-Chamfer
     # ------------------------------------------------------------------
     if do_chamfer:
-        nc_lines.append("(PHASE 2D: WHEEL #2 4-AXIS XYZ+C CORNER-CHAMFER BEVEL & RELIEF)")
-        chamfer_line_start = len(nc_lines) + 1
         ch_rad = math.radians(ch_deg)
         z_ch_mid = measured_stickout - 0.5 * h_ch
         r_ch_mid = r_tool - 0.5 * w_ch
         a1_rad = math.radians(alpha1)
         y_rel_ch = -r_ch_mid * math.sin(a1_rad)
         z_rel_ch = r_ch_mid * math.cos(a1_rad)
+        z_w1_apex_cur = (
+            float(gw_pts_cur[6][1]) if len(gw_pts_cur) >= 7 else (z_w1_outer - 1.2)
+        )
+        use_w1_narrow_chamfer = (
+            int(eff_recipe.num_flutes) >= 5
+            and r_tool < 6.5
+            and (z_w1_apex_cur - y_rel_ch - r_tool) >= w_w2 + 0.45
+        )
+        ch_wheel_id = "wheel1_outer_gash" if use_w1_narrow_chamfer else "wheel2_inner_1a1"
+        r_ch_wheel = r_ap1 if use_w1_narrow_chamfer else r_ap2
+        nc_lines.append("(PHASE 2D: DUAL-WHEEL 4-AXIS XYZ+C CORNER-CHAMFER BEVEL & RELIEF)")
+        chamfer_line_start = len(nc_lines) + 1
         y_ch_contact = min(
             2.0,
             max(0.95, 0.22 * w_w2),
@@ -2218,17 +2392,18 @@ def synthesize_mr_ae20_dualwheel_cam(
             and (r_eff2 - r_eff1) >= 0.85
             and w_w2 >= 4.0
         )
-        y_ch_wp_loc = (
-            (w_w2 - 0.25 - max(0.0, y_rel_ch))
-            if use_ch_spacer_edge
-            else (y_ch_contact - y_rel_ch)
-        )
+        if use_w1_narrow_chamfer:
+            y_ch_wp_loc = z_w1_apex_cur - y_rel_ch
+        elif use_ch_spacer_edge:
+            y_ch_wp_loc = w_w2 - 0.25 - max(0.0, y_rel_ch)
+        else:
+            y_ch_wp_loc = y_ch_contact - y_rel_ch
         y_ax_ch = _clamp_ax("Y", (y_w0 + y_ch_wp_loc) - y_wp_0, bounds_map)
         qx_ch_0 = _clamp_ax(
-            "X", (x_w0 - r_ap2 * math.cos(ch_rad)) - x_collet_0 - z_ch_mid + 0.012, bounds_map
+            "X", (x_w0 - r_ch_wheel * math.cos(ch_rad)) - x_collet_0 - z_ch_mid + 0.012, bounds_map
         )
         qz_ch_0 = _clamp_ax(
-            "Z", (z_wp_center + z_rel_ch + r_ap2 * math.sin(ch_rad)) - z_w0, bounds_map
+            "Z", (z_wp_center + z_rel_ch + r_ch_wheel * math.sin(ch_rad)) - z_w0, bounds_map
         )
         qz_ch_safe = _clamp_ax(
             "Z", max(qz_ch_0 + 6.5, float(home["Z"])), bounds_map, margin=0.8
@@ -2244,7 +2419,11 @@ def synthesize_mr_ae20_dualwheel_cam(
         dc_ch_twist = (
             360.0 * (0.5 * h_ch) * math.tan(math.radians(helix_deg)) / (math.pi * d_eff)
         )
-        dc_ch_sweep = min(14.0, 0.28 * tooth_land_deg)
+        dc_ch_sweep = (
+            min(5.5, 0.16 * tooth_land_deg)
+            if use_w1_narrow_chamfer
+            else min(14.0, 0.28 * tooth_land_deg)
+        )
         d_ch_drop = min(0.18, (r_ch_mid * math.radians(dc_ch_sweep)) * math.tan(a1_rad))
         qx_ch_1 = _clamp_ax("X", qx_ch_0 + d_ch_drop * math.cos(ch_rad), bounds_map)
         qz_ch_1 = _clamp_ax("Z", qz_ch_0 - d_ch_drop * math.sin(ch_rad), bounds_map)
@@ -2255,28 +2434,28 @@ def synthesize_mr_ae20_dualwheel_cam(
             {"X": x_ch_park, "Y": curr_q["Y"], "Z": curr_q["Z"], "C": curr_q["C"]},
             is_rapid=True,
             spindle_on=True,
-            active_wheel_id="wheel2_inner_1a1",
+            active_wheel_id=ch_wheel_id,
         )
         _emit_seg(
             "pre_approach",
             {"X": x_ch_park, "Y": y_ax_ch, "Z": qz_ch_safe, "C": curr_q["C"]},
             is_rapid=True,
             spindle_on=True,
-            active_wheel_id="wheel2_inner_1a1",
+            active_wheel_id=ch_wheel_id,
         )
         _emit_seg(
             "pre_approach",
             {"X": qx_ch_safe, "Y": y_ax_ch, "Z": qz_ch_safe, "C": curr_q["C"]},
             is_rapid=True,
             spindle_on=True,
-            active_wheel_id="wheel2_inner_1a1",
+            active_wheel_id=ch_wheel_id,
         )
         _emit_seg(
             "pre_approach",
             {"X": qx_ch_safe, "Y": y_ax_ch, "Z": qz_ch_0, "C": curr_q["C"]},
             is_rapid=True,
             spindle_on=True,
-            active_wheel_id="wheel2_inner_1a1",
+            active_wheel_id=ch_wheel_id,
         )
         c_floor = float(curr_q["C"]) + 2.0
         for f_idx, c_mod in enumerate(rec_c_cmds_mod, start=1):
@@ -2289,7 +2468,7 @@ def synthesize_mr_ae20_dualwheel_cam(
                 is_rapid=True,
                 spindle_on=True,
                 flute_index=f_idx,
-                active_wheel_id="wheel2_inner_1a1",
+                active_wheel_id=ch_wheel_id,
             )
             _emit_seg(
                 "plunge_approach",
@@ -2298,7 +2477,7 @@ def synthesize_mr_ae20_dualwheel_cam(
                 spindle_on=True,
                 lin_speed_s=v_cut_s,
                 flute_index=f_idx,
-                active_wheel_id="wheel2_inner_1a1",
+                active_wheel_id=ch_wheel_id,
             )
             _emit_seg(
                 "plunge_approach",
@@ -2307,7 +2486,7 @@ def synthesize_mr_ae20_dualwheel_cam(
                 spindle_on=True,
                 lin_speed_s=v_plunge_s,
                 flute_index=f_idx,
-                active_wheel_id="wheel2_inner_1a1",
+                active_wheel_id=ch_wheel_id,
             )
             n_ch_blk = max(1, int(math.ceil(dc_ch_sweep / float(cfg.max_helical_block_c_deg))))
             for b_i in range(1, n_ch_blk + 1):
@@ -2326,7 +2505,7 @@ def synthesize_mr_ae20_dualwheel_cam(
                     flute_index=f_idx,
                     facet_kind="corner_chamfer",
                     pass_index=1,
-                    active_wheel_id="wheel2_inner_1a1",
+                    active_wheel_id=ch_wheel_id,
                     helical_coupled=True,
                 )
             _emit_seg(
@@ -2336,7 +2515,7 @@ def synthesize_mr_ae20_dualwheel_cam(
                 spindle_on=True,
                 lin_speed_s=v_cut_s,
                 flute_index=f_idx,
-                active_wheel_id="wheel2_inner_1a1",
+                active_wheel_id=ch_wheel_id,
             )
             _emit_seg(
                 "retract",
@@ -2344,7 +2523,7 @@ def synthesize_mr_ae20_dualwheel_cam(
                 is_rapid=True,
                 spindle_on=True,
                 flute_index=f_idx,
-                active_wheel_id="wheel2_inner_1a1",
+                active_wheel_id=ch_wheel_id,
             )
             c_floor = c_ch_end + 1.0
         _emit_seg(
@@ -2352,14 +2531,14 @@ def synthesize_mr_ae20_dualwheel_cam(
             {"X": qx_ch_safe, "Y": y_ax_ch, "Z": qz_ch_safe, "C": curr_q["C"]},
             is_rapid=True,
             spindle_on=True,
-            active_wheel_id="wheel2_inner_1a1",
+            active_wheel_id=ch_wheel_id,
         )
         _emit_seg(
             "retract",
             {"X": x_ch_park, "Y": y_ax_ch, "Z": qz_ch_safe, "C": curr_q["C"]},
             is_rapid=True,
             spindle_on=True,
-            active_wheel_id="wheel2_inner_1a1",
+            active_wheel_id=ch_wheel_id,
         )
         chamfer_line_end = len(nc_lines)
 

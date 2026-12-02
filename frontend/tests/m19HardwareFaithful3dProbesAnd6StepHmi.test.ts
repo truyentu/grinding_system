@@ -221,6 +221,49 @@ test("M19.3 Operator HMI 2..6 equal/unequal flute modes, default endface_only, f
   assert.equal(initVals.faceoff_stock_mm, 0.1);
   assert.equal(initVals.probe_latch_feed_mm_min, 60);
 
+  // Overlap guard around IEEE434..448 (449 overlaps [448..449], 450 is valid)
+  const overlapDraft = structuredClone(sampleM19Profile);
+  overlapDraft.parameter_groups[1].fields.push({
+    field_id: "custom_overlap_449",
+    label: { label_vi: "Trùng 449", label_en: "Overlap 449" },
+    field_type: "number",
+    default_value: 1.0,
+    min_value: 0,
+    max_value: 10,
+    step: 0.1,
+    unit: "mm",
+    options: [],
+    requires_pin: true,
+    visible: true,
+    modbus_register: {
+      register_type: "IEEE_FLOAT32",
+      address: 449,
+      description: "overlaps 448..449",
+    },
+  });
+  assert.equal(validateOperatorHmiDraft(overlapDraft).valid, false);
+
+  const validCustomDraft = structuredClone(sampleM19Profile);
+  validCustomDraft.parameter_groups[1].fields.push({
+    field_id: "custom_dwell_450",
+    label: { label_vi: "Dừng bóng", label_en: "Spark Dwell" },
+    field_type: "number",
+    default_value: 0.25,
+    min_value: 0,
+    max_value: 5,
+    step: 0.05,
+    unit: "s",
+    options: [],
+    requires_pin: true,
+    visible: true,
+    modbus_register: {
+      register_type: "IEEE_FLOAT32",
+      address: 450,
+      description: "IEEE450 custom dwell",
+    },
+  });
+  assert.equal(validateOperatorHmiDraft(validCustomDraft).valid, true);
+
   // Frozen ?embed=true contract preserved
   const embed = parseEmbedQueryParams("?embed=true&machine=mr_ae20_dualwheel_grinder");
   assert.equal(embed.embed, true);

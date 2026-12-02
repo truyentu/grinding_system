@@ -1116,6 +1116,12 @@ class HeadlessBatchRunner:
                 is_rapid=f.is_rapid,
                 arm_probe=f.arm_probe,
                 source_line=f.source_line,
+                source_text=f.source_text,
+                step_id=f.step_id,
+                active_pocket=f.active_pocket,
+                active_tool_id=f.active_tool_id,
+                feed_mode=f.feed_mode,
+                process_io=dict(f.process_io) if f.process_io is not None else None,
             )
             for f in frames
         ]
@@ -1214,6 +1220,12 @@ class HeadlessBatchRunner:
                 is_rapid=f.is_rapid,
                 arm_probe=f.arm_probe,
                 source_line=f.source_line,
+                source_text=f.source_text,
+                step_id=f.step_id,
+                active_pocket=f.active_pocket,
+                active_tool_id=f.active_tool_id,
+                feed_mode=f.feed_mode,
+                process_io=dict(f.process_io) if f.process_io is not None else None,
             )
             for f in self._initial_frames_template
         ]
