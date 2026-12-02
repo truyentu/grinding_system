@@ -336,3 +336,51 @@ test("M19.3 buildOperatorCamRequestForGrinder secondary_clearance_deg parity wit
     airCutXRetractMm: 55.0,
   });
 });
+
+test("M19.3 buildOperatorCamRequestForGrinder stickout_mm cap & primary_land_width_mm parity with default_profiles.py", () => {
+  const specExplicitOverrides = buildOperatorCamRequestForGrinder(
+    "mr_ae20_dualwheel_grinder",
+    {
+      diameter_mm: 20.0,
+      flute_mode: "6_unequal",
+      helix_angle_deg: -42.0,
+      secondary_clearance_deg: 20.0,
+      primary_land_width_mm: 1.55,
+      stickout_mm: 80.5,
+    },
+  );
+  assert.equal(specExplicitOverrides.request.tool_recipe?.helix_angle_deg, -42.0);
+  assert.equal(specExplicitOverrides.request.tool_recipe?.secondary_clearance_deg, 20.0);
+  assert.equal(specExplicitOverrides.request.tool_recipe?.primary_land_width_mm, 1.55);
+  assert.equal(specExplicitOverrides.request.tool_recipe?.stickout_mm, 80.5);
+
+  // Large diameter complete_single_setup_regrind stickout_mm caps at 85.0 mm (matching default_profiles.py)
+  const specCappedStickout = buildOperatorCamRequestForGrinder(
+    "mr_ae20_dualwheel_grinder",
+    {
+      diameter_mm: 25.0,
+      flute_mode: "6_unequal",
+      cycle_mode: "complete_single_setup_regrind",
+    },
+  );
+  assert.equal(specCappedStickout.request.tool_recipe?.stickout_mm, 85.0);
+
+  // Default 6-flute vs 4-flute primary_land_width_mm scaling matches default_profiles.py
+  const spec16SixFlute = buildOperatorCamRequestForGrinder(
+    "mr_ae20_dualwheel_grinder",
+    {
+      diameter_mm: 16.0,
+      flute_mode: "6_unequal",
+    },
+  );
+  assert.equal(spec16SixFlute.request.tool_recipe?.primary_land_width_mm, 0.95);
+
+  const spec10SixFlute = buildOperatorCamRequestForGrinder(
+    "mr_ae20_dualwheel_grinder",
+    {
+      diameter_mm: 10.0,
+      flute_mode: "6_unequal",
+    },
+  );
+  assert.equal(spec10SixFlute.request.tool_recipe?.primary_land_width_mm, 0.82);
+});

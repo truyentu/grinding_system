@@ -386,9 +386,16 @@ export function buildOperatorCamRequestForGrinder(
       spacerMeasuredWidthMm: Number(values.spacer_measured_width_mm ?? 4.5),
     });
     const minStickout = cycleMode === "endface_only" ? 38.0 : 58.0;
-    const stickout = Math.max(minStickout, Math.round((34 + 2.4 * diam) * 100) / 100);
+    const defaultStickout = Math.max(
+      minStickout,
+      Math.min(85.0, Math.round((34 + 2.4 * diam) * 100) / 100),
+    );
+    const stickout = Number(values.stickout_mm ?? defaultStickout);
     const landRatio = fluteAngles.length >= 5 ? 0.082 : 0.095;
     const landCap = fluteAngles.length >= 5 ? 0.95 : 1.15;
+    const defaultLandWidthMm =
+      Math.round(Math.max(0.42, Math.min(landCap, landRatio * diam)) * 10000) /
+      10000;
     const defaultSecClearanceDeg =
       diam >= 16.0 && fluteAngles.length >= 4 ? 18.0 : 20.0;
 
@@ -411,9 +418,9 @@ export function buildOperatorCamRequestForGrinder(
           secondary_clearance_deg: Number(
             values.secondary_clearance_deg ?? defaultSecClearanceDeg,
           ),
-          primary_land_width_mm:
-            Math.round(Math.max(0.42, Math.min(landCap, landRatio * diam)) * 1000) /
-            1000,
+          primary_land_width_mm: Number(
+            values.primary_land_width_mm ?? defaultLandWidthMm,
+          ),
         },
         flute_c_angles_deg: fluteAngles,
         helix_angle_deg: Number.isFinite(helix) ? helix : 35,
@@ -657,7 +664,7 @@ export function resolveRecommendedAirCutOffsets(
   activeCycleMode?: string,
 ): { airCutZOffsetMm: number; airCutXRetractMm: number } {
   // On mr_ae20_dualwheel_grinder helical OD modes, J_Z safe crown clearance sits near +74mm (J_Z max=+77.5mm)
-  // and x_od_park sits within [-94mm, -75.5mm] (J_X min=-150mm), so safe Air-Cut uses pure -X axial retract (+55mm)!
+  // and x_od_park sits within [-94.5mm, -75.5mm] (J_X min=-150mm), so safe Air-Cut uses pure -X axial retract (+55mm)!
   if (
     profile.machine_id === "mr_ae20_dualwheel_grinder" &&
     activeCycleMode &&

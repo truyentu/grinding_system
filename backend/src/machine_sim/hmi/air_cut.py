@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Union
 
+import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from machine_sim.cam.endface_synthesizer import (
@@ -442,15 +443,23 @@ def compile_air_cut_dry_run(
             length_mm=float(rec.effective_length_mm),
             stickout_mm=float(rec.effective_stickout_mm),
         )
-    elif wp_solid is not None and wp_solid.manifold.num_tri() > 600:
-        # Conservative axisymmetric bounding-cylinder superset (FlutedSolid ⊆ BoundingCylinder)
-        # avoids O(N_tri) pruned-triangle watchlist scans on 12k-tri helical meshes during Air-Cut
+    elif (
+        wp_solid is not None
+        and manifest.machine_category == "grinder"
+        and wp_solid.manifold.num_tri() > 600
+    ):
+        # Conservative axisymmetric outer cylinder superset (FlutedSolid ⊆ BoundingCylinder across all mesh vertices)
+        # reflects unprobed rotary tool envelope when probes are disarmed and avoids 12k-tri watchlist scans
         lb = wp_solid.local_bounds
         z_min_wp = float(lb[0, 2])
         z_max_wp = float(lb[1, 2])
-        pts_xy = wp_solid.surface_points[:, :2]
-        r_env = float((pts_xy[:, 0] ** 2 + pts_xy[:, 1] ** 2).max() ** 0.5) if len(pts_xy) > 0 else 0.0
-        if r_env > 0.25 and z_max_wp > 0.5 and (z_max_wp - z_min_wp) >= z_max_wp - 1e-6:
+        verts_xy = np.asarray(wp_solid.trimesh.vertices, dtype=np.float64)[:, :2]
+        r_env = (
+            float(np.sqrt((verts_xy[:, 0] ** 2 + verts_xy[:, 1] ** 2).max())) + 1e-4
+            if len(verts_xy) > 0
+            else 0.0
+        )
+        if r_env > 0.25 and z_max_wp > 0.5 and z_min_wp <= 1e-6:
             wp_solid = build_workpiece_blank_solid(
                 diameter_mm=2.0 * r_env,
                 length_mm=max(z_max_wp, z_max_wp - z_min_wp),
@@ -471,16 +480,23 @@ def compile_air_cut_dry_run(
     setter_ids = {"tool_setter", "setter_housing", "ltc0_axial_setter", "ltc1_rotary_setter"}
     n_sub = int(cfg.interpolation_samples_per_segment)
 
-    for seg in transformed_segs:
-        steps_k = (
-            1
-            if (
-                seg.motion_domain == "stationary"
-                or (float(seg.distance_mm) <= 2.5 and float(seg.rotary_span_deg) <= 6.0)
+    for seg_i, seg in enumerate(transformed_segs):
+        if seg.motion_domain == "stationary":
+            steps_k = 1
+        else:
+            req_lin = (
+                int(math.ceil(float(seg.distance_mm) / 0.8))
+                if float(seg.distance_mm) > 1e-6
+                else 1
             )
-            else n_sub
-        )
-        for s_i in range(1, steps_k + 1):
+            req_rot = (
+                int(math.ceil(float(seg.rotary_span_deg) / 2.5))
+                if float(seg.rotary_span_deg) > 1e-6
+                else 1
+            )
+            steps_k = max(1, min(n_sub, max(req_lin, req_rot)))
+        start_s_i = 0 if seg_i == 0 else 1
+        for s_i in range(start_s_i, steps_k + 1):
             u = float(s_i) / float(steps_k)
             pose_q = {
                 ax: float(seg.start_axes.get(ax, 0.0))
