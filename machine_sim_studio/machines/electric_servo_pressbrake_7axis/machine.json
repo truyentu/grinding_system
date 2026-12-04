@@ -1,0 +1,1149 @@
+{
+  "schema_version": "1.1",
+  "machine_id": "electric_servo_pressbrake_7axis",
+  "display_name": "7-Axis All-Electric Servo Pressbrake (Dual Y1-Y2 + X, R, Z1, Z2, CROWN)",
+  "machine_category": "pressbrake",
+  "world_up": "+Y",
+  "units": {
+    "length": "mm",
+    "angle": "deg"
+  },
+  "scene_graph_elements": {
+    "E01": ["E01_side_frame_L", "E01_side_frame_R"],
+    "E02": ["E02_base_frame_root", "E02_lower_bed"],
+    "E03": ["E03_top_drive_bridge"],
+    "E04": ["E04_vertical_rails_L", "E04_vertical_rails_R"],
+    "E05": ["E05_linear_scale_L", "E05_linear_scale_R"],
+    "E06": ["E06_L_servo_gearbox", "E06_R_servo_gearbox"],
+    "E07": ["E07_L_driver_pulley_24T", "E07_R_driver_pulley_24T", "E07_L_timing_belt", "E07_R_timing_belt"],
+    "E08": ["E08_L_ballscrew_48T", "E08_R_ballscrew_48T"],
+    "E09": ["E09_ram_left_carriage", "E09_upper_ram"],
+    "E10": ["E10_L_bellows", "E10_R_bellows"],
+    "E11": ["E11_scale_reader_L", "E11_scale_reader_R"],
+    "E12": ["E12_aopd_laser_guard"],
+    "E13": ["E13_punch_clamps"],
+    "E14": ["E14_upper_punch"],
+    "E15": ["E15_crowning_table"],
+    "E16": ["E16_lower_vdie"],
+    "E17": ["E17_bg_fixed_frame"],
+    "E18": ["E18_bg_x_carriage"],
+    "E19": ["E19_bg_r_beam"],
+    "E20": ["E20_bg_z1_finger"],
+    "E21": ["E21_bg_z2_finger"],
+    "E22": ["E22_sheet_metal", "WORKPIECE_STOCK"],
+    "E23": ["E23_front_support_arms"],
+    "E24": ["E24_top_hood"],
+    "E25": ["E25_side_guards"],
+    "E26": ["E26_hmi_pendant_pedal"]
+  },
+  "links": [
+    {
+      "id": "E02_base_frame_root",
+      "element_code": "E02",
+      "scene_group": "GRP_01_STATIC_FRAME",
+      "geometry": {
+        "type": "extruded_profile",
+        "profile_xy": [
+          [-220.0, -940.0],
+          [720.0, -940.0],
+          [720.0, -900.0],
+          [-220.0, -900.0]
+        ],
+        "extrude_depth": 300.0,
+        "color_hex": "#262B30"
+      },
+      "visibility_group": "SHELL_FRAME",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "E02_lower_bed",
+      "element_code": "E02",
+      "scene_group": "GRP_01_STATIC_FRAME",
+      "geometry": {
+        "type": "box",
+        "size": [110.0, 746.0, 2500.0],
+        "color_hex": "#262B30"
+      },
+      "visibility_group": "SHELL_FRAME",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "E01_side_frame_L",
+      "element_code": "E01",
+      "scene_group": "GRP_01_STATIC_FRAME",
+      "geometry": {
+        "type": "extruded_profile",
+        "profile_xy": [
+          [-160.0, -898.0],
+          [990.0, -898.0],
+          [990.0, 1550.0],
+          [-160.0, 1550.0],
+          [-160.0, 350.0],
+          [290.0, 350.0],
+          [330.0, 330.0],
+          [350.0, 290.0],
+          [350.0, -40.0],
+          [330.0, -80.0],
+          [290.0, -100.0],
+          [-160.0, -100.0]
+        ],
+        "extrude_depth": 65.0,
+        "color_hex": "#2C3238"
+      },
+      "visibility_group": "SHELL_FRAME",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "E01_side_frame_R",
+      "element_code": "E01",
+      "scene_group": "GRP_01_STATIC_FRAME",
+      "geometry": {
+        "type": "extruded_profile",
+        "profile_xy": [
+          [-160.0, -898.0],
+          [990.0, -898.0],
+          [990.0, 1550.0],
+          [-160.0, 1550.0],
+          [-160.0, 350.0],
+          [290.0, 350.0],
+          [330.0, 330.0],
+          [350.0, 290.0],
+          [350.0, -40.0],
+          [330.0, -80.0],
+          [290.0, -100.0],
+          [-160.0, -100.0]
+        ],
+        "extrude_depth": 65.0,
+        "color_hex": "#2C3238"
+      },
+      "visibility_group": "SHELL_FRAME",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "E03_top_drive_bridge",
+      "element_code": "E03",
+      "scene_group": "GRP_01_STATIC_FRAME",
+      "geometry": {
+        "type": "box",
+        "size": [480.0, 220.0, 2640.0],
+        "color_hex": "#DCE2E8"
+      },
+      "visibility_group": "SHELL_FRAME",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "E04_vertical_rails_L",
+      "element_code": "E04",
+      "scene_group": "GRP_01_STATIC_FRAME",
+      "geometry": {
+        "type": "box",
+        "size": [40.0, 1070.0, 45.0],
+        "color_hex": "#C2C9D1"
+      },
+      "visibility_group": "SHELL_FRAME",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "E04_vertical_rails_R",
+      "element_code": "E04",
+      "scene_group": "GRP_01_STATIC_FRAME",
+      "geometry": {
+        "type": "box",
+        "size": [40.0, 1070.0, 45.0],
+        "color_hex": "#C2C9D1"
+      },
+      "visibility_group": "SHELL_FRAME",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "E05_linear_scale_L",
+      "element_code": "E05",
+      "scene_group": "GRP_01_STATIC_FRAME",
+      "geometry": {
+        "type": "box",
+        "size": [26.0, 1050.0, 30.0],
+        "color_hex": "#CBD2D9"
+      },
+      "visibility_group": "SENSOR",
+      "default_visibility": "SOLID",
+      "feature_flag": "LINEAR_SCALE_ENABLED"
+    },
+    {
+      "id": "E05_linear_scale_R",
+      "element_code": "E05",
+      "scene_group": "GRP_01_STATIC_FRAME",
+      "geometry": {
+        "type": "box",
+        "size": [26.0, 1050.0, 30.0],
+        "color_hex": "#CBD2D9"
+      },
+      "visibility_group": "SENSOR",
+      "default_visibility": "SOLID",
+      "feature_flag": "LINEAR_SCALE_ENABLED"
+    },
+    {
+      "id": "E23_front_support_arms",
+      "element_code": "E23",
+      "scene_group": "GRP_01_STATIC_FRAME",
+      "geometry": {
+        "type": "box",
+        "size": [360.0, 40.0, 1800.0],
+        "color_hex": "#CBD5E1"
+      },
+      "visibility_group": "TOOLING",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "E24_top_hood",
+      "element_code": "E24",
+      "scene_group": "GRP_01_STATIC_FRAME",
+      "geometry": {
+        "type": "extruded_profile",
+        "profile_xy": [
+          [-160.0, 1545.0],
+          [-146.0, 1545.0],
+          [-146.0, 2046.0],
+          [366.0, 2046.0],
+          [366.0, 1545.0],
+          [380.0, 1545.0],
+          [380.0, 2060.0],
+          [-160.0, 2060.0]
+        ],
+        "extrude_depth": 2640.0,
+        "color_hex": "#EFF3F6"
+      },
+      "visibility_group": "SHELL_HOOD",
+      "default_visibility": "XRAY_GHOST",
+      "xray_alpha": 0.18
+    },
+    {
+      "id": "E25_side_guards",
+      "element_code": "E25",
+      "scene_group": "GRP_01_STATIC_FRAME",
+      "geometry": {
+        "type": "box",
+        "size": [20.0, 1790.0, 2500.0],
+        "color_hex": "#F0B429"
+      },
+      "visibility_group": "SHELL_HOOD",
+      "default_visibility": "XRAY_GHOST",
+      "xray_alpha": 0.15
+    },
+    {
+      "id": "E26_hmi_pendant_pedal",
+      "element_code": "E26",
+      "scene_group": "GRP_01_STATIC_FRAME",
+      "geometry": {
+        "type": "box",
+        "size": [80.0, 280.0, 380.0],
+        "color_hex": "#2F6F7E"
+      },
+      "visibility_group": "SHELL_FRAME",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "E06_L_servo_gearbox",
+      "element_code": "E06",
+      "scene_group": "GRP_02A_DRIVETRAIN_LEFT_Y1",
+      "geometry": {
+        "type": "box",
+        "size": [130.0, 360.0, 130.0],
+        "color_hex": "#1E2226"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "E06_R_servo_gearbox",
+      "element_code": "E06",
+      "scene_group": "GRP_02B_DRIVETRAIN_RIGHT_Y2",
+      "geometry": {
+        "type": "box",
+        "size": [130.0, 360.0, 130.0],
+        "color_hex": "#1E2226"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "E07_L_driver_pulley_24T",
+      "element_code": "E07",
+      "scene_group": "GRP_02A_DRIVETRAIN_LEFT_Y1",
+      "geometry": {
+        "type": "cylinder",
+        "radius": 30.5,
+        "length": 55.0,
+        "sections": 48,
+        "color_hex": "#3A424A"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "E07_R_driver_pulley_24T",
+      "element_code": "E07",
+      "scene_group": "GRP_02B_DRIVETRAIN_RIGHT_Y2",
+      "geometry": {
+        "type": "cylinder",
+        "radius": 30.5,
+        "length": 55.0,
+        "sections": 48,
+        "color_hex": "#3A424A"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "E07_L_timing_belt",
+      "element_code": "E07",
+      "scene_group": "GRP_02A_DRIVETRAIN_LEFT_Y1",
+      "geometry": {
+        "type": "box",
+        "size": [136.0, 48.0, 120.0],
+        "color_hex": "#1A1D20"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "E07_R_timing_belt",
+      "element_code": "E07",
+      "scene_group": "GRP_02B_DRIVETRAIN_RIGHT_Y2",
+      "geometry": {
+        "type": "box",
+        "size": [136.0, 48.0, 120.0],
+        "color_hex": "#1A1D20"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "E08_L_ballscrew_48T",
+      "element_code": "E08",
+      "scene_group": "GRP_02A_DRIVETRAIN_LEFT_Y1",
+      "geometry": {
+        "type": "revolved_profile",
+        "profile_rz": [
+          [0.0, -335.0],
+          [25.0, -335.0],
+          [25.0, 372.0],
+          [61.1, 372.0],
+          [61.1, 428.0],
+          [0.0, 428.0]
+        ],
+        "sections": 48,
+        "color_hex": "#D8DFE6"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "E08_R_ballscrew_48T",
+      "element_code": "E08",
+      "scene_group": "GRP_02B_DRIVETRAIN_RIGHT_Y2",
+      "geometry": {
+        "type": "revolved_profile",
+        "profile_rz": [
+          [0.0, -335.0],
+          [25.0, -335.0],
+          [25.0, 372.0],
+          [61.1, 372.0],
+          [61.1, 428.0],
+          [0.0, 428.0]
+        ],
+        "sections": 48,
+        "color_hex": "#D8DFE6"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "E09_ram_left_carriage",
+      "element_code": "E09",
+      "scene_group": "GRP_03_MOVING_RAM",
+      "geometry": {
+        "type": "extruded_profile",
+        "profile_xy": [
+          [-45.0, 242.0],
+          [48.0, 242.0],
+          [48.0, 842.0],
+          [-45.0, 842.0]
+        ],
+        "extrude_depth": 36.0,
+        "color_hex": "#DCE4EA"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "E09_upper_ram",
+      "element_code": "E09",
+      "scene_group": "GRP_03_MOVING_RAM",
+      "geometry": {
+        "type": "box",
+        "size": [90.0, 600.0, 2456.0],
+        "color_hex": "#E6ECF0"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "E10_L_bellows",
+      "element_code": "E10",
+      "scene_group": "GRP_03_MOVING_RAM",
+      "geometry": {
+        "type": "extruded_profile",
+        "profile_xy": [
+          [-42.0, -395.0],
+          [42.0, -395.0],
+          [42.0, 0.0],
+          [-42.0, 0.0]
+        ],
+        "extrude_depth": 84.0,
+        "color_hex": "#1A1D20"
+      },
+      "visibility_group": "SAFETY_GUARD",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "E10_R_bellows",
+      "element_code": "E10",
+      "scene_group": "GRP_03_MOVING_RAM",
+      "geometry": {
+        "type": "extruded_profile",
+        "profile_xy": [
+          [-42.0, -395.0],
+          [42.0, -395.0],
+          [42.0, 0.0],
+          [-42.0, 0.0]
+        ],
+        "extrude_depth": 84.0,
+        "color_hex": "#1A1D20"
+      },
+      "visibility_group": "SAFETY_GUARD",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "E11_scale_reader_L",
+      "element_code": "E11",
+      "scene_group": "GRP_03_MOVING_RAM",
+      "geometry": {
+        "type": "box",
+        "size": [36.0, 70.0, 42.0],
+        "color_hex": "#1D4ED8"
+      },
+      "visibility_group": "SENSOR",
+      "default_visibility": "SOLID",
+      "feature_flag": "LINEAR_SCALE_ENABLED"
+    },
+    {
+      "id": "E11_scale_reader_R",
+      "element_code": "E11",
+      "scene_group": "GRP_03_MOVING_RAM",
+      "geometry": {
+        "type": "box",
+        "size": [36.0, 70.0, 42.0],
+        "color_hex": "#1D4ED8"
+      },
+      "visibility_group": "SENSOR",
+      "default_visibility": "SOLID",
+      "feature_flag": "LINEAR_SCALE_ENABLED"
+    },
+    {
+      "id": "E12_aopd_laser_guard",
+      "element_code": "E12",
+      "scene_group": "GRP_03_MOVING_RAM",
+      "geometry": {
+        "type": "box",
+        "size": [20.0, 2.0, 2480.0],
+        "color_hex": "#F0B429"
+      },
+      "visibility_group": "SAFETY_GUARD",
+      "default_visibility": "XRAY_GHOST",
+      "xray_alpha": 0.30,
+      "feature_flag": "AOPD_ENABLED"
+    },
+    {
+      "id": "E13_punch_clamps",
+      "element_code": "E13",
+      "scene_group": "GRP_03_MOVING_RAM",
+      "geometry": {
+        "type": "box",
+        "size": [75.0, 118.0, 2450.0],
+        "color_hex": "#22262A"
+      },
+      "visibility_group": "TOOLING",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "E14_upper_punch",
+      "element_code": "E14",
+      "scene_group": "GRP_03_MOVING_RAM",
+      "geometry": {
+        "type": "extruded_profile",
+        "profile_xy": [
+          [0.0, 0.0],
+          [0.383, 0.076],
+          [0.731, 0.318],
+          [26.55, 28.0],
+          [26.55, 72.0],
+          [13.0, 88.0],
+          [13.0, 120.0],
+          [-13.0, 120.0],
+          [-13.0, 88.0],
+          [-26.55, 72.0],
+          [-26.55, 28.0],
+          [-0.731, 0.318],
+          [-0.383, 0.076]
+        ],
+        "extrude_depth": 2400.0,
+        "color_hex": "#8E9CA8"
+      },
+      "visibility_group": "TOOLING",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "E15_crowning_table",
+      "element_code": "E15",
+      "scene_group": "GRP_04_LOWER_CROWNING_AND_DIE",
+      "geometry": {
+        "type": "box",
+        "size": [90.0, 88.0, 2500.0],
+        "color_hex": "#2B3036"
+      },
+      "visibility_group": "TOOLING",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "E16_lower_vdie",
+      "element_code": "E16",
+      "scene_group": "GRP_04_LOWER_CROWNING_AND_DIE",
+      "geometry": {
+        "type": "extruded_profile",
+        "profile_xy": [
+          [-30.0, -60.0],
+          [30.0, -60.0],
+          [30.0, 0.0],
+          [12.0, 0.0],
+          [0.0, -12.87],
+          [-12.0, 0.0],
+          [-30.0, 0.0]
+        ],
+        "extrude_depth": 2500.0,
+        "color_hex": "#7D8B99"
+      },
+      "visibility_group": "TOOLING",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "E17_bg_fixed_frame",
+      "element_code": "E17",
+      "scene_group": "GRP_05_BACKGAUGE_4AXIS_CHAIN",
+      "geometry": {
+        "type": "box",
+        "size": [680.0, 140.0, 2200.0],
+        "color_hex": "#374151"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "E18_bg_x_carriage",
+      "element_code": "E18",
+      "scene_group": "GRP_05_BACKGAUGE_4AXIS_CHAIN",
+      "geometry": {
+        "type": "box",
+        "size": [100.0, 80.0, 2100.0],
+        "color_hex": "#3D454D"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "E19_bg_r_beam",
+      "element_code": "E19",
+      "scene_group": "GRP_05_BACKGAUGE_4AXIS_CHAIN",
+      "geometry": {
+        "type": "box",
+        "size": [80.0, 80.0, 2360.0],
+        "color_hex": "#C8D0D8"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "E20_bg_z1_finger",
+      "element_code": "E20",
+      "scene_group": "GRP_05_BACKGAUGE_4AXIS_CHAIN",
+      "geometry": {
+        "type": "extruded_profile",
+        "profile_xy": [
+          [0.5, -22.0],
+          [119.0, -22.0],
+          [119.0, 28.0],
+          [45.0, 28.0],
+          [25.0, 34.0],
+          [25.0, 20.0],
+          [0.5, 20.0]
+        ],
+        "extrude_depth": 36.0,
+        "color_hex": "#D9A441"
+      },
+      "visibility_group": "TOOLING",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "E21_bg_z2_finger",
+      "element_code": "E21",
+      "scene_group": "GRP_05_BACKGAUGE_4AXIS_CHAIN",
+      "geometry": {
+        "type": "extruded_profile",
+        "profile_xy": [
+          [0.5, -22.0],
+          [119.0, -22.0],
+          [119.0, 28.0],
+          [45.0, 28.0],
+          [25.0, 34.0],
+          [25.0, 20.0],
+          [0.5, 20.0]
+        ],
+        "extrude_depth": 36.0,
+        "color_hex": "#D9A441"
+      },
+      "visibility_group": "TOOLING",
+      "default_visibility": "SOLID"
+    }
+  ],
+  "joints": [
+    {
+      "id": "J_E02_BED",
+      "type": "fixed",
+      "parent": "E02_base_frame_root",
+      "child": "E02_lower_bed",
+      "origin_xyz": [0.0, -525.0, 1250.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_E01_FRAME_L",
+      "type": "fixed",
+      "parent": "E02_base_frame_root",
+      "child": "E01_side_frame_L",
+      "origin_xyz": [0.0, 0.0, -107.5],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_E01_FRAME_R",
+      "type": "fixed",
+      "parent": "E02_base_frame_root",
+      "child": "E01_side_frame_R",
+      "origin_xyz": [0.0, 0.0, 2607.5],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_E03_BRIDGE",
+      "type": "fixed",
+      "parent": "E02_base_frame_root",
+      "child": "E03_top_drive_bridge",
+      "origin_xyz": [120.0, 1430.0, 1250.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_E04_RAIL_L",
+      "type": "fixed",
+      "parent": "E02_base_frame_root",
+      "child": "E04_vertical_rails_L",
+      "origin_xyz": [72.0, 775.0, -30.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_E04_RAIL_R",
+      "type": "fixed",
+      "parent": "E02_base_frame_root",
+      "child": "E04_vertical_rails_R",
+      "origin_xyz": [72.0, 775.0, 2530.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_E05_SCALE_L",
+      "type": "fixed",
+      "parent": "E02_base_frame_root",
+      "child": "E05_linear_scale_L",
+      "origin_xyz": [110.0, 775.0, 225.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_E05_SCALE_R",
+      "type": "fixed",
+      "parent": "E02_base_frame_root",
+      "child": "E05_linear_scale_R",
+      "origin_xyz": [110.0, 775.0, 2275.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_E23_FRONT_SUPPORT",
+      "type": "fixed",
+      "parent": "E02_base_frame_root",
+      "child": "E23_front_support_arms",
+      "origin_xyz": [-260.0, -35.0, 1250.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_E24_TOP_HOOD",
+      "type": "fixed",
+      "parent": "E02_base_frame_root",
+      "child": "E24_top_hood",
+      "origin_xyz": [0.0, 0.0, 1250.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_E25_SIDE_GUARDS",
+      "type": "fixed",
+      "parent": "E02_base_frame_root",
+      "child": "E25_side_guards",
+      "origin_xyz": [1050.0, 5.0, 1250.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_E26_HMI_PENDANT",
+      "type": "fixed",
+      "parent": "E02_base_frame_root",
+      "child": "E26_hmi_pendant_pedal",
+      "origin_xyz": [-320.0, 220.0, 2780.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_E06_L_SERVO",
+      "type": "fixed",
+      "parent": "E03_top_drive_bridge",
+      "child": "E06_L_servo_gearbox",
+      "origin_xyz": [120.0, 295.0, -1075.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_E06_R_SERVO",
+      "type": "fixed",
+      "parent": "E03_top_drive_bridge",
+      "child": "E06_R_servo_gearbox",
+      "origin_xyz": [120.0, 295.0, 1075.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_E07_L_DRIVER",
+      "type": "revolute",
+      "parent": "E03_top_drive_bridge",
+      "child": "E07_L_driver_pulley_24T",
+      "origin_xyz": [120.0, 510.0, -1075.0],
+      "origin_rpy": [-90.0, 0.0, 0.0],
+      "axis": [0.0, 0.0, 1.0],
+      "continuous": true,
+      "drivetrain_ratio": {
+        "master_axis": "Y1",
+        "gearbox_num": 5.0,
+        "gearbox_denom": 1.0,
+        "pulley_teeth_motor": 24.0,
+        "pulley_teeth_screw": 48.0,
+        "screw_lead_mm": 16.0,
+        "stage": "driver_pulley",
+        "invert_dir": false
+      }
+    },
+    {
+      "id": "J_E07_R_DRIVER",
+      "type": "revolute",
+      "parent": "E03_top_drive_bridge",
+      "child": "E07_R_driver_pulley_24T",
+      "origin_xyz": [120.0, 510.0, 1075.0],
+      "origin_rpy": [-90.0, 0.0, 0.0],
+      "axis": [0.0, 0.0, 1.0],
+      "continuous": true,
+      "drivetrain_ratio": {
+        "master_axis": "Y2",
+        "gearbox_num": 5.0,
+        "gearbox_denom": 1.0,
+        "pulley_teeth_motor": 24.0,
+        "pulley_teeth_screw": 48.0,
+        "screw_lead_mm": 16.0,
+        "stage": "driver_pulley",
+        "invert_dir": false
+      }
+    },
+    {
+      "id": "J_E07_L_BELT",
+      "type": "fixed",
+      "parent": "E03_top_drive_bridge",
+      "child": "E07_L_timing_belt",
+      "origin_xyz": [15.0, 510.0, -1075.0],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "drivetrain_ratio": {
+        "master_axis": "Y1",
+        "gearbox_num": 5.0,
+        "gearbox_denom": 1.0,
+        "pulley_teeth_motor": 24.0,
+        "pulley_teeth_screw": 48.0,
+        "screw_lead_mm": 16.0,
+        "pulley_pitch_radius_mm": 61.1,
+        "stage": "belt_uv",
+        "invert_dir": false
+      }
+    },
+    {
+      "id": "J_E07_R_BELT",
+      "type": "fixed",
+      "parent": "E03_top_drive_bridge",
+      "child": "E07_R_timing_belt",
+      "origin_xyz": [15.0, 510.0, 1075.0],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "drivetrain_ratio": {
+        "master_axis": "Y2",
+        "gearbox_num": 5.0,
+        "gearbox_denom": 1.0,
+        "pulley_teeth_motor": 24.0,
+        "pulley_teeth_screw": 48.0,
+        "screw_lead_mm": 16.0,
+        "pulley_pitch_radius_mm": 61.1,
+        "stage": "belt_uv",
+        "invert_dir": false
+      }
+    },
+    {
+      "id": "J_E08_L_SCREW",
+      "type": "revolute",
+      "parent": "E03_top_drive_bridge",
+      "child": "E08_L_ballscrew_48T",
+      "origin_xyz": [-120.0, 110.0, -1075.0],
+      "origin_rpy": [-90.0, 0.0, 0.0],
+      "axis": [0.0, 0.0, 1.0],
+      "continuous": true,
+      "drivetrain_ratio": {
+        "master_axis": "Y1",
+        "gearbox_num": 5.0,
+        "gearbox_denom": 1.0,
+        "pulley_teeth_motor": 24.0,
+        "pulley_teeth_screw": 48.0,
+        "screw_lead_mm": 16.0,
+        "stage": "screw",
+        "invert_dir": false
+      }
+    },
+    {
+      "id": "J_E08_R_SCREW",
+      "type": "revolute",
+      "parent": "E03_top_drive_bridge",
+      "child": "E08_R_ballscrew_48T",
+      "origin_xyz": [-120.0, 110.0, 1075.0],
+      "origin_rpy": [-90.0, 0.0, 0.0],
+      "axis": [0.0, 0.0, 1.0],
+      "continuous": true,
+      "drivetrain_ratio": {
+        "master_axis": "Y2",
+        "gearbox_num": 5.0,
+        "gearbox_denom": 1.0,
+        "pulley_teeth_motor": 24.0,
+        "pulley_teeth_screw": 48.0,
+        "screw_lead_mm": 16.0,
+        "stage": "screw",
+        "invert_dir": false
+      }
+    },
+    {
+      "id": "J_RAM_Y1Y2",
+      "type": "dual_gantry_coupled",
+      "parent": "E02_base_frame_root",
+      "child": "E09_ram_left_carriage",
+      "origin_xyz": [0.0, 0.0, 0.0],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "limits": [-50.0, 360.0],
+      "home": 83.0,
+      "dual_gantry": {
+        "primary_axis": "Y1",
+        "secondary_axis": "Y2",
+        "span_mm": 2150.0,
+        "pivot_offset_xyz": [0.0, 0.0, 1250.0],
+        "translate_axis": [0.0, 1.0, 0.0],
+        "tilt_axis": [1.0, 0.0, 0.0],
+        "tilt_sign": -1,
+        "skew_warning_mm": 0.30,
+        "skew_trip_mm": 1.00,
+        "max_tilt_mm": 1.50,
+        "reference_mm": 350.0,
+        "pinch_y_mm": 150.0
+      }
+    },
+    {
+      "id": "J_E09_RAM_BODY",
+      "type": "fixed",
+      "parent": "E09_ram_left_carriage",
+      "child": "E09_upper_ram",
+      "origin_xyz": [0.0, 542.0, 1250.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_E10_L_BELLOWS",
+      "type": "linear_stretch",
+      "parent": "E03_top_drive_bridge",
+      "child": "E10_L_bellows",
+      "origin_xyz": [-120.0, -110.0, -1075.0],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "linear_stretch": {
+        "anchor_parent_link": "E03_top_drive_bridge",
+        "anchor_parent_xyz": [-120.0, -110.0, -1075.0],
+        "anchor_target_link": "E09_upper_ram",
+        "anchor_target_xyz": [0.0, 300.0, -1075.0],
+        "stretch_axis": [0.0, 1.0, 0.0],
+        "rest_length_mm": 395.0,
+        "min_length_mm": 80.0,
+        "max_length_mm": 560.0
+      }
+    },
+    {
+      "id": "J_E10_R_BELLOWS",
+      "type": "linear_stretch",
+      "parent": "E03_top_drive_bridge",
+      "child": "E10_R_bellows",
+      "origin_xyz": [-120.0, -110.0, 1075.0],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "linear_stretch": {
+        "anchor_parent_link": "E03_top_drive_bridge",
+        "anchor_parent_xyz": [-120.0, -110.0, 1075.0],
+        "anchor_target_link": "E09_upper_ram",
+        "anchor_target_xyz": [0.0, 300.0, 1075.0],
+        "stretch_axis": [0.0, 1.0, 0.0],
+        "rest_length_mm": 395.0,
+        "min_length_mm": 80.0,
+        "max_length_mm": 560.0
+      }
+    },
+    {
+      "id": "J_E11_READER_L",
+      "type": "fixed",
+      "parent": "E09_upper_ram",
+      "child": "E11_scale_reader_L",
+      "origin_xyz": [70.0, 0.0, -1025.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_E11_READER_R",
+      "type": "fixed",
+      "parent": "E09_upper_ram",
+      "child": "E11_scale_reader_R",
+      "origin_xyz": [70.0, 0.0, 1025.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_E12_AOPD",
+      "type": "fixed",
+      "parent": "E09_upper_ram",
+      "child": "E12_aopd_laser_guard",
+      "origin_xyz": [0.0, -544.5, 0.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_E13_CLAMPS",
+      "type": "fixed",
+      "parent": "E09_upper_ram",
+      "child": "E13_punch_clamps",
+      "origin_xyz": [0.0, -362.0, 0.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_E14_PUNCH",
+      "type": "fixed",
+      "parent": "E13_punch_clamps",
+      "child": "E14_upper_punch",
+      "origin_xyz": [0.0, -180.0, 0.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_CROWN",
+      "type": "prismatic",
+      "parent": "E02_base_frame_root",
+      "child": "E15_crowning_table",
+      "origin_xyz": [0.0, -105.0, 1250.0],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "axis": [0.0, 1.0, 0.0],
+      "limits": [0.0, 5.0],
+      "home": 0.0
+    },
+    {
+      "id": "J_E16_VDIE",
+      "type": "fixed",
+      "parent": "E15_crowning_table",
+      "child": "E16_lower_vdie",
+      "origin_xyz": [0.0, 105.0, 0.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_E17_BG_FRAME",
+      "type": "fixed",
+      "parent": "E02_base_frame_root",
+      "child": "E17_bg_fixed_frame",
+      "origin_xyz": [420.0, -320.0, 1250.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_BG_X",
+      "type": "prismatic",
+      "parent": "E17_bg_fixed_frame",
+      "child": "E18_bg_x_carriage",
+      "origin_xyz": [-260.0, 120.0, 0.0],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "axis": [1.0, 0.0, 0.0],
+      "limits": [10.0, 650.0],
+      "home": 100.0
+    },
+    {
+      "id": "J_BG_R",
+      "type": "prismatic",
+      "parent": "E18_bg_x_carriage",
+      "child": "E19_bg_r_beam",
+      "origin_xyz": [0.0, 135.0, 0.0],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "axis": [0.0, 1.0, 0.0],
+      "limits": [0.0, 200.0],
+      "home": 20.0
+    },
+    {
+      "id": "J_BG_Z1",
+      "type": "prismatic",
+      "parent": "E19_bg_r_beam",
+      "child": "E20_bg_z1_finger",
+      "origin_xyz": [-160.0, 65.0, -1250.0],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "axis": [0.0, 0.0, 1.0],
+      "limits": [50.0, 1200.0],
+      "home": 550.0
+    },
+    {
+      "id": "J_BG_Z2",
+      "type": "prismatic",
+      "parent": "E19_bg_r_beam",
+      "child": "E21_bg_z2_finger",
+      "origin_xyz": [-160.0, 65.0, -1250.0],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "axis": [0.0, 0.0, 1.0],
+      "limits": [1300.0, 2450.0],
+      "home": 1950.0
+    }
+  ],
+  "axis_mapping": {
+    "Y1": "J_RAM_Y1Y2",
+    "Y2": "J_RAM_Y1Y2",
+    "X": "J_BG_X",
+    "R": "J_BG_R",
+    "Z1": "J_BG_Z1",
+    "Z2": "J_BG_Z2",
+    "CROWN": "J_CROWN"
+  },
+  "mounts": {
+    "workpiece": {
+      "parent_link": "E02_base_frame_root",
+      "origin_xyz": [0.0, 0.0, 1250.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    "active_tool": {
+      "parent_link": "E14_upper_punch",
+      "origin_xyz": [0.0, 0.0, 0.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    }
+  },
+  "virtual_sensors": [
+    {
+      "id": "AOPD_LASER_GUARD",
+      "type": "aopd_laser_curtain",
+      "sensor_link": "E12_aopd_laser_guard",
+      "target_group": "WORKPIECE",
+      "plc_input": "DI_AOPD_OSSD",
+      "overtravel_limit_mm": 0.0
+    }
+  ],
+  "collision_rules": {
+    "default": "CRITICAL",
+    "ignore_adjacent": true,
+    "advisory_threshold_mm": 5.0,
+    "watchlist": [
+      ["E14_upper_punch", "E20_bg_z1_finger"],
+      ["E14_upper_punch", "E21_bg_z2_finger"],
+      ["E20_bg_z1_finger", "E16_lower_vdie"],
+      ["E21_bg_z2_finger", "E16_lower_vdie"]
+    ],
+    "pairs": [
+      {
+        "a": "E14_upper_punch",
+        "b": "WORKPIECE_STOCK",
+        "policy": "PROCESS_WHEN_BENDING",
+        "tolerance_mm": 0.05
+      },
+      {
+        "a": "E14_upper_punch",
+        "b": "E22_sheet_metal",
+        "policy": "PROCESS_WHEN_BENDING",
+        "tolerance_mm": 0.05
+      },
+      {
+        "a": "E16_lower_vdie",
+        "b": "WORKPIECE_STOCK",
+        "policy": "IGNORE"
+      },
+      {
+        "a": "E16_lower_vdie",
+        "b": "E22_sheet_metal",
+        "policy": "IGNORE"
+      },
+      {
+        "a": "E12_aopd_laser_guard",
+        "b": "*",
+        "policy": "GUARD_TRIP_WHEN_AOPD_ACTIVE"
+      },
+      {
+        "a": "E23_front_support_arms",
+        "b": "WORKPIECE_STOCK",
+        "policy": "ADVISORY"
+      },
+      {
+        "a": "E23_front_support_arms",
+        "b": "E22_sheet_metal",
+        "policy": "ADVISORY"
+      },
+      {
+        "a": "E20_bg_z1_finger",
+        "b": "WORKPIECE_STOCK",
+        "policy": "ADVISORY"
+      },
+      {
+        "a": "E21_bg_z2_finger",
+        "b": "WORKPIECE_STOCK",
+        "policy": "ADVISORY"
+      },
+      {
+        "a": "E20_bg_z1_finger",
+        "b": "E22_sheet_metal",
+        "policy": "ADVISORY"
+      },
+      {
+        "a": "E21_bg_z2_finger",
+        "b": "E22_sheet_metal",
+        "policy": "ADVISORY"
+      },
+      {
+        "a": "E14_upper_punch",
+        "b": "E20_bg_z1_finger",
+        "policy": "CRITICAL"
+      },
+      {
+        "a": "E14_upper_punch",
+        "b": "E21_bg_z2_finger",
+        "policy": "CRITICAL"
+      },
+      {
+        "a": "E20_bg_z1_finger",
+        "b": "E21_bg_z2_finger",
+        "policy": "CRITICAL"
+      }
+    ]
+  },
+  "runtime_options": {
+    "y_feedback_mode": "WithLinearScale",
+    "aopd_laser_guard_installed": true,
+    "default_camera_preset": "ISO_FRONT_RIGHT"
+  }
+}

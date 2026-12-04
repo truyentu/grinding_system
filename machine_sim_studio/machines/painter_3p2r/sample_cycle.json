@@ -1,0 +1,138 @@
+{
+  "cycle_name": "600x400mm Panel 4-Pass Zig-Zag Raster Coating (200mm Standoff)",
+  "workpiece": {
+    "width_mm": 600.0,
+    "height_mm": 400.0,
+    "thickness_mm": 18.0,
+    "rows": 21,
+    "cols": 31
+  },
+  "waypoints": [
+    {
+      "label": "1. Approach Pass 1 Start & Anti-Spit Pre-Air",
+      "axes": { "X": 910.0, "Y": 450.0, "Z": 183.0, "R": 0.0, "T": 0.0, "P1": 0.0 },
+      "spindle_on": false,
+      "is_rapid": false,
+      "arm_probe": false,
+      "steps": 8,
+      "dt_s": 0.05,
+      "process_io": {
+        "DO_Atomizing_Air": true,
+        "DO_Fluid_Needle": false,
+        "DI_BoothFan_OK": true
+      }
+    },
+    {
+      "label": "2. Raster Pass 1 (+X, Y=450)",
+      "axes": { "X": 1590.0, "Y": 450.0, "Z": 183.0, "R": 0.0, "T": 0.0, "P1": 0.0 },
+      "spindle_on": true,
+      "is_rapid": false,
+      "arm_probe": false,
+      "steps": 18,
+      "dt_s": 0.075,
+      "process_io": {
+        "DO_Atomizing_Air": true,
+        "DO_Fluid_Needle": true,
+        "DI_BoothFan_OK": true
+      }
+    },
+    {
+      "label": "3. Index to Pass 2 (Y=550, Air On)",
+      "axes": { "X": 1590.0, "Y": 550.0, "Z": 183.0, "R": 0.0, "T": 0.0, "P1": 0.0 },
+      "spindle_on": false,
+      "is_rapid": false,
+      "arm_probe": false,
+      "steps": 4,
+      "dt_s": 0.05,
+      "process_io": {
+        "DO_Atomizing_Air": true,
+        "DO_Fluid_Needle": false,
+        "DI_BoothFan_OK": true
+      }
+    },
+    {
+      "label": "4. Raster Pass 2 (-X, Y=550)",
+      "axes": { "X": 910.0, "Y": 550.0, "Z": 183.0, "R": 0.0, "T": 0.0, "P1": 0.0 },
+      "spindle_on": true,
+      "is_rapid": false,
+      "arm_probe": false,
+      "steps": 18,
+      "dt_s": 0.075,
+      "process_io": {
+        "DO_Atomizing_Air": true,
+        "DO_Fluid_Needle": true,
+        "DI_BoothFan_OK": true
+      }
+    },
+    {
+      "label": "5. Index to Pass 3 (Y=650, Air On)",
+      "axes": { "X": 910.0, "Y": 650.0, "Z": 183.0, "R": 0.0, "T": 0.0, "P1": 0.0 },
+      "spindle_on": false,
+      "is_rapid": false,
+      "arm_probe": false,
+      "steps": 4,
+      "dt_s": 0.05,
+      "process_io": {
+        "DO_Atomizing_Air": true,
+        "DO_Fluid_Needle": false,
+        "DI_BoothFan_OK": true
+      }
+    },
+    {
+      "label": "6. Raster Pass 3 (+X, Y=650)",
+      "axes": { "X": 1590.0, "Y": 650.0, "Z": 183.0, "R": 0.0, "T": 0.0, "P1": 0.0 },
+      "spindle_on": true,
+      "is_rapid": false,
+      "arm_probe": false,
+      "steps": 18,
+      "dt_s": 0.075,
+      "process_io": {
+        "DO_Atomizing_Air": true,
+        "DO_Fluid_Needle": true,
+        "DI_BoothFan_OK": true
+      }
+    },
+    {
+      "label": "7. Index to Pass 4 (Y=750, Air On)",
+      "axes": { "X": 1590.0, "Y": 750.0, "Z": 183.0, "R": 0.0, "T": 0.0, "P1": 0.0 },
+      "spindle_on": false,
+      "is_rapid": false,
+      "arm_probe": false,
+      "steps": 4,
+      "dt_s": 0.05,
+      "process_io": {
+        "DO_Atomizing_Air": true,
+        "DO_Fluid_Needle": false,
+        "DI_BoothFan_OK": true
+      }
+    },
+    {
+      "label": "8. Raster Pass 4 (-X, Y=750)",
+      "axes": { "X": 910.0, "Y": 750.0, "Z": 183.0, "R": 0.0, "T": 0.0, "P1": 0.0 },
+      "spindle_on": true,
+      "is_rapid": false,
+      "arm_probe": false,
+      "steps": 18,
+      "dt_s": 0.075,
+      "process_io": {
+        "DO_Atomizing_Air": true,
+        "DO_Fluid_Needle": true,
+        "DI_BoothFan_OK": true
+      }
+    },
+    {
+      "label": "9. Post-Air Purge & Retract Home",
+      "axes": { "X": 1250.0, "Y": 600.0, "Z": 280.0, "R": 0.0, "T": 0.0, "P1": 0.0 },
+      "spindle_on": false,
+      "is_rapid": true,
+      "arm_probe": false,
+      "steps": 8,
+      "dt_s": 0.05,
+      "process_io": {
+        "DO_Atomizing_Air": false,
+        "DO_Fluid_Needle": false,
+        "DI_BoothFan_OK": true
+      }
+    }
+  ]
+}

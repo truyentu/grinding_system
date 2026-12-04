@@ -1,0 +1,263 @@
+{
+  "schema_version": "1.1",
+  "machine_id": "painter_3p2r",
+  "display_name": "5-DOF 3P2R Overhead Spray Painting Truss (X/Y/Z/R/T + P1 Turntable)",
+  "machine_category": "painter_3p2r",
+  "world_up": "+Z",
+  "units": {
+    "length": "mm",
+    "angle": "deg"
+  },
+  "links": [
+    {
+      "id": "booth_frame",
+      "geometry": {
+        "type": "extruded_profile",
+        "profile_xy": [
+          [-180.0, -180.0],
+          [2680.0, -180.0],
+          [2680.0, 1380.0],
+          [-180.0, 1380.0]
+        ],
+        "extrude_depth": 50.0,
+        "color_hex": "#1e293b"
+      },
+      "visibility_group": "SHELL_FRAME",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "booth_glass_hood",
+      "geometry": {
+        "type": "extruded_profile",
+        "profile_xy": [
+          [-1420.0, 30.0],
+          [-1395.0, 30.0],
+          [-1395.0, 2245.0],
+          [1395.0, 2245.0],
+          [1395.0, 30.0],
+          [1420.0, 30.0],
+          [1420.0, 2270.0],
+          [-1420.0, 2270.0]
+        ],
+        "extrude_depth": 1520.0,
+        "color_hex": "#94a3b8"
+      },
+      "visibility_group": "SHELL_HOOD",
+      "default_visibility": "XRAY_GHOST",
+      "xray_alpha": 0.18
+    },
+    {
+      "id": "x_truss_beam",
+      "geometry": {
+        "type": "box",
+        "size": [110.0, 1300.0, 90.0],
+        "color_hex": "#475569"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "y_trolley",
+      "geometry": {
+        "type": "box",
+        "size": [150.0, 150.0, 75.0],
+        "color_hex": "#64748b"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "z_mast",
+      "geometry": {
+        "type": "revolved_profile",
+        "profile_rz": [
+          [8.0, 35.0],
+          [30.0, 35.0],
+          [30.0, 360.0],
+          [8.0, 360.0]
+        ],
+        "sections": 32,
+        "color_hex": "#0f172a"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "wrist_r_hub",
+      "geometry": {
+        "type": "cylinder",
+        "radius": 34.0,
+        "length": 50.0,
+        "sections": 32,
+        "color_hex": "#0ea5e9"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "spray_gun",
+      "geometry": {
+        "type": "revolved_profile",
+        "profile_rz": [
+          [2.0, -180.0],
+          [5.0, -180.0],
+          [11.0, -155.0],
+          [16.0, -120.0],
+          [16.0, -25.0],
+          [18.0, 0.0],
+          [2.0, 0.0]
+        ],
+        "sections": 32,
+        "color_hex": "#38bdf8"
+      },
+      "visibility_group": "TOOLING",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "turntable_pedestal",
+      "geometry": {
+        "type": "cylinder",
+        "radius": 120.0,
+        "length": 530.0,
+        "sections": 40,
+        "color_hex": "#334155"
+      },
+      "visibility_group": "SHELL_FRAME",
+      "default_visibility": "SOLID"
+    },
+    {
+      "id": "paint_turntable",
+      "geometry": {
+        "type": "cylinder",
+        "radius": 360.0,
+        "length": 30.0,
+        "sections": 48,
+        "color_hex": "#475569"
+      },
+      "visibility_group": "ACTUATOR",
+      "default_visibility": "SOLID"
+    }
+  ],
+  "joints": [
+    {
+      "id": "J_Booth_Hood_Mount",
+      "type": "fixed",
+      "parent": "booth_frame",
+      "child": "booth_glass_hood",
+      "origin_xyz": [1250.0, 600.0, 0.0],
+      "origin_rpy": [90.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_X",
+      "type": "prismatic",
+      "parent": "booth_frame",
+      "child": "x_truss_beam",
+      "origin_xyz": [0.0, 600.0, 1980.0],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "axis": [1.0, 0.0, 0.0],
+      "limits": [0.0, 2500.0],
+      "home": 1250.0
+    },
+    {
+      "id": "J_Y",
+      "type": "prismatic",
+      "parent": "x_truss_beam",
+      "child": "y_trolley",
+      "origin_xyz": [0.0, -600.0, -85.0],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "axis": [0.0, 1.0, 0.0],
+      "limits": [0.0, 1200.0],
+      "home": 600.0
+    },
+    {
+      "id": "J_Z",
+      "type": "prismatic",
+      "parent": "y_trolley",
+      "child": "z_mast",
+      "origin_xyz": [0.0, 0.0, -1095.0],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "axis": [0.0, 0.0, 1.0],
+      "limits": [0.0, 1000.0],
+      "home": 280.0
+    },
+    {
+      "id": "J_R",
+      "type": "revolute",
+      "parent": "z_mast",
+      "child": "wrist_r_hub",
+      "origin_xyz": [0.0, 0.0, 0.0],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "axis": [0.0, 0.0, 1.0],
+      "limits": [-240.0, 240.0],
+      "home": 0.0
+    },
+    {
+      "id": "J_T",
+      "type": "revolute",
+      "parent": "wrist_r_hub",
+      "child": "spray_gun",
+      "origin_xyz": [0.0, 0.0, 0.0],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "axis": [0.0, -1.0, 0.0],
+      "limits": [-135.0, 135.0],
+      "home": 0.0
+    },
+    {
+      "id": "J_Turntable_Pedestal",
+      "type": "fixed",
+      "parent": "booth_frame",
+      "child": "turntable_pedestal",
+      "origin_xyz": [1250.0, 600.0, 290.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    {
+      "id": "J_P1",
+      "type": "revolute",
+      "parent": "turntable_pedestal",
+      "child": "paint_turntable",
+      "origin_xyz": [0.0, 0.0, 280.0],
+      "origin_rpy": [0.0, 0.0, 0.0],
+      "axis": [0.0, 0.0, 1.0],
+      "limits": [-360.0, 360.0],
+      "home": 0.0
+    }
+  ],
+  "axis_mapping": {
+    "X": "J_X",
+    "Y": "J_Y",
+    "Z": "J_Z",
+    "R": "J_R",
+    "T": "J_T",
+    "P1": "J_P1"
+  },
+  "mounts": {
+    "workpiece": {
+      "parent_link": "paint_turntable",
+      "origin_xyz": [0.0, 0.0, 15.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    "tool": {
+      "parent_link": "spray_gun",
+      "origin_xyz": [0.0, 0.0, -180.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    },
+    "active_tool": {
+      "parent_link": "spray_gun",
+      "origin_xyz": [0.0, 0.0, -180.0],
+      "origin_rpy": [0.0, 0.0, 0.0]
+    }
+  },
+  "virtual_sensors": [],
+  "collision_rules": {
+    "default": "CRITICAL",
+    "ignore_adjacent": true,
+    "advisory_threshold_mm": 5.0,
+    "watchlist": [
+      ["spray_gun", "WORKPIECE_STOCK"]
+    ],
+    "pairs": []
+  },
+  "runtime_options": {
+    "default_camera_preset": "ISO_FRONT_RIGHT"
+  }
+}

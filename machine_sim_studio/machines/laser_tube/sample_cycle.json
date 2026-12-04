@@ -1,0 +1,160 @@
+{
+  "cycle_name": "60x60x3mm Square Hollow Tube Dual-Face Slot Cut & 90 deg Corner Roll",
+  "workpiece": {
+    "profile": "rect",
+    "width_mm": 60.0,
+    "height_mm": 60.0,
+    "wall_thickness_mm": 3.0,
+    "length_mm": 1000.0,
+    "corner_radius_mm": 6.0
+  },
+  "waypoints": [
+    {
+      "label": "1. Rapid Approach Above Face 0",
+      "axes": { "X": 0.0, "Y": 200.0, "Z": 48.0, "A1": 0.0, "U": 0.0 },
+      "spindle_on": false,
+      "is_rapid": true,
+      "arm_probe": false,
+      "steps": 8,
+      "dt_s": 0.05,
+      "process_io": {
+        "laser_on": false,
+        "piercing": false,
+        "freeze_z": false,
+        "gas_ok": true,
+        "power_pct": 0.0
+      }
+    },
+    {
+      "label": "2. Capacitive Follow to 1.0mm Standoff",
+      "axes": { "X": 0.0, "Y": 200.0, "Z": 31.0, "A1": 0.0, "U": 0.0 },
+      "spindle_on": false,
+      "is_rapid": false,
+      "arm_probe": false,
+      "steps": 8,
+      "dt_s": 0.05,
+      "process_io": {
+        "laser_on": false,
+        "piercing": false,
+        "freeze_z": false,
+        "gas_ok": true,
+        "power_pct": 0.0
+      }
+    },
+    {
+      "label": "3. Pierce Face 0 Wall",
+      "axes": { "X": 0.0, "Y": 200.0, "Z": 31.0, "A1": 0.0, "U": 0.0 },
+      "spindle_on": true,
+      "is_rapid": false,
+      "arm_probe": false,
+      "steps": 6,
+      "dt_s": 0.05,
+      "process_io": {
+        "laser_on": true,
+        "piercing": true,
+        "freeze_z": false,
+        "gas_ok": true,
+        "power_pct": 70.0,
+        "kerf_width_mm": 0.3
+      }
+    },
+    {
+      "label": "4. Cut Slot Along +Y (Face 0)",
+      "axes": { "X": 0.0, "Y": 140.0, "Z": 31.0, "A1": 0.0, "U": 0.0 },
+      "spindle_on": true,
+      "is_rapid": false,
+      "arm_probe": false,
+      "steps": 15,
+      "dt_s": 0.05,
+      "process_io": {
+        "laser_on": true,
+        "piercing": false,
+        "freeze_z": false,
+        "gas_ok": true,
+        "power_pct": 78.0,
+        "kerf_width_mm": 0.3
+      }
+    },
+    {
+      "label": "5a. Retract Z Clear of Corner Diagonal (bFreezeZ=True)",
+      "axes": { "X": 0.0, "Y": 140.0, "Z": 48.0, "A1": 0.0, "U": 0.0 },
+      "spindle_on": false,
+      "is_rapid": false,
+      "arm_probe": false,
+      "steps": 6,
+      "dt_s": 0.05,
+      "process_io": {
+        "laser_on": false,
+        "piercing": false,
+        "freeze_z": true,
+        "gas_ok": true,
+        "power_pct": 0.0
+      }
+    },
+    {
+      "label": "5b. Corner Roll A1 0->90 deg (bFreezeZ=True)",
+      "axes": { "X": 0.0, "Y": 140.0, "Z": 48.0, "A1": 90.0, "U": 0.0 },
+      "spindle_on": false,
+      "is_rapid": false,
+      "arm_probe": false,
+      "steps": 12,
+      "dt_s": 0.05,
+      "process_io": {
+        "laser_on": false,
+        "piercing": false,
+        "freeze_z": true,
+        "gas_ok": true,
+        "power_pct": 0.0
+      }
+    },
+    {
+      "label": "6. Engage Face 1 at 1.0mm Standoff",
+      "axes": { "X": 0.0, "Y": 140.0, "Z": 31.0, "A1": 90.0, "U": 0.0 },
+      "spindle_on": false,
+      "is_rapid": false,
+      "arm_probe": false,
+      "steps": 8,
+      "dt_s": 0.05,
+      "process_io": {
+        "laser_on": false,
+        "piercing": false,
+        "freeze_z": false,
+        "gas_ok": true,
+        "power_pct": 0.0
+      }
+    },
+    {
+      "label": "7. Cut Slot Along Face 1 (A1=90 deg)",
+      "axes": { "X": 0.0, "Y": 200.0, "Z": 31.0, "A1": 90.0, "U": 0.0 },
+      "spindle_on": true,
+      "is_rapid": false,
+      "arm_probe": false,
+      "steps": 15,
+      "dt_s": 0.05,
+      "process_io": {
+        "laser_on": true,
+        "piercing": false,
+        "freeze_z": false,
+        "gas_ok": true,
+        "power_pct": 78.0,
+        "kerf_width_mm": 0.3
+      }
+    },
+    {
+      "label": "8. Retract Safe & Return Home",
+      "axes": { "X": 0.0, "Y": 0.0, "Z": 80.0, "A1": 90.0, "U": 0.0 },
+      "spindle_on": false,
+      "is_rapid": true,
+      "arm_probe": false,
+      "steps": 10,
+      "dt_s": 0.05,
+      "process_io": {
+        "laser_on": false,
+        "piercing": false,
+        "freeze_z": false,
+        "gas_ok": true,
+        "power_pct": 0.0
+      }
+    }
+  ]
+}
