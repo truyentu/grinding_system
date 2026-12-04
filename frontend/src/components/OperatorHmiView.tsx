@@ -23,16 +23,20 @@ import type {
   WsSimCommand,
 } from "../types/sim.ts";
 import {
+  applyMaskedPinInputChange,
   applyQuickPresetToValues,
   buildOperatorCamRequestForGrinder,
   computeDualWheelMicrometerPreview,
   extractInitialHmiValues,
   formatWeintek1Based,
   isFieldEditableInOperatorHmi,
+  maskPinDisplay,
   type OperatorGrinderEndpointKind,
   resolveLocalizedLabel,
+  resolveMatchingQuickPreset,
   resolveOperatorLayoutMode,
   resolveRecommendedAirCutOffsets,
+  resolveToolRecipeIdForHmiValues,
 } from "../utils/operatorHmiHelpers.ts";
 import { OperatorConfiguratorTab } from "./OperatorConfiguratorTab.tsx";
 import { OperatorDroAndViewport } from "./OperatorDroAndViewport.tsx";
@@ -199,12 +203,18 @@ export const OperatorHmiView: React.FC<OperatorHmiViewProps> = ({
         }
         const dto = (await res.json()) as OperatorHmiProfileDTO;
         if (cancelled) return;
+        const initialVals = extractInitialHmiValues(dto);
         setProfile(dto);
-        setHmiValues(extractInitialHmiValues(dto));
+        setHmiValues(initialVals);
         setCamRecipeDirty(true);
-        const firstVisible = dto.quick_presets.find((p) => p.visible) ?? null;
-        setSelectedPresetId(firstVisible?.preset_id ?? null);
-        setSelectedToolRecipeId(firstVisible?.tool_recipe_id ?? null);
+        const matchedPreset = resolveMatchingQuickPreset(
+          dto.quick_presets,
+          initialVals,
+        );
+        setSelectedPresetId(matchedPreset?.preset_id ?? null);
+        setSelectedToolRecipeId(
+          resolveToolRecipeIdForHmiValues(dto.quick_presets, initialVals),
+        );
         if (!userChoseLanguage) {
           setLanguage(dto.default_language);
         }
@@ -293,7 +303,17 @@ export const OperatorHmiView: React.FC<OperatorHmiViewProps> = ({
   };
 
   const handleFieldChange = (fieldId: string, val: HmiScalarValue) => {
-    setHmiValues((prev) => ({ ...prev, [fieldId]: val }));
+    setHmiValues((prev) => {
+      const next = { ...prev, [fieldId]: val };
+      if (profile) {
+        const matched = resolveMatchingQuickPreset(profile.quick_presets, next);
+        setSelectedPresetId(matched?.preset_id ?? null);
+        setSelectedToolRecipeId(
+          resolveToolRecipeIdForHmiValues(profile.quick_presets, next),
+        );
+      }
+      return next;
+    });
     setCamRecipeDirty(true);
   };
 
@@ -643,6 +663,7 @@ export const OperatorHmiView: React.FC<OperatorHmiViewProps> = ({
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
             <input
               type="number"
+              aria-label={`${resolveLocalizedLabel(fld.label, language)} (${fld.field_id})`}
               disabled={!editable}
               min={fld.min_value ?? undefined}
               max={fld.max_value ?? undefined}
@@ -678,6 +699,7 @@ export const OperatorHmiView: React.FC<OperatorHmiViewProps> = ({
 
         {fld.field_type === "select" && (
           <select
+            aria-label={`${resolveLocalizedLabel(fld.label, language)} (${fld.field_id})`}
             disabled={!editable}
             value={String(rawVal)}
             onChange={(e) => handleFieldChange(fld.field_id, e.target.value)}
@@ -703,6 +725,7 @@ export const OperatorHmiView: React.FC<OperatorHmiViewProps> = ({
         {fld.field_type === "boolean" && (
           <button
             type="button"
+            aria-label={`${resolveLocalizedLabel(fld.label, language)} (${fld.field_id})`}
             disabled={!editable}
             onClick={() => handleFieldChange(fld.field_id, !Boolean(rawVal))}
             style={{
@@ -1677,6 +1700,7 @@ export const OperatorHmiView: React.FC<OperatorHmiViewProps> = ({
           </div>
 
           <select
+            aria-label={isVi ? "Chọn máy gia công (machine_id)" : "Select Machine (machine_id)"}
             value={manifest?.machine_id ?? ""}
             onChange={(e) => void onSelectMachine(e.target.value)}
             style={{
@@ -1862,6 +1886,7 @@ export const OperatorHmiView: React.FC<OperatorHmiViewProps> = ({
               </strong>
               <button
                 type="button"
+                aria-label={isVi ? "Đóng hộp thoại PIN" : "Close PIN Dialog"}
                 onClick={() => setPinModalOpen(false)}
                 style={{
                   border: "none",
@@ -1876,9 +1901,31 @@ export const OperatorHmiView: React.FC<OperatorHmiViewProps> = ({
             </div>
 
             <input
-              type="password"
-              value={pinInput}
-              onChange={(e) => setPinInput(e.target.value)}
+              type="text"
+              inputMode="numeric"
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              data-lpignore="true"
+              data-1p-ignore="true"
+              name="engineer_kiosk_pin_code"
+              aria-label={isVi ? "Mã PIN Kỹ Thuật Viên" : "Engineer PIN Code"}
+              value={maskPinDisplay(pinInput)}
+              onChange={(e) =>
+                setPinInput((prev) =>
+                  applyMaskedPinInputChange(prev, e.target.value, 12),
+                )
+              }
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !verifyingPin && pinInput.length >= 4) {
+                  e.preventDefault();
+                  void handleVerifyPin();
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  setPinModalOpen(false);
+                }
+              }}
               placeholder="••••"
               style={{
                 minHeight: 46,

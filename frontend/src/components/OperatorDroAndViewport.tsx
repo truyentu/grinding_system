@@ -13,7 +13,10 @@ import type {
   Vec3,
 } from "../types/sim.ts";
 import { SHELL_VISIBILITY_MODES } from "../types/sim.ts";
-import { shouldMountWebGl3DViewport } from "../utils/operatorHmiHelpers.ts";
+import {
+  isAirCutActiveInFrame,
+  shouldMountWebGl3DViewport,
+} from "../utils/operatorHmiHelpers.ts";
 import {
   CAMERA_PRESET_METADATA,
   COLLISION_LEVEL_STYLES,
@@ -80,6 +83,7 @@ export const OperatorDroAndViewport: React.FC<OperatorDroAndViewportProps> = ({
   const highestLevel = simState
     ? getHighestCollisionLevel(simState.has_fatal_crash, simState.events)
     : null;
+  const isAirCutActive = isAirCutActiveInFrame(simState);
   const statusStyle = highestLevel ? COLLISION_LEVEL_STYLES[highestLevel] : null;
   const maxFrameIdx = Math.max(0, (simState?.total_frames ?? 1) - 1);
 
@@ -131,9 +135,23 @@ export const OperatorDroAndViewport: React.FC<OperatorDroAndViewportProps> = ({
               gap: 8,
               padding: "5px 10px",
               borderRadius: 6,
-              background: statusStyle ? statusStyle.bgHex : "rgba(6, 78, 59, 0.8)",
-              border: `1px solid ${statusStyle ? statusStyle.borderHex : "#10b981"}`,
-              color: statusStyle ? statusStyle.textHex : "#d1fae5",
+              background: statusStyle
+                ? statusStyle.bgHex
+                : isAirCutActive
+                  ? "rgba(3, 105, 161, 0.38)"
+                  : "rgba(6, 78, 59, 0.8)",
+              border: `1px solid ${
+                statusStyle
+                  ? statusStyle.borderHex
+                  : isAirCutActive
+                    ? "#38bdf8"
+                    : "#10b981"
+              }`,
+              color: statusStyle
+                ? statusStyle.textHex
+                : isAirCutActive
+                  ? "#e0f2fe"
+                  : "#d1fae5",
               fontSize: 12,
               fontWeight: 800,
             }}
@@ -151,9 +169,13 @@ export const OperatorDroAndViewport: React.FC<OperatorDroAndViewportProps> = ({
                     ? isVi
                       ? "ĐANG CẮT / MÀI HỢP LỆ"
                       : "ACTIVE PROCESS CUT"
-                    : isVi
-                      ? "AN TOÀN — SẴN SÀNG"
-                      : "SAFE — READY"}
+                    : isAirCutActive
+                      ? isVi
+                        ? "🛡️ CHẠY KHAN AN TOÀN (AIR-CUT · LÙI KHÔNG CHẠM)"
+                        : "🛡️ SAFE AIR-CUT DRY-RUN (OFFSET · NO CONTACT)"
+                      : isVi
+                        ? "AN TOÀN — SẴN SÀNG"
+                        : "SAFE — READY"}
             </span>
           </div>
 
@@ -325,6 +347,32 @@ export const OperatorDroAndViewport: React.FC<OperatorDroAndViewportProps> = ({
                 }}
               >
                 {isVi ? "Đang tải mô hình máy 3D..." : "Loading 3D Digital Twin..."}
+              </div>
+            )}
+
+            {/* Prominent 3D Overlay Banner when Safe Air-Cut Dry-Run is loaded/playing */}
+            {isAirCutActive && (
+              <div
+                style={{
+                  position: "absolute",
+                  top: 8,
+                  left: 8,
+                  right: 8,
+                  padding: "7px 12px",
+                  borderRadius: 8,
+                  background: "rgba(3, 105, 161, 0.88)",
+                  border: "1px solid #38bdf8",
+                  color: "#f0f9ff",
+                  fontSize: 12,
+                  fontWeight: 700,
+                  lineHeight: 1.35,
+                  pointerEvents: "none",
+                  boxShadow: "0 4px 12px rgba(0, 0, 0, 0.45)",
+                }}
+              >
+                {isVi
+                  ? '🛡️ ĐANG PHÁT CHẠY KHAN (AIR-CUT): Quỹ đạo đã chủ động lùi xa Đá & Probe để kiểm tra an toàn. Bấm "▶ Tạo & Chạy Chu Trình" để chạy mài thật.'
+                  : '🛡️ SAFE AIR-CUT ACTIVE: Trajectory is intentionally offset away from Wheel & Probe. Click "▶ Synthesize & Run Cycle" for real grinding contact.'}
               </div>
             )}
 
@@ -610,6 +658,9 @@ export const OperatorDroAndViewport: React.FC<OperatorDroAndViewportProps> = ({
 
         <input
           type="range"
+          aria-label={
+            isVi ? "Thanh tua khung hình mô phỏng" : "Simulation Cycle Frame Scrubber"
+          }
           min={0}
           max={maxFrameIdx}
           disabled={!simState || simState.total_frames === 0}

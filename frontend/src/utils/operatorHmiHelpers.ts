@@ -21,6 +21,7 @@ import type {
   OperatorHmiProfileDTO,
   OperatorLayoutMode,
   OperatorRegisterMapFormat,
+  SimStateFrame,
   StudioMode,
 } from "../types/sim.ts";
 import { isSafeMachineId } from "./embedBridge.ts";
@@ -690,4 +691,148 @@ export function buildCommissioningArtifactUrl(
   kind: CommissioningArtifactKind,
 ): string {
   return `/api/machines/${encodeURIComponent(machineId)}/commissioning/latest/${kind}`;
+}
+
+/**
+ * Render bullet mask for numeric Engineer PIN fields using `type="text"` instead of
+ * `type="password"` so browser password managers never prompt "Save password?" for kiosk PINs.
+ */
+export function maskPinDisplay(pin: string): string {
+  return "•".repeat(pin.length);
+}
+
+/**
+ * Apply an edit from a masked PIN `<input type="text">` back to the underlying numeric PIN string.
+ * Preserves digits only, handles typing, backspace, middle insertion, clear, and paste cleanly.
+ */
+export function applyMaskedPinInputChange(
+  prevPin: string,
+  nextDisplayValue: string,
+  maxLength = 12,
+): string {
+  const limit = Math.max(1, Math.trunc(maxLength));
+  if (nextDisplayValue.length === 0) {
+    return "";
+  }
+
+  let leadBullets = 0;
+  while (
+    leadBullets < nextDisplayValue.length &&
+    nextDisplayValue[leadBullets] === "•"
+  ) {
+    leadBullets += 1;
+  }
+
+  // Pure bullets (e.g. Backspace or partial delete without new characters)
+  if (leadBullets === nextDisplayValue.length) {
+    return prevPin.slice(0, Math.min(leadBullets, prevPin.length, limit));
+  }
+
+  let trailBullets = 0;
+  while (
+    trailBullets < nextDisplayValue.length - leadBullets &&
+    nextDisplayValue[nextDisplayValue.length - 1 - trailBullets] === "•"
+  ) {
+    trailBullets += 1;
+  }
+
+  const middleSlice = nextDisplayValue.slice(
+    leadBullets,
+    nextDisplayValue.length - trailBullets,
+  );
+  const insertedDigits = middleSlice.replace(/[^0-9]/g, "");
+
+  if (leadBullets === 0 && trailBullets === 0) {
+    return insertedDigits.slice(0, limit);
+  }
+
+  const prefix = prevPin.slice(0, Math.min(leadBullets, prevPin.length));
+  const suffix =
+    trailBullets > 0
+      ? prevPin.slice(Math.max(prefix.length, prevPin.length - trailBullets))
+      : "";
+
+  return `${prefix}${insertedDigits}${suffix}`.slice(0, limit);
+}
+
+/**
+ * Detect whether the active simulation frame belongs to a Safe Air-Cut Dry-Run trajectory
+ * (where axes are intentionally shifted away from the wheel and probes with spindle locked OFF).
+ */
+export function isAirCutActiveInFrame(
+  simState: Pick<SimStateFrame, "label"> | null | undefined,
+): boolean {
+  if (!simState || typeof simState.label !== "string") {
+    return false;
+  }
+  const normalized = simState.label.trim().toUpperCase();
+  return normalized.startsWith("AIR-CUT:") || normalized.includes("SAFE AIR-CUT");
+}
+
+function hmiScalarsMatch(a: HmiScalarValue | undefined, b: HmiScalarValue): boolean {
+  if (a === undefined) return false;
+  if (typeof a === "boolean" || typeof b === "boolean") {
+    return a === b;
+  }
+  const na = Number(a);
+  const nb = Number(b);
+  if (Number.isFinite(na) && Number.isFinite(nb) && String(a).trim() !== "" && String(b).trim() !== "") {
+    return Math.abs(na - nb) <= 1e-6;
+  }
+  return String(a) === String(b);
+}
+
+/**
+ * Find the visible quick preset whose `parameter_overrides` all match the current HMI values
+ * (preferring the most specific preset when multiple match). Returns `null` when custom values diverge.
+ */
+export function resolveMatchingQuickPreset(
+  presets: ReadonlyArray<HmiQuickPresetDTO>,
+  values: Record<string, HmiScalarValue>,
+): HmiQuickPresetDTO | null {
+  let best: HmiQuickPresetDTO | null = null;
+  let bestKeyCount = 0;
+  for (const preset of presets) {
+    if (!preset.visible) continue;
+    const entries = Object.entries(preset.parameter_overrides ?? {});
+    if (entries.length === 0) continue;
+    const allMatch = entries.every(([k, v]) => hmiScalarsMatch(values[k], v));
+    if (allMatch && entries.length > bestKeyCount) {
+      best = preset;
+      bestKeyCount = entries.length;
+    }
+  }
+  return best;
+}
+
+/**
+ * Resolve the appropriate workspace `tool_recipe_id` for the current HMI values:
+ * 1. Exact matching quick preset's `tool_recipe_id`
+ * 2. Visible preset with matching `diameter_mm`
+ * 3. Diameter-tier fallback (`<=6mm` -> `6mm_2flute`, `<=10mm` -> `10mm_4flute_standard`, `>10mm` -> `12mm_4flute_long`)
+ */
+export function resolveToolRecipeIdForHmiValues(
+  presets: ReadonlyArray<HmiQuickPresetDTO>,
+  values: Record<string, HmiScalarValue>,
+): string | null {
+  const exact = resolveMatchingQuickPreset(presets, values);
+  if (exact?.tool_recipe_id) {
+    return exact.tool_recipe_id;
+  }
+  if (values.diameter_mm !== undefined) {
+    for (const preset of presets) {
+      if (!preset.visible || !preset.tool_recipe_id) continue;
+      const pDiam = preset.parameter_overrides?.diameter_mm;
+      if (pDiam !== undefined && hmiScalarsMatch(values.diameter_mm, pDiam)) {
+        return preset.tool_recipe_id;
+      }
+    }
+    const diam = Number(values.diameter_mm);
+    if (Number.isFinite(diam) && diam > 0) {
+      if (diam <= 6.0) return "6mm_2flute";
+      if (diam <= 10.0) return "10mm_4flute_standard";
+      return "12mm_4flute_long";
+    }
+  }
+  return null;
 }

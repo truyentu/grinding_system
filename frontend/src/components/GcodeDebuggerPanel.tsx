@@ -30,6 +30,7 @@ import {
   buildSmc600PackageArtifactUrl,
   buildSmc600PvtArtifactUrl,
   buildTargetsFromRecipe,
+  computeRecommendedTargetsForFluteCount,
   detectPitchMode,
   formatFluteAnglesCsv,
   formatMrAe20DualWheelMetrics,
@@ -50,10 +51,12 @@ import {
   parseFluteAnglesCsv,
 } from "../utils/certificationHelpers.ts";
 import {
+  buildLineToFrameMap,
   buildPreviewLinesFromGcodeText,
+  computeScrollTopForLineIndex,
+  computeVisibleLineWindow,
   decodeGcodeBytes,
   findAdjacentMotionBlockFrame,
-  findFrameForGcodeLine,
   formatFeedBadge,
   resolveActiveGcodeLine,
   summarizeSoftLimitWarnings,
@@ -299,9 +302,16 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const activeLineRef = useRef<HTMLDivElement | null>(null);
+  const debuggerScrollRef = useRef<HTMLDivElement | null>(null);
+  const [debuggerScrollTop, setDebuggerScrollTop] = useState<number>(0);
+  const manualTargetLandRef = useRef<boolean>(false);
+  const manualTargetSecRef = useRef<boolean>(false);
+  const lastAppliedFluteCountRef = useRef<number>(4);
 
   const applyToolRecipeDefaults = useCallback((recipe: GrinderToolRecipeDTO) => {
+    manualTargetLandRef.current = false;
+    manualTargetSecRef.current = false;
+    lastAppliedFluteCountRef.current = recipe.flute_c_angles_deg.length;
     setFluteAnglesCsv(formatFluteAnglesCsv(recipe.flute_c_angles_deg));
     setC0DatumInput(String(recipe.c0_datum_deg ?? 0));
     setTargetPrimaryInput(String(recipe.primary_clearance_deg));
@@ -1151,12 +1161,41 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
     return () => onRegisterQuickCertify(null);
   }, [handleCertifyCam, machineCategory, onRegisterQuickCertify]);
 
+  const DEBUGGER_ROW_HEIGHT_PX = 22;
+  const DEBUGGER_VIEWPORT_HEIGHT_PX = 230;
+
   const displayedLines = useMemo<GcodeLineMapDTO[]>(
     () =>
       compileResult
         ? compileResult.lines
         : buildPreviewLinesFromGcodeText(gcodeText),
     [compileResult, gcodeText],
+  );
+
+  const lineToFrameMap = useMemo(
+    () => (compileResult ? buildLineToFrameMap(compileResult.lines) : null),
+    [compileResult],
+  );
+
+  const visibleLineWindow = useMemo(
+    () =>
+      computeVisibleLineWindow({
+        totalCount: displayedLines.length,
+        scrollTop: debuggerScrollTop,
+        viewportHeight: DEBUGGER_VIEWPORT_HEIGHT_PX,
+        rowHeight: DEBUGGER_ROW_HEIGHT_PX,
+        overscan: 8,
+      }),
+    [displayedLines.length, debuggerScrollTop],
+  );
+
+  const visibleLines = useMemo(
+    () =>
+      displayedLines.slice(
+        visibleLineWindow.startIndex,
+        visibleLineWindow.endIndex,
+      ),
+    [displayedLines, visibleLineWindow.startIndex, visibleLineWindow.endIndex],
   );
 
   const currentFrameIndex = simState?.frame_index ?? 0;
@@ -1173,8 +1212,23 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
 
   useEffect(() => {
     if (viewMode !== "debugger" || activeLine === null) return;
-    activeLineRef.current?.scrollIntoView?.({ block: "nearest" });
-  }, [activeLine, viewMode]);
+    const scroller = debuggerScrollRef.current;
+    if (!scroller) return;
+    const activeIdx = displayedLines.findIndex(
+      (line) => line.line_number === activeLine,
+    );
+    if (activeIdx < 0) return;
+    const nextScrollTop = computeScrollTopForLineIndex(
+      activeIdx,
+      scroller.scrollTop,
+      scroller.clientHeight || DEBUGGER_VIEWPORT_HEIGHT_PX,
+      DEBUGGER_ROW_HEIGHT_PX,
+    );
+    if (nextScrollTop !== null) {
+      scroller.scrollTop = nextScrollTop;
+      setDebuggerScrollTop(nextScrollTop);
+    }
+  }, [activeLine, displayedLines, viewMode]);
 
   const prevBlockTarget = useMemo(
     () =>
@@ -1698,7 +1752,42 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
                     value={fluteAnglesCsv}
                     disabled={busy || certifying}
                     placeholder="0, 85, 180, 265"
-                    onChange={(e) => setFluteAnglesCsv(e.target.value)}
+                    onChange={(e) => {
+                      const nextCsv = e.target.value;
+                      setFluteAnglesCsv(nextCsv);
+                      const nextParsed = parseFluteAnglesCsv(nextCsv);
+                      if (
+                        nextParsed.valid &&
+                        nextParsed.angles.length > 0 &&
+                        nextParsed.angles.length !==
+                          lastAppliedFluteCountRef.current
+                      ) {
+                        lastAppliedFluteCountRef.current =
+                          nextParsed.angles.length;
+                        const matched = wsTools.find(
+                          (t) => t.recipe_id === selectedToolRecipeId,
+                        );
+                        const effDiam =
+                          matched?.measured_diameter_mm ??
+                          matched?.diameter_mm ??
+                          10.0;
+                        const rec = computeRecommendedTargetsForFluteCount(
+                          effDiam,
+                          nextParsed.angles.length,
+                        );
+                        if (!manualTargetLandRef.current) {
+                          setTargetLandInput(String(rec.targetLandWidthMm));
+                        }
+                        if (
+                          !manualTargetSecRef.current &&
+                          targetSecondaryInput.trim().length > 0
+                        ) {
+                          setTargetSecondaryInput(
+                            String(rec.targetSecondaryClearanceDeg),
+                          );
+                        }
+                      }
+                    }}
                     style={{
                       ...COMPACT_INPUT_STYLE,
                       borderColor: parsedFluteAngles.valid
@@ -1758,6 +1847,7 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
                     step="0.5"
                     min="0.5"
                     max="59"
+                    aria-label="Primary Clearance (deg)"
                     value={targetPrimaryInput}
                     disabled={busy || certifying}
                     onChange={(e) => setTargetPrimaryInput(e.target.value)}
@@ -1780,10 +1870,14 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
                     step="0.5"
                     min="1"
                     max="74"
+                    aria-label="Secondary Clearance (deg)"
                     placeholder="None (1-facet)"
                     value={targetSecondaryInput}
                     disabled={busy || certifying}
-                    onChange={(e) => setTargetSecondaryInput(e.target.value)}
+                    onChange={(e) => {
+                      manualTargetSecRef.current = true;
+                      setTargetSecondaryInput(e.target.value);
+                    }}
                     style={COMPACT_INPUT_STYLE}
                   />
                 </label>
@@ -1803,9 +1897,13 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
                     step="0.05"
                     min="0.1"
                     max="10"
+                    aria-label="Primary Land Width (mm)"
                     value={targetLandInput}
                     disabled={busy || certifying}
-                    onChange={(e) => setTargetLandInput(e.target.value)}
+                    onChange={(e) => {
+                      manualTargetLandRef.current = true;
+                      setTargetLandInput(e.target.value);
+                    }}
                     style={COMPACT_INPUT_STYLE}
                   />
                 </label>
@@ -3085,10 +3183,12 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
                 </button>
               </div>
 
-              {/* Synchronized Line Table */}
+              {/* Synchronized Virtualized Line Table */}
               <div
+                ref={debuggerScrollRef}
+                onScroll={(e) => setDebuggerScrollTop(e.currentTarget.scrollTop)}
                 style={{
-                  maxHeight: 230,
+                  maxHeight: DEBUGGER_VIEWPORT_HEIGHT_PX,
                   overflowY: "auto",
                   borderRadius: 6,
                   border: "1px solid #334155",
@@ -3109,116 +3209,120 @@ export const GcodeDebuggerPanel: React.FC<GcodeDebuggerPanelProps> = ({
                     Raw G-Code.
                   </div>
                 ) : (
-                  displayedLines.map((line) => {
-                    const isActive = activeLine === line.line_number;
-                    const isCrash = Boolean(simState?.has_fatal_crash);
-                    const hasBp = breakpoints.has(line.line_number);
-                    const targetFrame = compileResult
-                      ? findFrameForGcodeLine(
-                          line.line_number,
-                          compileResult.lines,
-                        )
-                      : null;
-                    const clickable = wsConnected && targetFrame !== null;
+                  <div
+                    style={{
+                      paddingTop: visibleLineWindow.topSpacerPx,
+                      paddingBottom: visibleLineWindow.bottomSpacerPx,
+                    }}
+                  >
+                    {visibleLines.map((line) => {
+                      const isActive = activeLine === line.line_number;
+                      const isCrash = Boolean(simState?.has_fatal_crash);
+                      const hasBp = breakpoints.has(line.line_number);
+                      const targetFrame =
+                        lineToFrameMap?.get(line.line_number) ?? null;
+                      const clickable = wsConnected && targetFrame !== null;
 
-                    const rowBg = isActive
-                      ? isCrash
-                        ? "rgba(239, 68, 68, 0.28)"
-                        : "rgba(16, 185, 129, 0.22)"
-                      : "transparent";
-                    const borderLeftColor = isActive
-                      ? isCrash
-                        ? "#ef4444"
-                        : "#10b981"
-                      : "transparent";
-                    const textColor = isActive
-                      ? isCrash
-                        ? "#fecaca"
-                        : "#6ee7b7"
-                      : line.is_motion
-                        ? "#e2e8f0"
-                        : "#64748b";
+                      const rowBg = isActive
+                        ? isCrash
+                          ? "rgba(239, 68, 68, 0.28)"
+                          : "rgba(16, 185, 129, 0.22)"
+                        : "transparent";
+                      const borderLeftColor = isActive
+                        ? isCrash
+                          ? "#ef4444"
+                          : "#10b981"
+                        : "transparent";
+                      const textColor = isActive
+                        ? isCrash
+                          ? "#fecaca"
+                          : "#6ee7b7"
+                        : line.is_motion
+                          ? "#e2e8f0"
+                          : "#64748b";
 
-                    return (
-                      <div
-                        key={line.line_number}
-                        ref={isActive ? activeLineRef : undefined}
-                        style={{
-                          display: "grid",
-                          gridTemplateColumns: "20px 30px 1fr",
-                          alignItems: "center",
-                          gap: 4,
-                          padding: "2px 6px 2px 3px",
-                          background: rowBg,
-                          borderLeft: `3px solid ${borderLeftColor}`,
-                          borderBottom: "1px solid rgba(30, 41, 59, 0.55)",
-                        }}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => onToggleBreakpoint(line.line_number)}
-                          title={
-                            hasBp
-                              ? `Remove breakpoint on line ${line.line_number}`
-                              : `Set breakpoint on line ${line.line_number}`
-                          }
-                          aria-label={`Toggle breakpoint line ${line.line_number}`}
+                      return (
+                        <div
+                          key={line.line_number}
                           style={{
-                            padding: 0,
-                            background: "transparent",
-                            border: "none",
-                            cursor: "pointer",
-                            fontSize: 11,
-                            lineHeight: 1,
-                            color: hasBp ? "#ef4444" : "#334155",
-                            textAlign: "center",
+                            display: "grid",
+                            gridTemplateColumns: "20px 34px 1fr",
+                            alignItems: "center",
+                            gap: 4,
+                            height: DEBUGGER_ROW_HEIGHT_PX,
+                            boxSizing: "border-box",
+                            padding: "0 6px 0 3px",
+                            background: rowBg,
+                            borderLeft: `3px solid ${borderLeftColor}`,
+                            borderBottom: "1px solid rgba(30, 41, 59, 0.55)",
                           }}
                         >
-                          {hasBp ? "●" : "○"}
-                        </button>
-                        <span
-                          style={{
-                            textAlign: "right",
-                            color: isActive ? textColor : "#64748b",
-                            userSelect: "none",
-                            fontSize: 10,
-                          }}
-                        >
-                          {line.line_number}
-                        </span>
-                        <button
-                          type="button"
-                          disabled={!clickable}
-                          onClick={() => {
-                            if (targetFrame !== null) {
-                              onStepFrame(targetFrame);
+                          <button
+                            type="button"
+                            onClick={() => onToggleBreakpoint(line.line_number)}
+                            title={
+                              hasBp
+                                ? `Remove breakpoint on line ${line.line_number}`
+                                : `Set breakpoint on line ${line.line_number}`
                             }
-                          }}
-                          title={
-                            targetFrame !== null
-                              ? `Jump to frame ${targetFrame}`
-                              : undefined
-                          }
-                          style={{
-                            padding: "1px 2px",
-                            background: "transparent",
-                            border: "none",
-                            textAlign: "left",
-                            color: textColor,
-                            fontFamily: "inherit",
-                            fontSize: "inherit",
-                            fontWeight: isActive ? 700 : 400,
-                            cursor: clickable ? "pointer" : "default",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "pre",
-                          }}
-                        >
-                          {line.text || " "}
-                        </button>
-                      </div>
-                    );
-                  })
+                            aria-label={`Toggle breakpoint line ${line.line_number}`}
+                            style={{
+                              padding: 0,
+                              background: "transparent",
+                              border: "none",
+                              cursor: "pointer",
+                              fontSize: 11,
+                              lineHeight: 1,
+                              color: hasBp ? "#ef4444" : "#334155",
+                              textAlign: "center",
+                            }}
+                          >
+                            {hasBp ? "●" : "○"}
+                          </button>
+                          <span
+                            style={{
+                              textAlign: "right",
+                              color: isActive ? textColor : "#64748b",
+                              userSelect: "none",
+                              fontSize: 10,
+                            }}
+                          >
+                            {line.line_number}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={!clickable}
+                            onClick={() => {
+                              if (targetFrame !== null) {
+                                onStepFrame(targetFrame);
+                              }
+                            }}
+                            title={
+                              targetFrame !== null
+                                ? `Jump to frame ${targetFrame}`
+                                : undefined
+                            }
+                            style={{
+                              padding: "1px 2px",
+                              background: "transparent",
+                              border: "none",
+                              textAlign: "left",
+                              color: textColor,
+                              fontFamily: "inherit",
+                              fontSize: "inherit",
+                              fontWeight: isActive ? 700 : 400,
+                              cursor: clickable ? "pointer" : "default",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "pre",
+                            }}
+                          >
+                            {line.text || " "}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
                 )}
               </div>
             </div>

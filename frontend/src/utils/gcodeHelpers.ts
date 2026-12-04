@@ -303,3 +303,132 @@ export function buildPreviewLinesFromGcodeText(
     is_motion: false,
   }));
 }
+
+export interface VisibleLineWindow {
+  startIndex: number;
+  endIndex: number;
+  topSpacerPx: number;
+  bottomSpacerPx: number;
+  totalHeightPx: number;
+}
+
+/**
+ * Precompute line_number -> target trajectory frame index in O(N) (or O(N log N) if unsorted),
+ * matching `findFrameForGcodeLine(line.line_number, lines)` identically for every line without
+ * O(N^2) scans during render of multi-thousand-line helical G-code files.
+ */
+export function buildLineToFrameMap(
+  lines: readonly GcodeLineMapDTO[],
+): Map<number, number | null> {
+  const result = new Map<number, number | null>();
+  if (lines.length === 0) return result;
+
+  let isSorted = true;
+  for (let i = 1; i < lines.length; i += 1) {
+    if (lines[i].line_number < lines[i - 1].line_number) {
+      isSorted = false;
+      break;
+    }
+  }
+  const ordered = isSorted
+    ? lines
+    : [...lines].sort((a, b) => a.line_number - b.line_number);
+
+  let nextMotionFrame: number | null = null;
+  let nextAnyFrame: number | null = null;
+
+  for (let i = ordered.length - 1; i >= 0; i -= 1) {
+    const line = ordered[i];
+    const hasFrame =
+      typeof line.first_frame_index === "number" &&
+      Number.isFinite(line.first_frame_index);
+    if (hasFrame) {
+      const fIdx = line.first_frame_index as number;
+      result.set(line.line_number, fIdx);
+      nextAnyFrame = fIdx;
+      if (line.is_motion) {
+        nextMotionFrame = fIdx;
+      }
+    } else {
+      result.set(line.line_number, nextMotionFrame ?? nextAnyFrame);
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Compute bounded virtualized slice `[startIndex, endIndex)` and exact top/bottom spacer heights
+ * for fixed-height G-code debugger rows so 5,000+ line programs render ~20 DOM rows smoothly.
+ */
+export function computeVisibleLineWindow(opts: {
+  totalCount: number;
+  scrollTop: number;
+  viewportHeight: number;
+  rowHeight: number;
+  overscan?: number;
+}): VisibleLineWindow {
+  const totalCount = Math.max(0, Math.trunc(opts.totalCount));
+  if (totalCount === 0) {
+    return {
+      startIndex: 0,
+      endIndex: 0,
+      topSpacerPx: 0,
+      bottomSpacerPx: 0,
+      totalHeightPx: 0,
+    };
+  }
+  const safeRow = Math.max(1, Number.isFinite(opts.rowHeight) ? opts.rowHeight : 22);
+  const safeViewport = Math.max(
+    safeRow,
+    Number.isFinite(opts.viewportHeight) ? opts.viewportHeight : 230,
+  );
+  const safeOverscan = Math.max(
+    0,
+    Math.trunc(Number.isFinite(opts.overscan ?? 8) ? (opts.overscan ?? 8) : 8),
+  );
+  const totalHeightPx = totalCount * safeRow;
+  const maxScroll = Math.max(0, totalHeightPx - safeViewport);
+  const clampedScroll = Math.max(
+    0,
+    Math.min(Number.isFinite(opts.scrollTop) ? opts.scrollTop : 0, maxScroll),
+  );
+
+  const rawStart = Math.floor(clampedScroll / safeRow);
+  const visibleCount = Math.ceil(safeViewport / safeRow);
+  const startIndex = Math.max(0, rawStart - safeOverscan);
+  const endIndex = Math.min(totalCount, rawStart + visibleCount + safeOverscan);
+
+  const topSpacerPx = startIndex * safeRow;
+  const bottomSpacerPx = Math.max(0, (totalCount - endIndex) * safeRow);
+  return {
+    startIndex,
+    endIndex,
+    topSpacerPx,
+    bottomSpacerPx,
+    totalHeightPx,
+  };
+}
+
+/**
+ * Return updated `scrollTop` to bring `lineIndex` into view when virtualized, or `null` if already visible.
+ */
+export function computeScrollTopForLineIndex(
+  lineIndex: number,
+  currentScrollTop: number,
+  viewportHeight: number,
+  rowHeight: number,
+): number | null {
+  if (!Number.isFinite(lineIndex) || lineIndex < 0) return null;
+  const safeRow = Math.max(1, rowHeight);
+  const safeViewport = Math.max(safeRow, viewportHeight);
+  const rowTop = Math.trunc(lineIndex) * safeRow;
+  const rowBottom = rowTop + safeRow;
+  if (rowTop < currentScrollTop) {
+    return rowTop;
+  }
+  if (rowBottom > currentScrollTop + safeViewport) {
+    return Math.max(0, rowBottom - safeViewport);
+  }
+  return null;
+}

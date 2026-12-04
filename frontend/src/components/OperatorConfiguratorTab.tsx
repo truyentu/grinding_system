@@ -8,10 +8,12 @@ import type {
 } from "../types/sim.ts";
 import { HMI_MODBUS_REGISTER_TYPES } from "../types/sim.ts";
 import {
+  applyMaskedPinInputChange,
   buildCommissioningArtifactUrl,
   buildOperatorRegisterMapUrl,
   formatMcgs1Based,
   formatWeintek1Based,
+  maskPinDisplay,
   parseAirCutOffsetOrFallback,
   resolveLocalizedLabel,
   validateOperatorHmiDraft,
@@ -331,6 +333,7 @@ export const OperatorConfiguratorTab: React.FC<OperatorConfiguratorTabProps> = (
           <label style={{ fontSize: 11, color: "#cbd5e1" }}>
             {isVi ? "Cực tính cảm biến IN20/21" : "Sensor Wiring Polarity"}
             <select
+              aria-label={isVi ? "Cực tính cảm biến IN20/21" : "Sensor Wiring Polarity"}
               value={polarity}
               onChange={(e) => setPolarity(e.target.value === "NO" ? "NO" : "NC")}
               style={{
@@ -804,6 +807,7 @@ export const OperatorConfiguratorTab: React.FC<OperatorConfiguratorTabProps> = (
                       }}
                     >
                       <select
+                        aria-label={`Modbus register type (${fld.field_id})`}
                         value={mb.register_type}
                         disabled={fld.field_type !== "boolean" && mb.register_type === "COIL"}
                         onChange={(e) =>
@@ -833,6 +837,7 @@ export const OperatorConfiguratorTab: React.FC<OperatorConfiguratorTabProps> = (
                       </select>
                       <input
                         type="number"
+                        aria-label={`Modbus address (${fld.field_id})`}
                         value={mb.address}
                         onChange={(e) =>
                           handleUpdateField(gIdx, fIdx, {
@@ -876,12 +881,25 @@ export const OperatorConfiguratorTab: React.FC<OperatorConfiguratorTabProps> = (
           }}
         >
           <input
-            type="password"
+            type="text"
+            inputMode="numeric"
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
+            data-lpignore="true"
+            data-1p-ignore="true"
+            name="engineer_kiosk_new_pin_code"
+            aria-label={isVi ? "Đổi PIN kỹ thuật viên mới" : "Rotate Engineer PIN"}
             placeholder={
               isVi ? "Đổi PIN mới (4-8 chữ số, tùy chọn)" : "New PIN (4-8 digits, optional)"
             }
-            value={newPinInput}
-            onChange={(e) => setNewPinInput(e.target.value)}
+            value={maskPinDisplay(newPinInput)}
+            onChange={(e) =>
+              setNewPinInput((prev) =>
+                applyMaskedPinInputChange(prev, e.target.value, 8),
+              )
+            }
             style={{
               padding: "8px 10px",
               borderRadius: 6,

@@ -1354,6 +1354,7 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
         {/* Slice Query Controls */}
         <form
           onSubmit={handleSubmitInspect}
+          noValidate
           style={{ display: "flex", flexDirection: "column", gap: 7 }}
         >
           <div style={{ display: "flex", gap: 4 }}>
@@ -1480,8 +1481,8 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
                 <span>Meridian γ (°)</span>
                 <input
                   type="number"
-                  step={5}
-                  min={12}
+                  step="any"
+                  min={10}
                   max={88}
                   value={meridianInput}
                   onChange={(e) => setMeridianInput(e.target.value)}
@@ -1512,8 +1513,8 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
                 <span>Z Slice (mm)</span>
                 <input
                   type="number"
-                  step={0.5}
-                  min={0.5}
+                  step="any"
+                  min={0.1}
                   max={250}
                   value={zSliceInput}
                   onChange={(e) => setZSliceInput(e.target.value)}
@@ -1543,7 +1544,7 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
                 <span>Radius (mm)</span>
                 <input
                   type="number"
-                  step={0.25}
+                  step="any"
                   min={0.1}
                   max={100}
                   value={radiusInput}
@@ -1575,9 +1576,9 @@ export const MetrologyPanel: React.FC<MetrologyPanelProps> = ({
               <span>Flute Angle (°)</span>
               <input
                 type="number"
-                step={15}
-                min={-360}
-                max={360}
+                step="any"
+                min={-720}
+                max={720}
                 value={fluteAngleInput}
                 onChange={(e) => setFluteAngleInput(e.target.value)}
                 style={{

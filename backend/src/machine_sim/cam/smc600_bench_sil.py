@@ -905,6 +905,7 @@ def _qualify_probe_l02_sil(
         from machine_sim.cam.mr_ae20_probing import (
             MrAe20MountingUncertainty,
             RotaryProbeSafetyViolationError,
+            build_prefluted_endmill_solid,
             run_mr_ae20_two_station_probing,
             validate_five_step_rotary_probe_sequence,
         )
@@ -914,6 +915,15 @@ def _qualify_probe_l02_sil(
             if machine_dir is not None
             else (Path(__file__).resolve().parents[4] / "machines" / manifest.machine_id)
         )
+        l02_mounting = MrAe20MountingUncertainty(
+            stickout_offset_mm=-0.35, actual_c0_deg=42.5
+        )
+        l02_wp_solid = build_prefluted_endmill_solid(
+            tool_recipe,
+            actual_stickout_mm=float(tool_recipe.effective_stickout_mm)
+            + float(l02_mounting.stickout_offset_mm),
+            actual_c0_deg=float(l02_mounting.actual_c0_deg),
+        )
         rep_x: List[float] = []
         rep_c: List[float] = []
         rot_overtravel_mm = 0.0
@@ -921,10 +931,9 @@ def _qualify_probe_l02_sil(
             pr = run_mr_ae20_two_station_probing(
                 manifest,
                 tool_recipe,
-                mounting=MrAe20MountingUncertainty(
-                    stickout_offset_mm=-0.35, actual_c0_deg=42.5
-                ),
+                mounting=l02_mounting,
                 machine_dir=base_dir,
+                workpiece_solid=l02_wp_solid,
             )
             rep_x.append(float(pr.latched_x0_axis_mm))
             rep_c.append(float(pr.c0_datum_deg))

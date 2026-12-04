@@ -34,11 +34,21 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
 from machine_sim.certification.workspace_catalog import GrinderToolRecipe
-from machine_sim.core.collision_engine import CollisionEngine, ProcessIOState
+from machine_sim.core.collision_engine import (
+    CollisionEngine,
+    ProcessIOState,
+    _aabb_tuples_overlap,
+    _compute_world_aabb_tuple,
+)
 from machine_sim.core.geometry_builder import LinkSolid, _make_link_solid, build_link_solid
-from machine_sim.core.kinematic_tree import KinematicTreeSolver
-from machine_sim.core.manifest_schema import MachineManifest
+from machine_sim.core.kinematic_tree import (
+    KinematicState,
+    KinematicTreeSolver,
+    _invert_orthonormal,
+)
+from machine_sim.core.manifest_schema import MachineManifest, VirtualSensorSpec
 from machine_sim.core.virtual_sensors import ProbeTriggerEvent, VirtualSensorEngine
+from machine_sim.drivers.headless_batch import ConservativeCollisionEvaluator
 from machine_sim.drivers.trajectory_player import WORKPIECE_ID, home_axes_for_manifest
 
 _LINK_SOLID_CACHE: Dict[Tuple[str, str], LinkSolid] = {}
@@ -752,6 +762,91 @@ def _match_recovered_flutes_to_recipe(
     return round(best_c0, 6), rec_rel, [round(v, 6) for v in best_ordered_cmds], residuals
 
 
+class _LocalFrameVirtualSensorEngine(VirtualSensorEngine):
+    """Rigid-motion-invariant local-frame contact detector extending `VirtualSensorEngine`.
+
+    Preserves 100% of `VirtualSensorEngine` rising-edge, adaptive `< 0.1 um` bisection,
+    and overtravel logic from frozen `core/virtual_sensors.py`, while transforming only the
+    smaller mesh (the low-triangle probe pad) into the larger mesh's fixed local frame
+    (`Vol((T_target^-1 @ T_sensor * S) ^ W) == Vol((T_sensor * S) ^ (T_target * W))`).
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._solid_meta: Dict[int, Tuple[int, Tuple[float, float, float, float, float, float]]] = {}
+
+    def _meta_for_solid(
+        self, solid: LinkSolid
+    ) -> Tuple[int, Tuple[float, float, float, float, float, float]]:
+        key = id(solid)
+        cached = self._solid_meta.get(key)
+        if cached is not None:
+            return cached
+        c = solid.local_center
+        h = solid.local_half_extents
+        local_aabb = (
+            float(c[0] - h[0]),
+            float(c[1] - h[1]),
+            float(c[2] - h[2]),
+            float(c[0] + h[0]),
+            float(c[1] + h[1]),
+            float(c[2] + h[2]),
+        )
+        meta = (int(solid.manifold.num_tri()), local_aabb)
+        self._solid_meta[key] = meta
+        return meta
+
+    def _detect_contact(
+        self,
+        sensor: VirtualSensorSpec,
+        state: KinematicState,
+        extra_poses: Mapping[str, np.ndarray],
+    ) -> Optional[str]:
+        sensor_pair = self._body_solid_and_pose(sensor.sensor_link, state, extra_poses)
+        if sensor_pair is None:
+            return None
+        sensor_solid, sensor_pose = sensor_pair
+        sensor_aabb = _compute_world_aabb_tuple(
+            sensor_solid.local_center, sensor_solid.local_half_extents, sensor_pose
+        )
+        s_tris, s_local_aabb = self._meta_for_solid(sensor_solid)
+
+        for target_id in self._resolve_target_ids(sensor):
+            target_pair = self._body_solid_and_pose(target_id, state, extra_poses)
+            if target_pair is None:
+                continue
+            target_solid, target_pose = target_pair
+            target_aabb = _compute_world_aabb_tuple(
+                target_solid.local_center, target_solid.local_half_extents, target_pose
+            )
+            if not _aabb_tuples_overlap(sensor_aabb, target_aabb):
+                continue
+
+            t_tris, t_local_aabb = self._meta_for_solid(target_solid)
+            if t_tris >= s_tris:
+                t_s_in_t = _invert_orthonormal(target_pose) @ sensor_pose
+                s_in_t_aabb = _compute_world_aabb_tuple(
+                    sensor_solid.local_center, sensor_solid.local_half_extents, t_s_in_t
+                )
+                if not _aabb_tuples_overlap(s_in_t_aabb, t_local_aabb):
+                    continue
+                sensor_in_target = sensor_solid.manifold.transform(t_s_in_t[:3, :])
+                inter = sensor_in_target ^ target_solid.manifold
+            else:
+                t_t_in_s = _invert_orthonormal(sensor_pose) @ target_pose
+                t_in_s_aabb = _compute_world_aabb_tuple(
+                    target_solid.local_center, target_solid.local_half_extents, t_t_in_s
+                )
+                if not _aabb_tuples_overlap(t_in_s_aabb, s_local_aabb):
+                    continue
+                target_in_sensor = target_solid.manifold.transform(t_t_in_s[:3, :])
+                inter = sensor_solid.manifold ^ target_in_sensor
+
+            if not inter.is_empty() and float(inter.volume()) > 0.0:
+                return target_id
+        return None
+
+
 def _execute_blind_two_station_probe(
     manifest: MachineManifest,
     solids: Mapping[str, LinkSolid],
@@ -763,7 +858,8 @@ def _execute_blind_two_station_probe(
     solver = KinematicTreeSolver(manifest)
     col_engine = CollisionEngine(manifest, solids)
     col_engine.set_dynamic_solid(WORKPIECE_ID, wp_solid, mount_name="workpiece")
-    sensor_engine = VirtualSensorEngine(manifest, solver, solids)
+    col_eval = ConservativeCollisionEvaluator(col_engine, evaluate_watchlist=False)
+    sensor_engine = _LocalFrameVirtualSensorEngine(manifest, solver, solids)
     sensor_engine.set_dynamic_solid(WORKPIECE_ID, wp_solid, mount_name="workpiece")
 
     d_eff = float(tool_recipe.effective_diameter_mm)
@@ -839,7 +935,7 @@ def _execute_blind_two_station_probe(
             or motion_mode in ("rapid", "feed", "probe_x")
             or (len(steps) % 5 == 0)
         ):
-            rep = col_engine.check(solver.solve(q_end, enforce_limits=False), pio)
+            rep = col_eval.check(solver.solve(q_end, enforce_limits=False), pio)
             if rep.has_fatal_crash:
                 critical_crashes += 1
 

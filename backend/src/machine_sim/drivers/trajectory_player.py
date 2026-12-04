@@ -134,7 +134,9 @@ class TrajectoryPlayer:
         self._last_work_to_tool: Optional[np.ndarray] = None
         self._plugin_checkpoints: Dict[int, Dict[str, Any]] = {}
         self.plugin_replay_epoch: int = 0
-        self._synced_stock_obj_id: Optional[int] = None
+        self._synced_stock_obj_id: Optional[Any] = None
+        self._fast_collision: Optional[Any] = None
+        self._fast_collision_sig: Optional[Tuple[Any, ...]] = None
         self._watchlist_uses_workpiece: bool = any(
             WORKPIECE_ID in pair for pair in manifest.collision_rules.watchlist
         )
@@ -187,6 +189,8 @@ class TrajectoryPlayer:
         if collision is not None:
             self.collision = collision
             self._synced_stock_obj_id = None
+            self._fast_collision = None
+            self._fast_collision_sig = None
         if sensors is not None:
             self.sensors = sensors
             self._synced_stock_obj_id = None
@@ -395,6 +399,53 @@ class TrajectoryPlayer:
             self.process_plugin.reset()  # type: ignore[attr-defined]
         self._sync_plugin_stock_to_engines_if_needed()
 
+    def _plugin_stock_token(self) -> Optional[Any]:
+        """Return lightweight stock state token without forcing slab materialization."""
+        if self.process_plugin is None:
+            return None
+        if hasattr(self.process_plugin, "stock_state_token"):
+            try:
+                return getattr(self.process_plugin, "stock_state_token")
+            except Exception:
+                return None
+        if hasattr(self.process_plugin, "stock_manifold"):
+            try:
+                return id(getattr(self.process_plugin, "stock_manifold"))
+            except Exception:
+                return None
+        return None
+
+    def _is_stock_sync_pending(self) -> bool:
+        tok = self._plugin_stock_token()
+        return tok is not None and tok != self._synced_stock_obj_id
+
+    def _collision_cache_signature(self) -> Tuple[Any, ...]:
+        dyn_sig = tuple(
+            (k, id(v[0]), v[1]) for k, v in sorted(self.collision._dynamic_solids.items())
+        )
+        stat_sig = tuple(
+            (k, id(v)) for k, v in sorted(self.collision._static_solids.items())
+        )
+        return (id(self.collision), stat_sig, dyn_sig)
+
+    def _check_collision_fast(
+        self,
+        kin_state: KinematicState,
+        io_state: ProcessIOState,
+    ) -> CollisionReport:
+        """Exact collision & watchlist check accelerated by ConservativeCollisionEvaluator."""
+        if type(self.collision) is not CollisionEngine:
+            return self.collision.check(kin_state, io_state)
+        sig = self._collision_cache_signature()
+        if self._fast_collision is None or self._fast_collision_sig != sig:
+            from machine_sim.drivers.headless_batch import ConservativeCollisionEvaluator
+
+            self._fast_collision = ConservativeCollisionEvaluator(
+                self.collision, evaluate_watchlist=True
+            )
+            self._fast_collision_sig = sig
+        return self._fast_collision.check(kin_state, io_state)
+
     def _sync_plugin_stock_to_engines_if_needed(self) -> None:
         """Synchronize cut workpiece stock solid into CollisionEngine & VirtualSensorEngine."""
         if self.process_plugin is None:
@@ -403,19 +454,18 @@ class TrajectoryPlayer:
             self.process_plugin, "get_link_solid"
         ):
             return
-        try:
-            stock_mf = getattr(self.process_plugin, "stock_manifold")
-        except Exception:
-            return
-        stock_id = id(stock_mf)
-        if stock_id == self._synced_stock_obj_id:
+        tok = self._plugin_stock_token()
+        if tok is None or tok == self._synced_stock_obj_id:
             return
         solid = self.process_plugin.get_link_solid()  # type: ignore[attr-defined]
         if solid is not None:
             self.collision.set_dynamic_solid(WORKPIECE_ID, solid, mount_name="workpiece")
             self.sensors.set_dynamic_solid(WORKPIECE_ID, solid, mount_name="workpiece")
+            if self._fast_collision is not None and type(self.collision) is CollisionEngine:
+                self._fast_collision.refresh_dynamic_solid(WORKPIECE_ID, solid)
+                self._fast_collision_sig = self._collision_cache_signature()
             self.workpiece_solid = solid
-            self._synced_stock_obj_id = stock_id
+            self._synced_stock_obj_id = self._plugin_stock_token()
 
     def _save_checkpoint(self, checkpoint_index: int) -> None:
         if self.process_plugin is None or not hasattr(self.process_plugin, "capture_checkpoint"):
@@ -520,7 +570,9 @@ class TrajectoryPlayer:
         io_armed: set[str] = set()
         prev_axes = self.frames[index - 1].axes if index > 0 else self._start_axes
 
-        if rec.arm_probe or (not rec.spindle_on) or rec.is_rapid or self._watchlist_uses_workpiece:
+        # Defer expensive Trimesh/KDTree stock sync during continuous cutting (`cut_stock ⊆ synced_stock`
+        # is conservative); always flush immediately before probing, spindle-off, or rapid moves.
+        if rec.arm_probe or (not rec.spindle_on) or rec.is_rapid:
             self._sync_plugin_stock_to_engines_if_needed()
 
         latched_info = self._latched_segments.get(rec.segment_index)
@@ -556,7 +608,18 @@ class TrajectoryPlayer:
             is_rapid=rec.is_rapid,
             armed_probes=io_armed,
         )
-        report = self.collision.check(kin_state, io_state)
+        report = self._check_collision_fast(kin_state, io_state)
+
+        # Conservative re-check guard: if stock sync was deferred during active cutting and the
+        # superset stock triggered any CRITICAL / GUARD_TRIP / ADVISORY involving WORKPIECE_STOCK,
+        # flush the exact cut stock immediately and re-evaluate once to prevent false positives.
+        if self._is_stock_sync_pending() and any(
+            ev.level in ("CRITICAL", "GUARD_TRIP", "ADVISORY")
+            and (ev.a == WORKPIECE_ID or ev.b == WORKPIECE_ID)
+            for ev in report.events
+        ):
+            self._sync_plugin_stock_to_engines_if_needed()
+            report = self._check_collision_fast(kin_state, io_state)
 
         # CRIT-01: Convert axis hard-travel limit violations into clean CRITICAL collision events
         # without raising unhandled JointLimitError on /ws/sim!
@@ -591,7 +654,7 @@ class TrajectoryPlayer:
                 for s_i in range(1, n_sub):
                     q_sub = _interpolate_axes(prev_axes, rec.axes, s_i / n_sub)
                     ks_sub = self.solver.solve(q_sub, enforce_limits=False)
-                    rep_sub = self.collision.check(ks_sub, io_state)
+                    rep_sub = self._check_collision_fast(ks_sub, io_state)
                     if rep_sub.has_fatal_crash or rep_sub.has_guard_trip:
                         for ev in rep_sub.events:
                             if ev.level in ("CRITICAL", "GUARD_TRIP"):
@@ -626,6 +689,7 @@ class TrajectoryPlayer:
             plugin_io["is_rapid"] = rec.is_rapid
             plugin_io["frame_index"] = index
             plugin_io["label"] = rec.label
+            plugin_io.setdefault("defer_mesh_data", True)
             rec.process_output = self.process_plugin.step_process(
                 t_prev,
                 t_curr,
@@ -683,11 +747,7 @@ class TrajectoryPlayer:
         # Non-sequential timeline scrub (backward seek, rewind to 0, or forward jump):
         # restore nearest prior checkpoint (< index) and deterministically replay to `index`.
         assert self.process_plugin is not None
-        stock_before_id = (
-            id(getattr(self.process_plugin, "stock_manifold", None))
-            if hasattr(self.process_plugin, "stock_manifold")
-            else None
-        )
+        stock_before_id = self._plugin_stock_token()
         self.plugin_replay_epoch += 1
 
         if index in self._plugin_checkpoints:
@@ -699,11 +759,7 @@ class TrajectoryPlayer:
             self._last_plugin_frame_index = index
             if rec.kin_state is not None:
                 self._last_work_to_tool = rec.kin_state.work_to_tool
-            stock_after_id = (
-                id(getattr(self.process_plugin, "stock_manifold", None))
-                if hasattr(self.process_plugin, "stock_manifold")
-                else None
-            )
+            stock_after_id = self._plugin_stock_token()
             if stock_before_id != stock_after_id and hasattr(self.process_plugin, "get_mesh_data"):
                 rec.process_output = ProcessStepOutput(
                     modified=True,
@@ -745,11 +801,7 @@ class TrajectoryPlayer:
         if (index % 25 == 0) or idx_tool_changed:
             self._save_checkpoint(index)
 
-        stock_after_id = (
-            id(getattr(self.process_plugin, "stock_manifold", None))
-            if hasattr(self.process_plugin, "stock_manifold")
-            else None
-        )
+        stock_after_id = self._plugin_stock_token()
         if (
             stock_before_id != stock_after_id
             and rec.process_output is not None

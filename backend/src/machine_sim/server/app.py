@@ -190,6 +190,19 @@ BINARY_MESH_MIN_INTERVAL_S = 0.06  # ~16.6 Hz throttled binary mesh stream (10-2
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
+def _resolve_certification_targets(
+    resolved_tool: GrinderToolRecipe,
+    raw_targets: Optional[Mapping[str, Any]],
+) -> CertificationTargets:
+    """Merge optional API target overrides onto tool-recipe defaults without polluting `model_fields_set`."""
+    overrides: Dict[str, Any] = {}
+    if raw_targets is not None:
+        for k, v in raw_targets.items():
+            if k == "target_secondary_clearance_deg" or v is not None:
+                overrides[k] = v
+    return CertificationTargets.from_tool_recipe(resolved_tool, **overrides)
+
+
 def _create_m6_plugin(
     category: str,
     workpiece_cfg: Optional[Dict[str, Any]] = None,
@@ -1554,7 +1567,7 @@ class SimSession:
         self._last_m6_frame_index: Optional[int] = None
         self._m6_checkpoints: Dict[int, Dict[str, Any]] = {}
         self._mesh_epoch: int = 0
-        self._synced_stock_obj_id: Optional[int] = None
+        self._synced_stock_obj_id: Optional[Any] = None
         self._last_work_to_tool: np.ndarray = np.eye(4, dtype=np.float64)
         self._plc_prev_axes: Dict[str, float] = {}
         self._plc_in20_latched: bool = False
@@ -1639,17 +1652,30 @@ class SimSession:
         ):
             return
         try:
-            stock_mf = getattr(self.plugin, "stock_manifold")
+            stock_tok: Any = (
+                getattr(self.plugin, "stock_state_token")
+                if hasattr(self.plugin, "stock_state_token")
+                else id(getattr(self.plugin, "stock_manifold"))
+            )
         except Exception:
             return
-        stock_id = id(stock_mf)
-        if stock_id == self._synced_stock_obj_id:
+        if stock_tok == self._synced_stock_obj_id:
             return
         cut_solid = self.plugin.get_link_solid()
         if cut_solid is not None:
             self.collision.set_dynamic_solid(WORKPIECE_ID, cut_solid, mount_name="workpiece")
             self.sensors.set_dynamic_solid(WORKPIECE_ID, cut_solid, mount_name="workpiece")
-            self._synced_stock_obj_id = stock_id
+            final_tok: Any = (
+                getattr(self.plugin, "stock_state_token")
+                if hasattr(self.plugin, "stock_state_token")
+                else id(getattr(self.plugin, "stock_manifold"))
+            )
+            self._synced_stock_obj_id = final_tok
+            if self.player is not None:
+                self.player._synced_stock_obj_id = final_tok
+                if self.player._fast_collision is not None and type(self.collision) is CollisionEngine:
+                    self.player._fast_collision.refresh_dynamic_solid(WORKPIECE_ID, cut_solid)
+                    self.player._fast_collision_sig = self.player._collision_cache_signature()
 
     def _plugin_telemetry(self) -> Tuple[Optional[float], Optional[int]]:
         if self.plugin is None:
@@ -3064,7 +3090,15 @@ class SimSession:
                 if rec.process_output is not None
                 else False
             )
-            self._sync_cut_stock_to_engines_unlocked()
+            # Defer Trimesh/KDTree engine sync during continuous cutting; flush immediately on
+            # probe, spindle-off, rapid move, or terminal frame (TrajectoryPlayer already guards safety).
+            if (
+                rec.arm_probe
+                or (not rec.spindle_on)
+                or rec.is_rapid
+                or idx == len(self.player.frames) - 1
+            ):
+                self._sync_cut_stock_to_engines_unlocked()
 
         self._last_work_to_tool = rec.kin_state.work_to_tool
         removed_vol, mesh_ver = self._plugin_telemetry()
@@ -3110,6 +3144,7 @@ class SimSession:
                     return frame
                 return self._snapshot_pressbrake_unlocked("Paused")
             if self.player is not None and self.cycle_started and self.player.frames:
+                self._sync_cut_stock_to_engines_unlocked()
                 rec = self.player.frames[self.player.cursor]
                 if rec.kin_state is not None and rec.collision_report is not None:
                     removed_vol, mesh_ver = self._plugin_telemetry()
@@ -5141,12 +5176,7 @@ def create_app(
             synced_wheel_tool_ids_set.update(t.tool_id for t in synced)
 
         try:
-            base_targets = CertificationTargets.from_tool_recipe(resolved_tool).model_dump()
-            if body.targets is not None:
-                for k, v in body.targets.items():
-                    if k == "target_secondary_clearance_deg" or v is not None:
-                        base_targets[k] = v
-            resolved_targets = CertificationTargets.model_validate(base_targets)
+            resolved_targets = _resolve_certification_targets(resolved_tool, body.targets)
         except (ValidationError, ValueError, TypeError) as exc:
             raise HTTPException(
                 status_code=400,
@@ -5363,12 +5393,7 @@ def create_app(
                 synced_wheel_tool_ids_set.add(w_worn_def.tool_id)
 
         try:
-            base_targets = CertificationTargets.from_tool_recipe(resolved_tool).model_dump()
-            if body.targets is not None:
-                for k, v in body.targets.items():
-                    if k == "target_secondary_clearance_deg" or v is not None:
-                        base_targets[k] = v
-            resolved_targets = CertificationTargets.model_validate(base_targets)
+            resolved_targets = _resolve_certification_targets(resolved_tool, body.targets)
         except (ValidationError, ValueError, TypeError) as exc:
             raise HTTPException(
                 status_code=400,
@@ -5677,12 +5702,7 @@ def create_app(
                 synced_wheel_tool_ids_set.add(w_worn_def.tool_id)
 
         try:
-            base_targets = CertificationTargets.from_tool_recipe(resolved_tool).model_dump()
-            if body.targets is not None:
-                for k, v in body.targets.items():
-                    if k == "target_secondary_clearance_deg" or v is not None:
-                        base_targets[k] = v
-            resolved_targets = CertificationTargets.model_validate(base_targets)
+            resolved_targets = _resolve_certification_targets(resolved_tool, body.targets)
         except (ValidationError, ValueError, TypeError) as exc:
             raise HTTPException(
                 status_code=400,
@@ -5977,12 +5997,7 @@ def create_app(
                 synced_wheel_tool_ids_set.add(w_worn_def.tool_id)
 
         try:
-            base_targets = CertificationTargets.from_tool_recipe(resolved_tool).model_dump()
-            if body.targets is not None:
-                for k, v in body.targets.items():
-                    if k == "target_secondary_clearance_deg" or v is not None:
-                        base_targets[k] = v
-            resolved_targets = CertificationTargets.model_validate(base_targets)
+            resolved_targets = _resolve_certification_targets(resolved_tool, body.targets)
             plunge_feed = (
                 float(body.plunge_feed_mm_min)
                 if body.plunge_feed_mm_min is not None
@@ -6308,13 +6323,11 @@ def create_app(
             synced_wheel_tool_ids_set.add(w_t2_worn_def.tool_id)
 
         try:
-            resolved_targets_opt: Optional[CertificationTargets] = None
-            if body.targets is not None:
-                base_targets = CertificationTargets.from_tool_recipe(resolved_tool).model_dump()
-                for k, v in body.targets.items():
-                    if k == "target_secondary_clearance_deg" or v is not None:
-                        base_targets[k] = v
-                resolved_targets_opt = CertificationTargets.model_validate(base_targets)
+            resolved_targets_opt: Optional[CertificationTargets] = (
+                _resolve_certification_targets(resolved_tool, body.targets)
+                if body.targets is not None
+                else None
+            )
 
             plunge_feed = (
                 float(body.plunge_feed_mm_min)
@@ -6682,13 +6695,11 @@ def create_app(
             )
 
         try:
-            resolved_targets_opt: Optional[CertificationTargets] = None
-            if body.targets is not None:
-                base_targets = CertificationTargets.from_tool_recipe(resolved_tool).model_dump()
-                for k, v in body.targets.items():
-                    if k == "target_secondary_clearance_deg" or v is not None:
-                        base_targets[k] = v
-                resolved_targets_opt = CertificationTargets.model_validate(base_targets)
+            resolved_targets_opt: Optional[CertificationTargets] = (
+                _resolve_certification_targets(resolved_tool, body.targets)
+                if body.targets is not None
+                else None
+            )
 
             plunge_feed = (
                 float(body.plunge_feed_mm_min)

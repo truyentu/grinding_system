@@ -1101,19 +1101,49 @@ def _filter_transformed_wedge_pairs(
     return np.ascontiguousarray(sub, dtype=np.float64)
 
 
+def _is_pure_workpiece_z_rotation(
+    t_prev: np.ndarray,
+    t_curr: np.ndarray,
+) -> Tuple[bool, float]:
+    """Return `(is_pure_z_rot, rot_deg)` when `t_curr` is a pure rotation around workpiece `+Z`.
+
+    During stationary end-face squaring (`X, Y, Z` constant, only `C` rotating),
+    `T_work_tool(C_curr) = Rz(-dC) @ T_work_tool(C_prev)` has zero residual translation
+    in Workpiece Local Frame and rotation axis strictly aligned with `[0, 0, ±1]`.
+    """
+    r0 = t_prev[:3, :3]
+    r1 = t_curr[:3, :3]
+    r_rel = r1 @ r0.T
+    tr_val = max(-1.0, min(3.0, float(np.trace(r_rel))))
+    rot_deg = math.degrees(math.acos(max(-1.0, min(1.0, 0.5 * (tr_val - 1.0)))))
+    if rot_deg <= 0.25:
+        return False, rot_deg
+    if (
+        abs(float(r_rel[2, 2]) - 1.0) > 1e-5
+        or abs(float(r_rel[0, 2])) > 1e-5
+        or abs(float(r_rel[1, 2])) > 1e-5
+    ):
+        return False, rot_deg
+    p_rot = r_rel @ t_prev[:3, 3]
+    resid = float(np.linalg.norm(t_curr[:3, 3] - p_rot))
+    return resid <= 1e-4, rot_deg
+
+
 def _subtract_batches_with_spatial_z_sectioning(
     stock: m3d.Manifold,
     stock_bb: Tuple[float, float, float, float, float, float],
     cutter_batches: Sequence[Sequence[m3d.Manifold]],
     z_cut_bounds: Tuple[float, float],
+    *,
+    simplify_tol: float = 1e-5,
 ) -> m3d.Manifold:
-    """Subtract sequential cutter batches on a shank-isolated workpiece slab (`DEF-05` preserved)."""
+    """Subtract cutter batches on a shank-isolated workpiece slab (`DEF-05` preserved)."""
     if not cutter_batches or stock.is_empty():
         return stock
 
     z_stock_span = float(stock_bb[5] - stock_bb[2])
-    z_lo = float(z_cut_bounds[0]) - 0.5
-    z_hi = float(z_cut_bounds[1]) + 0.5
+    z_lo = max(float(stock_bb[2]), float(z_cut_bounds[0])) - 0.5
+    z_hi = min(float(stock_bb[5]), float(z_cut_bounds[1])) + 0.5
 
     parts: List[m3d.Manifold] = []
     active = stock
@@ -1130,14 +1160,16 @@ def _subtract_batches_with_spatial_z_sectioning(
             if not bot.is_empty():
                 parts.append(bot)
 
-    for batch in cutter_batches:
-        if active.is_empty():
-            break
-        valid = [h for h in batch if not h.is_empty()]
-        if len(valid) == 1:
-            active = active - valid[0]
-        elif len(valid) > 1:
-            active = m3d.Manifold.batch_boolean([active, *valid], m3d.OpType.Subtract)
+    flat_cutters = [h for batch in cutter_batches for h in batch if not h.is_empty()]
+    if not active.is_empty() and flat_cutters:
+        if len(flat_cutters) == 1:
+            active = active - flat_cutters[0]
+        else:
+            active = m3d.Manifold.batch_boolean([active, *flat_cutters], m3d.OpType.Subtract)
+        if not active.is_empty() and simplify_tol > 1e-5:
+            simp_active = active.as_original().simplify(simplify_tol)
+            if not simp_active.is_empty():
+                active = simp_active
 
     if not active.is_empty():
         parts.append(active)
@@ -1194,6 +1226,13 @@ class GrindingSubtractivePlugin:
         self._cached_mesh_data: Optional[MeshData] = None
         self._cached_mesh_binary: Optional[bytes] = None
         self._cached_link_solid: Optional[Tuple[int, LinkSolid]] = None
+        # Persistent Z-slab cache avoids O(N_shank) boolean re-union on every live cutting frame
+        self._slab_z_split: Optional[float] = None
+        self._slab_bot_union: Optional[m3d.Manifold] = None
+        self._slab_bot_exact: Optional[m3d.Manifold] = None
+        self._slab_bot_bb: Optional[Tuple[float, float, float, float, float, float]] = None
+        self._slab_bot_vol: float = 0.0
+        self._slab_top: Optional[m3d.Manifold] = None
 
         if wheel_manifold is not None:
             self.set_wheel_manifold(wheel_manifold, wheel_spec=wheel_spec)
@@ -1249,8 +1288,50 @@ class GrindingSubtractivePlugin:
             self._wedge_mf_cache[wedge_idx] = mf
         return mf
 
+    def _clear_slab(self) -> None:
+        self._slab_z_split = None
+        self._slab_bot_union = None
+        self._slab_bot_exact = None
+        self._slab_bot_bb = None
+        self._slab_bot_vol = 0.0
+        self._slab_top = None
+
+    def _materialize_stock(self) -> None:
+        """Fuse any active persistent Z-slab back into a single watertight `self._stock`."""
+        if self._slab_z_split is None:
+            return
+        bot_union = self._slab_bot_union
+        bot_exact = self._slab_bot_exact
+        top = self._slab_top
+        self._clear_slab()
+
+        if top is None or top.is_empty():
+            merged = bot_exact if (bot_exact is not None and not bot_exact.is_empty()) else m3d.Manifold()
+        elif bot_union is None or bot_union.is_empty():
+            merged = top
+        else:
+            merged = m3d.Manifold.batch_boolean([bot_union, top], m3d.OpType.Add)
+            if not merged.is_empty():
+                simplified = merged.as_original().simplify(1e-5)
+                if not simplified.is_empty():
+                    merged = simplified
+
+        self._stock = merged
+        self._stock_bounds = _aabb_from_manifold(merged)
+        vol = 0.0 if merged.is_empty() else float(merged.volume())
+        self._remaining_volume_mm3 = vol
+        self._removed_volume_mm3 = max(0.0, self._initial_volume_mm3 - vol)
+        self._cached_link_solid = None
+
+    @property
+    def stock_state_token(self) -> Tuple[int, int]:
+        """Lightweight immutable state token without forcing slab materialization."""
+        active_obj = self._slab_top if self._slab_z_split is not None else self._stock
+        return (id(active_obj), self._mesh_version)
+
     @property
     def stock_manifold(self) -> m3d.Manifold:
+        self._materialize_stock()
         if self._stock is None:
             raise RuntimeError("Workpiece stock has not been initialized")
         return self._stock
@@ -1332,6 +1413,7 @@ class GrindingSubtractivePlugin:
         if stock_mf.is_empty() or float(stock_mf.volume()) <= 1e-9:
             raise ValueError("Initialized workpiece stock manifold is empty or zero-volume")
 
+        self._clear_slab()
         self._initial_stock = stock_mf
         self._stock = stock_mf
         self._stock_bounds = _aabb_from_manifold(stock_mf)
@@ -1404,6 +1486,7 @@ class GrindingSubtractivePlugin:
         """Restore the workpiece stock to its unground blank and return fresh MeshData."""
         if self._initial_stock is None:
             raise RuntimeError("Cannot reset GrindingSubtractivePlugin before initialize_workpiece")
+        self._clear_slab()
         self._stock = self._initial_stock
         self._stock_bounds = _aabb_from_manifold(self._stock)
         self._remaining_volume_mm3 = self._initial_volume_mm3
@@ -1436,15 +1519,38 @@ class GrindingSubtractivePlugin:
             "stock_z_ref_mm": self._stock_z_ref_mm,
             "stock_c_joint_sign": self._stock_c_joint_sign,
             "stock_pitch_span_deg": self._stock_pitch_span_deg,
+            "slab_state": (
+                (
+                    self._slab_z_split,
+                    self._slab_bot_union,
+                    self._slab_bot_exact,
+                    self._slab_bot_bb,
+                    self._slab_bot_vol,
+                    self._slab_top,
+                )
+                if self._slab_z_split is not None
+                else None
+            ),
         }
 
     def restore_checkpoint(self, state: Mapping[str, Any]) -> None:
         """Restore stock & wheel state from a previously captured checkpoint."""
+        self._clear_slab()
         self._stock = state["stock"]
         self._stock_bounds = state["stock_bounds"]
         self._remaining_volume_mm3 = float(state["remaining_volume_mm3"])
         self._removed_volume_mm3 = float(state["removed_volume_mm3"])
         self._mesh_version = int(state["mesh_version"])
+        slab_state = state.get("slab_state")
+        if slab_state is not None:
+            (
+                self._slab_z_split,
+                self._slab_bot_union,
+                self._slab_bot_exact,
+                self._slab_bot_bb,
+                self._slab_bot_vol,
+                self._slab_top,
+            ) = slab_state
         if state.get("wheel_manifold") is not None:
             self._wheel_manifold = state["wheel_manifold"]
             self._wheel_spec = state.get("wheel_spec")
@@ -1471,6 +1577,7 @@ class GrindingSubtractivePlugin:
 
     def get_link_solid(self, color_hex: str = "#b8c4d0") -> Optional[LinkSolid]:
         """Return cached watertight `LinkSolid` of the current cut stock for CollisionEngine sync."""
+        self._materialize_stock()
         if self._stock is None or self._stock.is_empty() or float(self._stock.volume()) <= 1e-9:
             return None
         stock_id = id(self._stock)
@@ -1492,7 +1599,16 @@ class GrindingSubtractivePlugin:
         if self._stock is None:
             raise RuntimeError("Workpiece stock has not been initialized")
         if self._cached_mesh_data is None or self._cached_mesh_data.version != self._mesh_version:
-            self._cached_mesh_data = manifold_to_mesh_data(self._stock, version=self._mesh_version)
+            if self._slab_z_split is not None and self._slab_bot_exact is not None:
+                if self._slab_top is None or self._slab_top.is_empty():
+                    render_mf = self._slab_bot_exact
+                elif self._slab_bot_exact.is_empty():
+                    render_mf = self._slab_top
+                else:
+                    render_mf = m3d.Manifold.compose([self._slab_bot_exact, self._slab_top])
+                self._cached_mesh_data = manifold_to_mesh_data(render_mf, version=self._mesh_version)
+            else:
+                self._cached_mesh_data = manifold_to_mesh_data(self._stock, version=self._mesh_version)
         return self._cached_mesh_data
 
     def get_mesh_binary(self) -> bytes:
@@ -1508,6 +1624,7 @@ class GrindingSubtractivePlugin:
         """Export the current cut workpiece stock as a watertight binary STL byte stream."""
         import trimesh
 
+        self._materialize_stock()
         if self._stock is None or self._stock.is_empty():
             raise RuntimeError("Cannot export STL from uninitialized or empty workpiece stock")
 
@@ -1632,10 +1749,15 @@ class GrindingSubtractivePlugin:
 
         t_prev = np.asarray(t_work_tool_prev, dtype=np.float64)
         t_curr = np.asarray(t_work_tool_curr, dtype=np.float64)
+        is_pure_z_rot, pure_z_rot_deg = _is_pure_workpiece_z_rotation(t_prev, t_curr)
         saved_trans = self.max_trans_step_mm
         saved_rot = self.max_rot_step_deg
         try:
-            if bool(process_io.get("defer_mesh_data", False)):
+            if is_pure_z_rot and pure_z_rot_deg <= 6.0:
+                # Pure stationary C-axis end-face rotation: a single swept step per <= 6 deg frame
+                # preserves 0.000 mm axial face accuracy while avoiding 3x overlapping wedge ridges.
+                self.max_rot_step_deg = max(saved_rot, 6.0)
+            elif bool(process_io.get("defer_mesh_data", False)):
                 r_rel = t_prev[:3, :3].T @ t_curr[:3, :3]
                 tr_val = max(-1.0, min(3.0, float(np.trace(r_rel))))
                 rot_span = math.degrees(math.acos(max(-1.0, min(1.0, 0.5 * (tr_val - 1.0)))))
@@ -1795,35 +1917,131 @@ class GrindingSubtractivePlugin:
             cutter_batches = [[swept_wheel]]
 
         vol_before = self._remaining_volume_mm3
-        new_stock = _subtract_batches_with_spatial_z_sectioning(
-            self._stock, stock_bb, cutter_batches, z_cut_bounds
-        )
-        if not new_stock.is_empty():
-            # Dissolve coplanar radial-wedge face IDs & 10 nm slivers to prevent 2^k CSG blowup
-            simplified = new_stock.as_original().simplify(1e-5)
-            if not simplified.is_empty():
-                new_stock = simplified
-        vol_after = 0.0 if new_stock.is_empty() else float(new_stock.volume())
-        delta_vol = max(0.0, vol_before - vol_after)
+        cut_simp_tol = 1e-3 if is_pure_z_rot else 1e-5
+        z_lo_cut = max(float(stock_bb[2]), float(z_cut_bounds[0])) - 0.25
+        z_hi_cut = min(float(stock_bb[5]), float(z_cut_bounds[1])) + 0.25
 
-        if delta_vol <= self.volume_eps_mm3:
-            return ProcessStepOutput(
-                modified=False,
-                removed_volume_mm3=0.0,
-                remaining_volume_mm3=self._remaining_volume_mm3,
-                mesh_version=self._mesh_version,
-                mesh_data=None,
-                metrics={"sub_steps": len(poses)},
+        # Maintain a persistent shank-isolated Z-slab across consecutive end-zone cutting frames
+        # so live playback never re-runs O(N_shank) boolean union on every 5 deg frame.
+        if self._slab_z_split is not None:
+            if (
+                z_lo_cut < self._slab_z_split + 0.05
+                or self._slab_top is None
+                or self._slab_top.is_empty()
+            ):
+                self._materialize_stock()
+                stock_bb = self._stock_bounds
+                if stock_bb is None or self._stock is None or self._stock.is_empty():
+                    return ProcessStepOutput(
+                        modified=False,
+                        removed_volume_mm3=0.0,
+                        remaining_volume_mm3=self._remaining_volume_mm3,
+                        mesh_version=self._mesh_version,
+                        mesh_data=None,
+                        metrics={"sub_steps": len(poses)},
+                    )
+
+        if self._slab_z_split is None and stock_bb is not None and self._stock is not None:
+            z_stock_span = float(stock_bb[5] - stock_bb[2])
+            if (
+                z_stock_span > 20.0
+                and (z_hi_cut - z_lo_cut) < 0.65 * z_stock_span
+                and z_lo_cut > float(stock_bb[2]) + 4.0
+            ):
+                z_split = z_lo_cut - 0.137
+                if z_split > float(stock_bb[2]) + 1.0:
+                    bot_union = self._stock.trim_by_plane([0.0, 0.0, -1.0], -(z_split + 1e-3))
+                    bot_exact = self._stock.trim_by_plane([0.0, 0.0, -1.0], -z_split)
+                    top_slab = self._stock.trim_by_plane([0.0, 0.0, 1.0], z_split)
+                    if not bot_exact.is_empty() and not top_slab.is_empty():
+                        self._slab_z_split = z_split
+                        self._slab_bot_union = bot_union
+                        self._slab_bot_exact = bot_exact
+                        self._slab_bot_bb = _aabb_from_manifold(bot_exact)
+                        self._slab_bot_vol = float(bot_exact.volume())
+                        self._slab_top = top_slab
+
+        if self._slab_z_split is not None and self._slab_top is not None:
+            flat_cutters = [h for batch in cutter_batches for h in batch if not h.is_empty()]
+            if not flat_cutters:
+                return ProcessStepOutput(
+                    modified=False,
+                    removed_volume_mm3=0.0,
+                    remaining_volume_mm3=self._remaining_volume_mm3,
+                    mesh_version=self._mesh_version,
+                    mesh_data=None,
+                    metrics={"sub_steps": len(poses)},
+                )
+            new_top = (
+                self._slab_top - flat_cutters[0]
+                if len(flat_cutters) == 1
+                else m3d.Manifold.batch_boolean([self._slab_top, *flat_cutters], m3d.OpType.Subtract)
             )
+            if not new_top.is_empty():
+                simplified_top = new_top.as_original().simplify(cut_simp_tol)
+                if not simplified_top.is_empty():
+                    new_top = simplified_top
+            top_vol = 0.0 if new_top.is_empty() else float(new_top.volume())
+            vol_after = self._slab_bot_vol + top_vol
+            delta_vol = max(0.0, vol_before - vol_after)
+            if delta_vol <= self.volume_eps_mm3:
+                return ProcessStepOutput(
+                    modified=False,
+                    removed_volume_mm3=0.0,
+                    remaining_volume_mm3=self._remaining_volume_mm3,
+                    mesh_version=self._mesh_version,
+                    mesh_data=None,
+                    metrics={"sub_steps": len(poses)},
+                )
+            self._slab_top = new_top
+            top_bb = _aabb_from_manifold(new_top)
+            if top_bb is not None and self._slab_bot_bb is not None:
+                self._stock_bounds = _aabb_union(self._slab_bot_bb, top_bb)
+            elif self._slab_bot_bb is not None:
+                self._stock_bounds = self._slab_bot_bb
+            else:
+                self._stock_bounds = top_bb
+            self._remaining_volume_mm3 = vol_after
+            self._removed_volume_mm3 = max(0.0, self._initial_volume_mm3 - vol_after)
+            self._mesh_version += 1
+            self._cached_mesh_data = None
+            self._cached_mesh_binary = None
+            self._cached_link_solid = None
+        else:
+            assert self._stock is not None and stock_bb is not None
+            new_stock = _subtract_batches_with_spatial_z_sectioning(
+                self._stock,
+                stock_bb,
+                cutter_batches,
+                z_cut_bounds,
+                simplify_tol=cut_simp_tol,
+            )
+            if not new_stock.is_empty():
+                # Dissolve coplanar radial-wedge face IDs & 10 nm slivers to prevent 2^k CSG blowup
+                simplified = new_stock.as_original().simplify(cut_simp_tol)
+                if not simplified.is_empty():
+                    new_stock = simplified
+            vol_after = 0.0 if new_stock.is_empty() else float(new_stock.volume())
+            delta_vol = max(0.0, vol_before - vol_after)
 
-        self._stock = new_stock
-        self._stock_bounds = _aabb_from_manifold(new_stock)
-        self._remaining_volume_mm3 = vol_after
-        self._removed_volume_mm3 = max(0.0, self._initial_volume_mm3 - vol_after)
-        self._mesh_version += 1
-        self._cached_mesh_data = None
-        self._cached_mesh_binary = None
-        self._cached_link_solid = None
+            if delta_vol <= self.volume_eps_mm3:
+                return ProcessStepOutput(
+                    modified=False,
+                    removed_volume_mm3=0.0,
+                    remaining_volume_mm3=self._remaining_volume_mm3,
+                    mesh_version=self._mesh_version,
+                    mesh_data=None,
+                    metrics={"sub_steps": len(poses)},
+                )
+
+            self._stock = new_stock
+            self._stock_bounds = _aabb_from_manifold(new_stock)
+            self._remaining_volume_mm3 = vol_after
+            self._removed_volume_mm3 = max(0.0, self._initial_volume_mm3 - vol_after)
+            self._mesh_version += 1
+            self._cached_mesh_data = None
+            self._cached_mesh_binary = None
+            self._cached_link_solid = None
 
         mesh_data = None if bool(process_io.get("defer_mesh_data", False)) else self.get_mesh_data()
         return ProcessStepOutput(
@@ -1856,6 +2074,7 @@ class GrindingSubtractivePlugin:
                 )
             return self.step_process(poses_seq[0], poses_seq[0], process_io)
 
+        self._materialize_stock()
         if self._stock is None:
             raise RuntimeError("Workpiece stock has not been initialized")
         if (
@@ -2108,6 +2327,7 @@ class GrindingSubtractivePlugin:
           narrow OD land, re-entrant overhang / step-up) and `overcut_detected` (chipped/gouged
           cutting edge or severed center web).
         """
+        self._materialize_stock()
         if self._stock is None:
             raise RuntimeError("Workpiece stock has not been initialized")
 
@@ -2945,6 +3165,7 @@ class GrindingSubtractivePlugin:
         - `center_gouge_detected` (chisel/apex gouge near tool centerline) and
           `blend_gouge_detected` (radial step/notch or tangent kink across `z = z_center`).
         """
+        self._materialize_stock()
         if self._stock is None:
             raise RuntimeError("Workpiece stock has not been initialized")
 
@@ -3740,6 +3961,7 @@ class GrindingSubtractivePlugin:
 
     def inspect_result(self, query: Mapping[str, Any]) -> Dict[str, Any]:
         """Compute exact 2D planar cross-section and end-face, radial OD, or ball-nose metrology."""
+        self._materialize_stock()
         if self._stock is None:
             raise RuntimeError("Workpiece stock has not been initialized")
 

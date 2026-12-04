@@ -2639,6 +2639,7 @@ export const App: React.FC = () => {
                   </div>
                   <input
                     type="range"
+                    aria-label={`Jog Axis ${axisName}`}
                     min={min}
                     max={max}
                     step={jogStep}
@@ -3142,6 +3143,7 @@ export const App: React.FC = () => {
 
           <input
             type="range"
+            aria-label="Simulation Timeline Scrubber"
             min={0}
             max={maxFrameIdx}
             disabled={!activeSimState || activeSimState.total_frames === 0}

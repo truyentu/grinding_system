@@ -396,6 +396,7 @@ def _calibrate_two_pass_helical_od_on_wheel2(
     dz_chord_comp_mm: float,
     x_w0_mm: float,
     y_w0_mm: float,
+    min_pitch_deg: Optional[float] = None,
 ) -> Tuple[
     Tuple[float, float, float, float],
     Tuple[float, float, float, float],
@@ -405,6 +406,19 @@ def _calibrate_two_pass_helical_od_on_wheel2(
 
     k_h = math.tan(math.radians(beta_deg)) / max(0.5, r_tool_mm)
     tight_small_4f = abs(k_h) > 0.25 and int(num_flutes) >= 4
+    steep_large_56f = (
+        (int(num_flutes) >= 5 and abs(beta_deg) >= 39.5)
+        or (int(num_flutes) >= 6 and r_tool_mm >= 8.0 and abs(beta_deg) >= 36.5)
+        or (int(num_flutes) >= 6 and r_tool_mm >= 9.0 and abs(beta_deg) >= 30.0)
+        or (int(num_flutes) == 5 and r_tool_mm >= 9.0 and abs(beta_deg) >= 36.5)
+    )
+    mid_helix_6f = (
+        int(num_flutes) >= 6
+        and not tight_small_4f
+        and not steep_large_56f
+        and 4.8 <= r_tool_mm < 7.5
+        and abs(beta_deg) >= 25.0
+    )
     use_spacer_edge = (
         int(num_flutes) >= 2
         and (float(r_wheel2_mm) - float(r_wheel1_mm)) >= 0.85
@@ -412,8 +426,17 @@ def _calibrate_two_pass_helical_od_on_wheel2(
     )
     narrow_kink = (float(alpha2_deg) - float(alpha1_deg)) <= 11.5 and r_tool_mm >= 4.5
     dxs = np.linspace(-18.0, 18.0, 1441, dtype=np.float64)[:, None]
-    u_max_grid = min(0.95 * r_tool_mm, w1_mm + w2_mm + 0.55)
-    n_u = 80
+    dxs_1d = dxs[:, 0]
+    zb_base_1d = np.sqrt(np.maximum(0.0, r_wheel2_mm * r_wheel2_mm - dxs_1d * dxs_1d))
+    adj_pitch_rad = math.radians(
+        float(min_pitch_deg)
+        if min_pitch_deg is not None
+        else (360.0 / float(max(1, int(num_flutes))))
+    )
+    u_max_grid = min(
+        0.95 * r_tool_mm, w1_mm + w2_mm + (0.75 if mid_helix_6f else 0.55)
+    )
+    n_u = 96 if mid_helix_6f else 80
     us = np.linspace(0.0, max(0.35, u_max_grid), n_u, dtype=np.float64)[None, :]
     v_cyl = np.sqrt(np.maximum(0.0, r_tool_mm * r_tool_mm - us[0] * us[0]))
     min_land_req = min(0.18, 0.55 * w1_mm)
@@ -451,12 +474,6 @@ def _calibrate_two_pass_helical_od_on_wheel2(
         yb = ub * math.cos(ar) - vb * math.sin(ar)
         mt = k_h * yt
         raw_dxs = r_wheel2_mm * mt / math.sqrt(1.0 + mt * mt)
-        steep_large_56f = (
-            (int(num_flutes) >= 5 and abs(beta_deg) >= 39.5)
-            or (int(num_flutes) >= 6 and r_tool_mm >= 8.0 and abs(beta_deg) >= 36.5)
-            or (int(num_flutes) >= 6 and r_tool_mm >= 9.0 and abs(beta_deg) >= 30.0)
-            or (int(num_flutes) == 5 and r_tool_mm >= 9.0 and abs(beta_deg) >= 36.5)
-        )
         if tight_small_4f:
             if int(num_flutes) >= 6:
                 eff_max_dx = (0.05 if r_tool_mm <= 2.3 else 0.18) if _is_sec else (0.45 if r_tool_mm <= 2.3 else 0.72)
@@ -467,6 +484,74 @@ def _calibrate_two_pass_helical_od_on_wheel2(
                 eff_max_dx = (0.075 if _is_sec else 0.135) * r_tool_mm
             else:
                 eff_max_dx = ((0.31 if _is_sec else 0.355) if int(num_flutes) >= 6 else 0.46) * r_tool_mm
+        elif mid_helix_6f:
+            # Exact analytical adjacent-flute clearance guard (`< 0.3 ms`):
+            # keep full `raw_dxs` whenever clear, or bisect `|dxs_p|` down until the
+            # Wheel #2 bottom lobe has >= 25 um strict positive clearance from adjacent edges.
+            def _eval_pose_and_adj_pen(dxs_try: float) -> Tuple[float, float, float]:
+                qz_t = zt + math.sqrt(max(1.0, r_wheel2_mm * r_wheel2_mm - dxs_try * dxs_try))
+                y_loc_t = (
+                    (w_wheel2_mm - sp_margin - max(ya, yb))
+                    if use_spacer_edge
+                    else (y_contact_fb - yt)
+                )
+                cs_t = ar + k_h * (dxs_1d - dxs_try)
+                zb_t = qz_t - zb_base_1d
+                ok_t = np.cos(cs_t) > 0.20
+                vc_t = np.where(
+                    ok_t,
+                    (zb_t - ua * np.sin(cs_t)) / np.maximum(0.20, np.cos(cs_t)),
+                    999.0,
+                )
+                yat_t = y_loc_t + ua * np.cos(cs_t) - vc_t * np.sin(cs_t)
+                vam_t = float(
+                    np.min(
+                        np.where(
+                            ok_t & (yat_t >= 0.0) & (yat_t <= w_wheel2_mm) & (vc_t > 0.0),
+                            vc_t,
+                            999.0,
+                        )
+                    )
+                )
+                if vam_t < 900.0:
+                    qz_t += (va - vam_t) * math.cos(ar)
+                zb_chk = qz_t - zb_base_1d
+                max_p = -999.0
+                for sgn_a in (-1.0, 1.0):
+                    ang_a = ar + sgn_a * adj_pitch_rad + k_h * (dxs_1d - dxs_try)
+                    ya_a = y_loc_t - r_tool_mm * np.sin(ang_a)
+                    za_a = r_tool_mm * np.cos(ang_a)
+                    in_w_a = (ya_a >= 0.0) & (ya_a <= w_wheel2_mm) & (za_a > 0.0)
+                    if np.any(in_w_a):
+                        max_p = max(max_p, float(np.max(za_a[in_w_a] - zb_chk[in_w_a])))
+                return y_loc_t, qz_t, max_p
+
+            y_wp_loc, qz0, pen_adj = _eval_pose_and_adj_pen(raw_dxs)
+            dxs_p = raw_dxs
+            if pen_adj > -0.025:
+                lo_s, hi_s = 0.0, 1.0
+                for _ in range(8):
+                    mid_s = 0.5 * (lo_s + hi_s)
+                    y_m, qz_m, pen_m = _eval_pose_and_adj_pen(mid_s * raw_dxs)
+                    if pen_m <= -0.025:
+                        lo_s = mid_s
+                        y_wp_loc, qz0, pen_adj, dxs_p = y_m, qz_m, pen_m, mid_s * raw_dxs
+                    else:
+                        hi_s = mid_s
+                if pen_adj > -0.025:
+                    y_wp_loc, qz0, _ = _eval_pose_and_adj_pen(lo_s * raw_dxs)
+                    dxs_p = lo_s * raw_dxs
+
+            cs = ar + k_h * (dxs - dxs_p)
+            zb = qz0 - np.sqrt(np.maximum(0.0, r_wheel2_mm * r_wheel2_mm - dxs * dxs))
+            ok_c = np.cos(cs) > 0.20
+            vc = np.where(ok_c, (zb - us * np.sin(cs)) / np.maximum(0.20, np.cos(cs)), 999.0)
+            yat = y_wp_loc + us * np.cos(cs) - vc * np.sin(cs)
+            v_prof = np.min(
+                np.where(ok_c & (yat >= 0.0) & (yat <= w_wheel2_mm) & (vc > 0.0), vc, 999.0),
+                axis=0,
+            )
+            return (y_w0_mm + y_wp_loc, float(qz0), 90.0 + ac_deg, x_w0_mm + dxs_p), v_prof
         else:
             eff_max_dx = max_dxs_abs
         dxs_p = max(-eff_max_dx, min(eff_max_dx, raw_dxs))
@@ -1896,6 +1981,25 @@ def synthesize_mr_ae20_dualwheel_cam(
                 )
             elif min_pitch >= 63.0 and r_tool >= 8.5 and abs(helix_deg) >= 39.5:
                 w1_od = round(max(w1_od, 0.098 * r_tool), 4)
+    elif (
+        min_pitch < 63.0
+        and 4.8 <= r_tool < 7.5
+        and 25.0 <= abs(helix_deg) < 39.5
+        and not explicit_od_sec_target
+    ):
+        # Interference-free helical OD secondary envelope on fixed-90-deg 6-flute Ø10..14 tools:
+        # At Ø10 β<=32.5° the self-bisecting adjacent-flute guard achieves the full 20° secondary
+        # when calibrated at solve target 17.0°; larger/steeper tools adapt cleanly to alpha2_mid_cap.
+        alpha2_mid_cap = round(
+            max(
+                alpha1_od + 5.2,
+                17.0 - 0.90 * max(0.0, r_tool - 5.0) - 0.30 * max(0.0, abs(helix_deg) - 30.0),
+            ),
+            2,
+        )
+        alpha2_od_solve = min(alpha2_od_solve, alpha2_mid_cap)
+        if not (r_tool < 5.5 and abs(helix_deg) <= 32.5):
+            alpha2_od = min(alpha2_od, alpha2_mid_cap)
     z_hel_start = 0.0
     z_hel_end = measured_stickout
     radial_z_slices: List[float] = []
@@ -2020,6 +2124,7 @@ def synthesize_mr_ae20_dualwheel_cam(
                 dz_chord_comp_mm=0.0,
                 x_w0_mm=x_w0,
                 y_w0_mm=y_w0,
+                min_pitch_deg=min_pitch,
             )
         else:
             v0_od = r_tool - 0.0012

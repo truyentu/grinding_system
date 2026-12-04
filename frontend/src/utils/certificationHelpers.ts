@@ -1066,3 +1066,36 @@ export function formatMrAe20DualWheelMetrics(
     ...(odChamferLabel ? { odChamferLabel } : {}),
   };
 }
+
+export interface RecommendedFluteTargets {
+  targetLandWidthMm: number;
+  targetSecondaryClearanceDeg: number;
+}
+
+/**
+ * Compute physically feasible default primary land width & secondary clearance angle
+ * when overriding flute count (2..6 flutes) in Studio, matching `operatorHmiHelpers.ts`.
+ */
+export function computeRecommendedTargetsForFluteCount(
+  diameterMm: number,
+  fluteCount: number,
+): RecommendedFluteTargets {
+  const diam = Math.max(
+    2,
+    Math.min(32, Number.isFinite(diameterMm) && diameterMm > 0 ? diameterMm : 10),
+  );
+  const count = Math.max(
+    1,
+    Math.trunc(Number.isFinite(fluteCount) && fluteCount > 0 ? fluteCount : 4),
+  );
+  const landRatio = count >= 5 ? 0.082 : 0.095;
+  const landCap = count >= 5 ? 0.95 : 1.15;
+  const targetLandWidthMm =
+    Math.round(Math.max(0.42, Math.min(landCap, landRatio * diam)) * 10000) /
+    10000;
+  const targetSecondaryClearanceDeg = diam >= 16.0 && count >= 4 ? 18.0 : 20.0;
+  return {
+    targetLandWidthMm,
+    targetSecondaryClearanceDeg,
+  };
+}
