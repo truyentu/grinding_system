@@ -1,0 +1,12 @@
+{
+  "name": "6mm 2-Flute",
+  "diameter": 6.0,
+  "num_flutes": 2,
+  "flute_length": 15.0,
+  "overall_length": 57.0,
+  "shank_diameter": 6.0,
+  "helix_angle": 30.0,
+  "primary_clearance": 10.0,
+  "secondary_clearance": 22.0,
+  "primary_land_width": 0.8
+}

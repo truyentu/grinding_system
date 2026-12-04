@@ -1,0 +1,57 @@
+# Grinding Control - Configuration
+# Copy this file to config.yaml and modify as needed
+
+machine:
+  name: "4-Axis Tool Grinder"
+  controller: "mach3"  # mach3 or mach4
+
+  axes:
+    x:
+      min: -150.0
+      max: 150.0
+      home: 0.0
+    y:
+      min: -100.0
+      max: 100.0
+      home: 0.0
+    z:
+      min: -100.0
+      max: 100.0
+      home: 50.0
+    a:
+      min: 0.0
+      max: 360.0
+      home: 0.0
+
+  safe_z: 50.0
+  rapid_rate: 5000.0  # mm/min
+
+probe:
+  type: "touch"
+  position:
+    x: 100.0
+    y: 0.0
+    z: 50.0
+  diameter: 4.0  # mm
+  feed_rate: 100.0  # mm/min
+
+wheel:
+  default_diameter: 125.0  # mm
+  default_width: 15.0  # mm
+  default_speed: 3500  # RPM
+
+grinding:
+  default_depth_of_cut: 0.05  # mm per pass
+  default_feed_rate: 200.0  # mm/min
+  default_plunge_rate: 50.0  # mm/min
+  spark_out_passes: 2
+  coolant_enabled: true
+
+paths:
+  gcode_output: "./output"
+  tool_library: "./resources/tool_library"
+
+ui:
+  window_width: 1280
+  window_height: 800
+  theme: "dark"  # dark or light

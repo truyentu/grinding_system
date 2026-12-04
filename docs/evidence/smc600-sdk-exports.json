@@ -1,0 +1,292 @@
+{
+  "date": "2026-11-08",
+  "method": "Read PE export-name tables as bytes; SHA-256. DLLs not loaded. Exports do not establish firmware capability.",
+  "dlls": [
+    {
+      "path": "smc606 docs/SMC608-BAS_DLL/LTSMC_DLL_32_20210514/LTSMC.dll",
+      "sha256": "432be5d83781c0d219c22429ecac90336ba161f725e979c680860ee4acec0f31",
+      "architecture": "PE32 x86",
+      "exportCount": 1014,
+      "requiredSymbols": [
+        {
+          "name": "smc_set_vector_profile_unit",
+          "exports": [
+            "smc_set_vector_profile_unit"
+          ]
+        },
+        {
+          "name": "smc_line_unit",
+          "exports": [
+            "smc_line_unit"
+          ]
+        },
+        {
+          "name": "smc_conti_line_unit",
+          "exports": [
+            "smc_conti_line_unit"
+          ]
+        },
+        {
+          "name": "smc_pvt_table_unit",
+          "exports": [
+            "smc_pvt_table_unit"
+          ]
+        },
+        {
+          "name": "smc_pvt_move",
+          "exports": [
+            "smc_pvt_move"
+          ]
+        },
+        {
+          "name": "smc_set_ltc_mode",
+          "exports": [
+            "smc_set_ltc_mode"
+          ]
+        },
+        {
+          "name": "smc_set_latch_mode",
+          "exports": [
+            "smc_set_latch_mode"
+          ]
+        },
+        {
+          "name": "smc_reset_latch_flag",
+          "exports": [
+            "smc_reset_latch_flag"
+          ]
+        },
+        {
+          "name": "smc_get_latch_flag",
+          "exports": [
+            "smc_get_latch_flag"
+          ]
+        },
+        {
+          "name": "smc_get_latch_value_unit",
+          "exports": [
+            "smc_get_latch_value_unit"
+          ]
+        },
+        {
+          "name": "smc_ltc_set_mode",
+          "exports": [
+            "smc_ltc_set_mode"
+          ]
+        },
+        {
+          "name": "smc_ltc_get_mode",
+          "exports": [
+            "smc_ltc_get_mode"
+          ]
+        },
+        {
+          "name": "smc_ltc_set_source",
+          "exports": [
+            "smc_ltc_set_source"
+          ]
+        },
+        {
+          "name": "smc_ltc_get_source",
+          "exports": [
+            "smc_ltc_get_source"
+          ]
+        },
+        {
+          "name": "smc_ltc_reset",
+          "exports": [
+            "smc_ltc_reset"
+          ]
+        },
+        {
+          "name": "smc_ltc_get_number",
+          "exports": [
+            "smc_ltc_get_number"
+          ]
+        },
+        {
+          "name": "smc_ltc_get_value_unit",
+          "exports": [
+            "smc_ltc_get_value_unit"
+          ]
+        },
+        {
+          "name": "smc_set_axis_io_map",
+          "exports": [
+            "smc_set_axis_io_map"
+          ]
+        },
+        {
+          "name": "smc_set_io_dstp_mode",
+          "exports": [
+            "smc_set_io_dstp_mode"
+          ]
+        },
+        {
+          "name": "smc_get_io_dstp_mode",
+          "exports": [
+            "smc_get_io_dstp_mode"
+          ]
+        },
+        {
+          "name": "smc_set_dec_stop_time",
+          "exports": [
+            "smc_set_dec_stop_time"
+          ]
+        }
+      ]
+    },
+    {
+      "path": "smc606 docs/SMC608-BAS_DLL/LTSMC_DLL_64_20210514/LTSMC.dll",
+      "sha256": "3d8a6bfb65ded9f36f2c5d21b5bf4fee07b4965f140adc52ec27a22f30ff0f69",
+      "architecture": "PE32+ x64",
+      "exportCount": 1014,
+      "requiredSymbols": [
+        {
+          "name": "smc_set_vector_profile_unit",
+          "exports": [
+            "smc_set_vector_profile_unit"
+          ]
+        },
+        {
+          "name": "smc_line_unit",
+          "exports": [
+            "smc_line_unit"
+          ]
+        },
+        {
+          "name": "smc_conti_line_unit",
+          "exports": [
+            "smc_conti_line_unit"
+          ]
+        },
+        {
+          "name": "smc_pvt_table_unit",
+          "exports": [
+            "smc_pvt_table_unit"
+          ]
+        },
+        {
+          "name": "smc_pvt_move",
+          "exports": [
+            "smc_pvt_move"
+          ]
+        },
+        {
+          "name": "smc_set_ltc_mode",
+          "exports": [
+            "smc_set_ltc_mode"
+          ]
+        },
+        {
+          "name": "smc_set_latch_mode",
+          "exports": [
+            "smc_set_latch_mode"
+          ]
+        },
+        {
+          "name": "smc_reset_latch_flag",
+          "exports": [
+            "smc_reset_latch_flag"
+          ]
+        },
+        {
+          "name": "smc_get_latch_flag",
+          "exports": [
+            "smc_get_latch_flag"
+          ]
+        },
+        {
+          "name": "smc_get_latch_value_unit",
+          "exports": [
+            "smc_get_latch_value_unit"
+          ]
+        },
+        {
+          "name": "smc_ltc_set_mode",
+          "exports": [
+            "smc_ltc_set_mode"
+          ]
+        },
+        {
+          "name": "smc_ltc_get_mode",
+          "exports": [
+            "smc_ltc_get_mode"
+          ]
+        },
+        {
+          "name": "smc_ltc_set_source",
+          "exports": [
+            "smc_ltc_set_source"
+          ]
+        },
+        {
+          "name": "smc_ltc_get_source",
+          "exports": [
+            "smc_ltc_get_source"
+          ]
+        },
+        {
+          "name": "smc_ltc_reset",
+          "exports": [
+            "smc_ltc_reset"
+          ]
+        },
+        {
+          "name": "smc_ltc_get_number",
+          "exports": [
+            "smc_ltc_get_number"
+          ]
+        },
+        {
+          "name": "smc_ltc_get_value_unit",
+          "exports": [
+            "smc_ltc_get_value_unit"
+          ]
+        },
+        {
+          "name": "smc_set_axis_io_map",
+          "exports": [
+            "smc_set_axis_io_map"
+          ]
+        },
+        {
+          "name": "smc_set_io_dstp_mode",
+          "exports": [
+            "smc_set_io_dstp_mode"
+          ]
+        },
+        {
+          "name": "smc_get_io_dstp_mode",
+          "exports": [
+            "smc_get_io_dstp_mode"
+          ]
+        },
+        {
+          "name": "smc_set_dec_stop_time",
+          "exports": [
+            "smc_set_dec_stop_time"
+          ]
+        }
+      ]
+    }
+  ],
+  "vendorOriginals": [
+    {
+      "path": "smc606 docs/SMC600_CodeExample/Basic例程（HMI)/例5_直线插补/例5_直线插补.bas",
+      "sha256": "3ab88c3815ca58424718463f5b6fa7b75adb5168ec9761cb6a65d41031e4f367"
+    },
+    {
+      "path": "smc606 docs/SMC600_CodeExample/Basic用例（功能）/小线段连续插补.bas",
+      "sha256": "f7f870f301a1af820738f76eff8fa39218cd041b26f145b347e263714ecdee17"
+    },
+    {
+      "path": "smc606 docs/SMC600_CodeExample/Basic用例（功能）/高速锁存.bas",
+      "sha256": "b27c3a727e44cc6b6d59cde54ae3557904b1223947c76621557742017d5f5440"
+    },
+    {
+      "path": "smc606 docs/SMC600_CodeExample/Basic用例（功能）/IO减速停止.bas",
+      "sha256": "4e5ef9528e4c9f9e2adccd4466381874bd3b7d2fe3bd2e34af0ebe5ec424df25"
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "date": "2026-11-08",
+  "candidate_models": ["SMC604-BAS", "SMC606-BAS"],
+  "selected_model": null,
+  "hardware_revision": null,
+  "controller_firmware": null,
+  "hardware_connected": false,
+  "motion_commands_sent": false,
+  "basic_compilation": "NOT_RUN",
+  "hmi_project_updated": false,
+  "feed_metric": "UNVERIFIED",
+  "latch_family": "UNVERIFIED",
+  "cases": [
+    {"id": "F01", "purpose": "XYZ baseline T-profile timing", "status": "NOT_RUN", "observations": []},
+    {"id": "F02", "purpose": "XYZ+C mixed-axis metric discrimination", "status": "NOT_RUN", "observations": []},
+    {"id": "F03", "purpose": "C-only interpolation semantics", "status": "NOT_RUN", "observations": []},
+    {"id": "F04", "purpose": "Equivalent degree/revolution coordinate parameterization", "status": "NOT_RUN", "observations": []},
+    {"id": "F05", "purpose": "Interpolated axis speed/accel/decel/pulse limits", "status": "NOT_RUN", "observations": []},
+    {"id": "L01", "purpose": "Firmware parser/API family, single-shot reset/source/edge/read", "status": "NOT_RUN", "observations": []},
+    {"id": "L02", "purpose": "Latch plus input stop, missing/stale/stuck trigger, release, overtravel and repeatability", "status": "NOT_RUN", "observations": []},
+    {"id": "H01", "purpose": "HMI float mapping, sequence/ack, busy/stop/fault/reconnect", "status": "NOT_RUN", "observations": []},
+    {"id": "C01", "purpose": "Continuous prefill/start/close, mode-1 profile, pause/abort/buffer behavior", "status": "NOT_RUN", "observations": []}
+  ]
+}
