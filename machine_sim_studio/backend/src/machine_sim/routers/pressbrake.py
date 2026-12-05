@@ -8,16 +8,19 @@ Exposes all `/api/pressbrake/*` endpoints cleanly outside `server/app.py`:
 - `PUT  /api/pressbrake/machines/{machine_id}/tooling`
 - `POST /api/pressbrake/machines/{machine_id}/workpiece/reset`
 - `POST /api/pressbrake/machines/{machine_id}/workpiece/step/{bend_index}`
-- `POST /api/pressbrake/hil/connect`
+- `POST /api/pressbrake/hil/connect` (starts 60 Hz background poll + broadcast + auto reverse feedback)
 - `POST /api/pressbrake/hil/disconnect`
 - `GET  /api/pressbrake/hil/status`
-- `POST /api/pressbrake/replay/load`
-- `POST /api/pressbrake/replay/control`
+- `POST /api/pressbrake/replay/load` (path-traversal & excluded-directory guarded)
+- `POST /api/pressbrake/replay/control` (broadcasts to `/ws/sim` + `sourceMonoMs`-paced `play` loop)
 """
 
 from __future__ import annotations
 
+import asyncio
+import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
@@ -53,6 +56,7 @@ from machine_sim.tooling.pressbrake_tooling import (
 )
 
 HARDWARE_AUTHORIZED: bool = False
+_EXCLUDED_PATH_TOKENS = ("606bas", "dmc_motion")
 
 
 class VariantGenerateRequest(BaseModel):
@@ -104,6 +108,7 @@ class HilConnectRequest(BaseModel):
     host: str = "127.0.0.1"
     port: int = Field(default=502, ge=1, le=65535)
     unit_id: int = Field(default=1, ge=0, le=255)
+    poll_hz: float = Field(default=60.0, ge=1.0, le=120.0)
     allow_live_hardware: bool = False
     feedback_mode: FeedbackMode = "softplc_fc16"
     virtual_plc_bridge_url: Optional[str] = None
@@ -129,6 +134,39 @@ class ReplayControlRequest(BaseModel):
     multiplier: float = 1.0
 
 
+def _validate_safe_replay_file_path(raw_path: str, allowed_roots: List[Path]) -> Path:
+    """Reject path traversal (`..`), excluded vendor docs, non-`.jsonl`, and out-of-root files."""
+    if not raw_path or "\x00" in raw_path:
+        raise HTTPException(status_code=400, detail="Invalid replay file_path")
+    norm_str = raw_path.replace("\\", "/")
+    parts = [seg for seg in norm_str.split("/") if seg]
+    if any(seg == ".." for seg in parts):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Path traversal ('..') forbidden in replay file_path: '{raw_path}'",
+        )
+    low = norm_str.lower()
+    if any(tok in low for tok in _EXCLUDED_PATH_TOKENS):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Access to excluded reference path forbidden: '{raw_path}'",
+        )
+    p = Path(raw_path).resolve()
+    if p.suffix.lower() != ".jsonl":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Replay file must have .jsonl extension, got '{p.name}'",
+        )
+    if not any(p.is_relative_to(root.resolve()) for root in allowed_roots if root is not None):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Replay file_path outside allowed roots: '{raw_path}'",
+        )
+    if not p.is_file():
+        raise HTTPException(status_code=404, detail=f"Replay file not found: {p}")
+    return p
+
+
 def register_pressbrake_routes(
     app: FastAPI,
     *,
@@ -141,7 +179,117 @@ def register_pressbrake_routes(
     tool_catalog = PressbrakeToolCatalog(load_defaults=True)
     replay_ctrl = PressbrakeJsonlReplayController()
     hil_lock = threading.Lock()
-    hil_state: Dict[str, Any] = {"driver": None, "machine_id": None}
+    hil_state: Dict[str, Any] = {
+        "driver": None,
+        "machine_id": None,
+        "poll_hz": 60.0,
+        "stop_event": None,
+        "thread": None,
+    }
+    replay_state: Dict[str, Any] = {
+        "stop_event": None,
+        "thread": None,
+    }
+
+    def _schedule_broadcast(
+        loop: Optional[asyncio.AbstractEventLoop],
+        machine_id: str,
+        sim_frame: Dict[str, Any],
+        mesh_bytes: Optional[bytes],
+        *,
+        throttle_mesh: bool = True,
+    ) -> None:
+        if loop is None or loop.is_closed():
+            return
+        if hasattr(sim_subscribers, "has_subscribers") and not sim_subscribers.has_subscribers(machine_id):
+            return
+        coro = sim_subscribers.broadcast(
+            machine_id, sim_frame, mesh_bytes, throttle_mesh=throttle_mesh
+        )
+        try:
+            fut = asyncio.run_coroutine_threadsafe(coro, loop)
+        except RuntimeError:
+            coro.close()
+            return
+        fut.add_done_callback(lambda f: None if f.cancelled() else f.exception())
+
+    def _stop_hil_worker() -> None:
+        with hil_lock:
+            stop_ev = hil_state.get("stop_event")
+            th = hil_state.get("thread")
+            hil_state["stop_event"] = None
+            hil_state["thread"] = None
+        if stop_ev is not None:
+            stop_ev.set()
+        if th is not None and th.is_alive():
+            th.join(timeout=1.5)
+
+    def _stop_replay_worker() -> None:
+        stop_ev = replay_state.get("stop_event")
+        th = replay_state.get("thread")
+        replay_state["stop_event"] = None
+        replay_state["thread"] = None
+        if stop_ev is not None:
+            stop_ev.set()
+        if th is not None and th.is_alive():
+            th.join(timeout=1.5)
+
+    def _hil_poll_worker(
+        hil: PressbrakeHilModbusDriver,
+        machine_id: str,
+        poll_hz: float,
+        stop_ev: threading.Event,
+        loop: Optional[asyncio.AbstractEventLoop],
+    ) -> None:
+        """60 Hz background HIL thread: atomic read -> Twin ingest -> /ws/sim broadcast -> auto reverse feedback."""
+        period_s = 1.0 / max(1.0, float(poll_hz))
+        drv = pb_manager.get_driver(machine_id)
+        last_fb_sig: Tuple[bool, bool] = (False, False)
+        while not stop_ev.is_set() and hil.connected:
+            t0 = time.perf_counter()
+            try:
+                snap = hil.read_atomic_snapshot()
+                tf = hil.snapshot_to_telemetry_frame(snap)
+                sim_frame, mesh_bytes = drv.ingest_telemetry(
+                    tf,
+                    motion_source_mode="HIL_LOOPBACK",
+                )
+                _schedule_broadcast(loop, machine_id, sim_frame, mesh_bytes, throttle_mesh=True)
+                events = sim_frame.get("events", ())
+                aopd_trip = any(
+                    ev.get("level") == "GUARD_TRIP"
+                    and "E12_aopd_laser_guard" in {ev.get("a"), ev.get("b")}
+                    for ev in events
+                )
+                crit_crash = bool(sim_frame.get("has_fatal_crash"))
+                sig = (aopd_trip, crit_crash)
+                if (aopd_trip or crit_crash) and sig != last_fb_sig:
+                    hil.send_reverse_feedback(
+                        aopd_blocked=aopd_trip,
+                        critical_crash=crit_crash,
+                        request_stop=True,
+                    )
+                last_fb_sig = sig
+            except Exception as exc:
+                hil._last_error = str(exc)
+            elapsed = time.perf_counter() - t0
+            stop_ev.wait(max(0.001, period_s - elapsed))
+
+    def _replay_play_worker(
+        machine_id: str,
+        stop_ev: threading.Event,
+        loop: Optional[asyncio.AbstractEventLoop],
+    ) -> None:
+        """Background `.jsonl` playback thread paced by `sourceMonoMs` and `speed` multiplier."""
+        drv = pb_manager.get_driver(machine_id)
+        delay_s = replay_ctrl.compute_delay_after_cursor_s()
+        while delay_s is not None and not stop_ev.is_set():
+            if stop_ev.wait(delay_s):
+                break
+            sim_frame, mesh_bytes, delay_s = replay_ctrl.step_play_tick(drv)
+            if sim_frame is None:
+                break
+            _schedule_broadcast(loop, machine_id, sim_frame, mesh_bytes, throttle_mesh=False)
 
     @app.get("/api/pressbrake/health")
     def pressbrake_health() -> Dict[str, Any]:
@@ -318,7 +466,7 @@ def register_pressbrake_routes(
         )
 
     @app.post("/api/pressbrake/hil/connect")
-    def hil_connect(req: HilConnectRequest) -> Dict[str, Any]:
+    async def hil_connect(req: HilConnectRequest) -> Dict[str, Any]:
         # Hard safety invariant: hardware_authorized=False -> non-loopback ALWAYS HTTP 403!
         if not HARDWARE_AUTHORIZED and not is_loopback_host(req.host):
             raise HTTPException(
@@ -328,6 +476,8 @@ def register_pressbrake_routes(
                     "(hardware_authorized=False; loopback 127.0.0.1/::1 only)."
                 ),
             )
+        # Verify machine driver exists before opening Modbus connection
+        pb_manager.get_driver(req.machine_id)
         try:
             hil = PressbrakeHilModbusDriver(
                 host=req.host,
@@ -338,22 +488,40 @@ def register_pressbrake_routes(
                 virtual_plc_bridge_url=req.virtual_plc_bridge_url,
                 bridge_session_token=req.bridge_session_token,
             )
-            hil.connect()
+            await asyncio.to_thread(hil.connect)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except OSError as exc:
             raise HTTPException(status_code=502, detail=f"HIL connect failed: {exc}") from exc
 
+        await asyncio.to_thread(_stop_hil_worker)
+        loop = asyncio.get_running_loop()
+        stop_ev = threading.Event()
+        worker = threading.Thread(
+            target=_hil_poll_worker,
+            args=(hil, req.machine_id, req.poll_hz, stop_ev, loop),
+            name=f"pb-hil-{req.machine_id}",
+            daemon=True,
+        )
         with hil_lock:
             prev = hil_state.get("driver")
             if prev is not None:
                 prev.disconnect()
             hil_state["driver"] = hil
             hil_state["machine_id"] = req.machine_id
-            return {**hil.status_dict(), "machine_id": req.machine_id}
+            hil_state["poll_hz"] = float(req.poll_hz)
+            hil_state["stop_event"] = stop_ev
+            hil_state["thread"] = worker
+            worker.start()
+            return {
+                **hil.status_dict(),
+                "machine_id": req.machine_id,
+                "poll_hz": float(req.poll_hz),
+            }
 
     @app.post("/api/pressbrake/hil/disconnect")
-    def hil_disconnect() -> Dict[str, Any]:
+    async def hil_disconnect() -> Dict[str, Any]:
+        await asyncio.to_thread(_stop_hil_worker)
         with hil_lock:
             prev = hil_state.get("driver")
             if prev is not None:
@@ -368,29 +536,38 @@ def register_pressbrake_routes(
             drv = hil_state.get("driver")
             if drv is None:
                 return {"connected": False, "hardware_authorized": HARDWARE_AUTHORIZED}
-            return {**drv.status_dict(), "machine_id": hil_state.get("machine_id")}
+            return {
+                **drv.status_dict(),
+                "machine_id": hil_state.get("machine_id"),
+                "poll_hz": hil_state.get("poll_hz", 60.0),
+            }
 
     @app.post("/api/pressbrake/replay/load")
-    def replay_load(req: ReplayLoadRequest) -> Dict[str, Any]:
+    async def replay_load(req: ReplayLoadRequest) -> Dict[str, Any]:
+        await asyncio.to_thread(_stop_replay_worker)
         try:
             if req.jsonl_text is not None:
                 return replay_ctrl.load_jsonl_text(
                     req.jsonl_text, source_label=req.source_label
                 )
             if req.file_path is not None:
-                p = Path(req.file_path)
-                if not p.is_file():
-                    raise HTTPException(status_code=404, detail=f"Replay file not found: {p}")
-                return replay_ctrl.load_jsonl_file(p)
+                allowed_roots: List[Path] = [Path(tempfile.gettempdir())]
+                if getattr(store, "machines_dir", None) is not None:
+                    allowed_roots.append(Path(store.machines_dir))
+                safe_path = _validate_safe_replay_file_path(req.file_path, allowed_roots)
+                return replay_ctrl.load_jsonl_file(safe_path)
             raise ValueError("Provide either 'jsonl_text' or 'file_path'")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/pressbrake/replay/control")
-    def replay_control(req: ReplayControlRequest) -> Dict[str, Any]:
+    async def replay_control(req: ReplayControlRequest) -> Dict[str, Any]:
         drv = pb_manager.get_driver(req.machine_id)
+        if req.action in ("pause", "seek", "step", "jump_to_fault", "play"):
+            await asyncio.to_thread(_stop_replay_worker)
         try:
-            return replay_ctrl.control(
+            res, mesh_bytes = await asyncio.to_thread(
+                replay_ctrl.control_with_mesh,
                 req.action,
                 driver=drv,
                 index=req.index,
@@ -399,3 +576,24 @@ def register_pressbrake_routes(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        sim_frame = res.get("sim_frame")
+        if sim_frame is not None:
+            await sim_subscribers.broadcast(
+                req.machine_id, sim_frame, mesh_bytes, throttle_mesh=False
+            )
+
+        if req.action == "play" and res.get("playing"):
+            loop = asyncio.get_running_loop()
+            stop_ev = threading.Event()
+            worker = threading.Thread(
+                target=_replay_play_worker,
+                args=(req.machine_id, stop_ev, loop),
+                name=f"pb-replay-{req.machine_id}",
+                daemon=True,
+            )
+            replay_state["stop_event"] = stop_ev
+            replay_state["thread"] = worker
+            worker.start()
+
+        return res

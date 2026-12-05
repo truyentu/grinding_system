@@ -41,6 +41,73 @@ _PRESET_SPECS: Dict[str, Tuple[str, float, Tuple[str, ...]]] = {
 }
 
 
+def validate_pressbrake_drive_and_calibration(
+    drive: MachineDriveConfigDto,
+    calib: MachineCalibrationLimitsDto,
+) -> None:
+    """Enforce core physical & topology invariants from `MachineSettingsValidator.cs:37-65`."""
+    bed_len = float(drive.bendingLengthMm)
+    if bed_len < 300.0 or bed_len > 6000.0:
+        raise ValueError(
+            f"INVALID_BENDING_LENGTH: bendingLengthMm={bed_len} must be within [300.0, 6000.0]"
+        )
+
+    stroke = float(drive.maxStrokeMm)
+    daylight = float(drive.maxDaylightMm)
+    if stroke < 50.0 or stroke > 1000.0 or daylight < 50.0 or daylight > 1000.0 or stroke >= daylight:
+        raise ValueError(
+            f"INVALID_STROKE_DAYLIGHT: maxStrokeMm={stroke}, maxDaylightMm={daylight} "
+            "(require both in [50, 1000] and maxStrokeMm < maxDaylightMm)"
+        )
+
+    dual = drive.ramTopology == "DualScrewY1Y2"
+    if drive.axes:
+        by_id = {ax.axisId: ax for ax in drive.axes}
+        y1_en = bool(by_id["Y1"].enabled) if "Y1" in by_id else False
+        y2_en = bool(by_id["Y2"].enabled) if "Y2" in by_id else False
+        if not y1_en or (dual and not y2_en) or ((not dual) and y2_en):
+            raise ValueError(
+                f"INVALID_TOPOLOGY_AXIS_STATE: ramTopology={drive.ramTopology} incompatible with "
+                f"Y1.enabled={y1_en}, Y2.enabled={y2_en}"
+            )
+
+    if dual:
+        screw_d = float(drive.screwCenterDistanceMm)
+        if screw_d < 300.0 or screw_d > 6500.0:
+            raise ValueError(
+                f"INVALID_SCREW_CENTER_DISTANCE: screwCenterDistanceMm={screw_d} outside [300.0, 6500.0]"
+            )
+        if drive.yFeedbackMode == "WithLinearScale":
+            scale_d = float(drive.scaleCenterDistanceMm)
+            if scale_d < 300.0 or scale_d > 6500.0:
+                raise ValueError(
+                    f"INVALID_SCALE_CENTER_DISTANCE: scaleCenterDistanceMm={scale_d} outside [300.0, 6500.0]"
+                )
+
+    jerk = float(calib.sCurveJerkMs)
+    if jerk < 10.0 or jerk > 500.0:
+        raise ValueError(f"INVALID_SCURVE_JERK: sCurveJerkMs={jerk} outside [10.0, 500.0]")
+
+    skew_warn = float(calib.dynamicSkewWarningMm)
+    skew_trip = float(calib.criticalSkewTripMm)
+    if skew_warn < 0.05 or skew_warn > 2.00 or skew_trip < 0.20 or skew_trip > 5.00 or skew_trip <= skew_warn:
+        raise ValueError(
+            f"INVALID_SKEW_THRESHOLDS: dynamicSkewWarningMm={skew_warn}, criticalSkewTripMm={skew_trip}"
+        )
+
+    work_v = float(calib.maxWorkingSpeedMmS)
+    if work_v <= 0.0:
+        raise ValueError(f"INVALID_SPEED_LIMITS: maxWorkingSpeedMmS={work_v} must be > 0")
+    if (not drive.aopdLaserGuardInstalled) and work_v > 10.0:
+        raise ValueError(
+            f"ISO12622_WORKING_SPEED_EXCEEDS_10MMS_WITHOUT_AOPD: maxWorkingSpeedMmS={work_v}"
+        )
+    if drive.aopdLaserGuardInstalled and work_v > 25.0:
+        raise ValueError(
+            f"MAX_WORKING_SPEED_EXCEEDS_25MMS: maxWorkingSpeedMmS={work_v}"
+        )
+
+
 def build_preset_drive_config(
     preset: PressbrakePresetName,
     *,
@@ -54,9 +121,12 @@ def build_preset_drive_config(
         raise ValueError(f"Unknown pressbrake preset '{preset}' (expected {sorted(_PRESET_SPECS)})")
     ram_topology, default_len, axis_ids = _PRESET_SPECS[key]
     bed_len = float(bending_length_mm) if bending_length_mm is not None else default_len
-    bed_len = max(800.0, min(8000.0, bed_len))
-    screw_span = max(550.0, bed_len - 350.0)
-    scale_span = max(450.0, screw_span - 100.0)
+    if bed_len < 300.0 or bed_len > 6000.0:
+        raise ValueError(
+            f"INVALID_BENDING_LENGTH: bending_length_mm={bed_len} must be within [300.0, 6000.0]"
+        )
+    screw_span = max(300.0, bed_len - 350.0)
+    scale_span = max(300.0, screw_span - 100.0)
 
     axes_dtos = [
         MachineDriveAxisDto(
@@ -116,6 +186,7 @@ def generate_pressbrake_variant_manifest(
 ) -> MachineManifest:
     """Generate a complete, validated, collision-free `MachineManifest v1.1` for any pressbrake variant."""
     calib = calibration or MachineCalibrationLimitsDto()
+    validate_pressbrake_drive_and_calibration(drive, calib)
     enabled_axes = {ax.axisId for ax in drive.axes if ax.enabled}
     if not enabled_axes:
         if drive.ramTopology == "SingleScrewY":
@@ -131,12 +202,13 @@ def generate_pressbrake_variant_manifest(
     has_sf1 = "SF1" in enabled_axes
     has_sf2 = "SF2" in enabled_axes
 
-    bed_len = max(800.0, float(drive.bendingLengthMm))
+    bed_len = float(drive.bendingLengthMm)
     half_l = bed_len / 2.0
-    screw_span = min(bed_len - 250.0, max(500.0, float(drive.screwCenterDistanceMm)))
-    half_screw = screw_span / 2.0
-    scale_span = min(screw_span - 80.0, max(400.0, float(drive.scaleCenterDistanceMm)))
-    half_scale = scale_span / 2.0
+    screw_span = float(drive.screwCenterDistanceMm)
+    # Keep visual drivetrain stations clear of each other (> 150 mm apart) & inside top bridge
+    half_screw = max(85.0, min(half_l - 20.0 if half_l >= 105.0 else half_l, screw_span / 2.0))
+    scale_span = float(drive.scaleCenterDistanceMm)
+    half_scale = max(45.0, min(half_l - 30.0 if half_l >= 75.0 else half_l * 0.6, scale_span / 2.0))
     throat = max(200.0, float(throat_depth_mm))
 
     n_axes = len(enabled_axes)
@@ -297,7 +369,7 @@ def generate_pressbrake_variant_manifest(
                 "scene_group": "GRP_01_STATIC_FRAME",
                 "geometry": {
                     "type": "box",
-                    "size": [360.0, 40.0, min(600.0, 0.35 * bed_len) if (has_sf1 or has_sf2) else max(600.0, 0.72 * bed_len)],
+                    "size": [360.0, 40.0, min(600.0, 0.35 * bed_len) if (has_sf1 or has_sf2) else max(120.0, 0.72 * bed_len)],
                     "color_hex": "#CBD5E1",
                 },
                 "visibility_group": "TOOLING",
@@ -495,7 +567,7 @@ def generate_pressbrake_variant_manifest(
                 "id": "E09_upper_ram",
                 "element_code": "E09",
                 "scene_group": "GRP_03_MOVING_RAM",
-                "geometry": {"type": "box", "size": [90.0, 600.0, max(600.0, bed_len - 44.0)], "color_hex": "#E6ECF0"},
+                "geometry": {"type": "box", "size": [90.0, 600.0, max(120.0, bed_len - 44.0)], "color_hex": "#E6ECF0"},
                 "visibility_group": "ACTUATOR",
                 "default_visibility": "SOLID",
             },
@@ -521,7 +593,7 @@ def generate_pressbrake_variant_manifest(
                 "id": "E12_aopd_laser_guard",
                 "element_code": "E12",
                 "scene_group": "GRP_03_MOVING_RAM",
-                "geometry": {"type": "box", "size": [20.0, 2.0, max(600.0, bed_len - 20.0)], "color_hex": "#F0B429"},
+                "geometry": {"type": "box", "size": [20.0, 2.0, max(120.0, bed_len - 20.0)], "color_hex": "#F0B429"},
                 "visibility_group": "SAFETY_GUARD",
                 "default_visibility": "XRAY_GHOST",
                 "xray_alpha": 0.30,
@@ -531,7 +603,7 @@ def generate_pressbrake_variant_manifest(
                 "id": "E13_punch_clamps",
                 "element_code": "E13",
                 "scene_group": "GRP_03_MOVING_RAM",
-                "geometry": {"type": "box", "size": [75.0, 118.0, max(600.0, bed_len - 50.0)], "color_hex": "#22262A"},
+                "geometry": {"type": "box", "size": [75.0, 118.0, max(120.0, bed_len - 50.0)], "color_hex": "#22262A"},
                 "visibility_group": "TOOLING",
                 "default_visibility": "SOLID",
             },
@@ -556,7 +628,7 @@ def generate_pressbrake_variant_manifest(
                         [-0.731, 0.318],
                         [-0.383, 0.076],
                     ],
-                    "extrude_depth": max(550.0, bed_len - 100.0),
+                    "extrude_depth": max(100.0, bed_len - 100.0),
                     "color_hex": "#8E9CA8",
                 },
                 "visibility_group": "TOOLING",
@@ -671,7 +743,7 @@ def generate_pressbrake_variant_manifest(
     )
 
     # --- GRP_05: Backgauge Chain (Single X vs Independent Dual X/X2 + R/R2 + Z1/Z2) ---
-    bg_frame_len = max(600.0, bed_len - 300.0)
+    bg_frame_len = max(140.0, bed_len - 300.0) if bed_len >= 600.0 else max(140.0, bed_len - 120.0)
     links.append(
         {
             "id": "E17_bg_fixed_frame",
@@ -697,8 +769,8 @@ def generate_pressbrake_variant_manifest(
 
     if has_x2:
         # TWO strictly independent prismatic branches (NEVER dual_gantry_coupled!)
-        branch_len = max(200.0, 0.34 * bed_len)
         branch_z_off = 0.25 * bed_len
+        branch_len = max(60.0, min(0.34 * bed_len, 2.0 * branch_z_off - 40.0))
         scene_map["E18"] = ["E18_bg_x1_carriage", "E18_bg_x2_carriage"]
         scene_map["E19"] = ["E19_bg_r1_beam", "E19_bg_r2_beam"]
         links.extend(
@@ -745,8 +817,8 @@ def generate_pressbrake_variant_manifest(
         scene_map["E19"] = ["E19_bg_r_beam"]
         links.extend(
             [
-                {"id": "E18_bg_x_carriage", "element_code": "E18", "scene_group": "GRP_05_BACKGAUGE_4AXIS_CHAIN", "geometry": {"type": "box", "size": [100.0, 80.0, max(500.0, bed_len - 400.0)], "color_hex": "#3D454D"}, "visibility_group": "ACTUATOR", "default_visibility": "SOLID"},
-                {"id": "E19_bg_r_beam", "element_code": "E19", "scene_group": "GRP_05_BACKGAUGE_4AXIS_CHAIN", "geometry": {"type": "box", "size": [80.0, 80.0, max(560.0, bed_len - 140.0)], "color_hex": "#C8D0D8"}, "visibility_group": "ACTUATOR", "default_visibility": "SOLID"},
+                {"id": "E18_bg_x_carriage", "element_code": "E18", "scene_group": "GRP_05_BACKGAUGE_4AXIS_CHAIN", "geometry": {"type": "box", "size": [100.0, 80.0, max(120.0, bg_frame_len - 20.0 if bed_len < 800.0 else bed_len - 400.0)], "color_hex": "#3D454D"}, "visibility_group": "ACTUATOR", "default_visibility": "SOLID"},
+                {"id": "E19_bg_r_beam", "element_code": "E19", "scene_group": "GRP_05_BACKGAUGE_4AXIS_CHAIN", "geometry": {"type": "box", "size": [80.0, 80.0, max(140.0, bed_len - 60.0 if bed_len < 800.0 else bed_len - 140.0)], "color_hex": "#C8D0D8"}, "visibility_group": "ACTUATOR", "default_visibility": "SOLID"},
                 {"id": "E20_bg_z1_finger", "element_code": "E20", "scene_group": "GRP_05_BACKGAUGE_4AXIS_CHAIN", "geometry": finger_geom, "visibility_group": "TOOLING", "default_visibility": "SOLID"},
                 {"id": "E21_bg_z2_finger", "element_code": "E21", "scene_group": "GRP_05_BACKGAUGE_4AXIS_CHAIN", "geometry": finger_geom, "visibility_group": "TOOLING", "default_visibility": "SOLID"},
             ]

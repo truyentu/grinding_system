@@ -3,7 +3,8 @@
 Reads `.jsonl` flight recordings produced by `BlackboxFlightRecorder.cs` (PascalCase keys
 and empty-flush metadata records like `{"eventKind": "...", "utc": "...", "frameCount": 0}`),
 and drives `PressbrakeTelemetryDriver` in `motion_source_mode="REPLAY_JSONL"` with
-`play | pause | seek | step | speed | jump_to_fault` controls.
+`play | pause | seek | step | speed | jump_to_fault` controls, `sourceMonoMs`-paced
+playback stepping, and binary mesh propagation for `/ws/sim` broadcast.
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ from __future__ import annotations
 import json
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Union
+from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
 from machine_sim.drivers.pressbrake_telemetry import (
     PressbrakeTelemetryDriver,
@@ -109,7 +110,54 @@ class PressbrakeJsonlReplayController:
         with self._lock:
             return self._status_unlocked()
 
-    def control(
+    def compute_delay_after_cursor_s(self) -> Optional[float]:
+        """Compute inter-frame delay in seconds from `sourceMonoMs` scaled by `speed`."""
+        with self._lock:
+            n = len(self.frames)
+            if not self.playing or n == 0 or self.cursor < 0 or self.cursor >= n - 1:
+                return None
+            curr_ms = int(self.frames[self.cursor].sourceMonoMs)
+            nxt_ms = int(self.frames[self.cursor + 1].sourceMonoMs)
+            delta_ms = nxt_ms - curr_ms
+            if delta_ms <= 0:
+                delta_ms = 16  # default ~60 Hz cadence when timestamps equal/non-monotonic
+            delay_s = (delta_ms / 1000.0) / max(0.05, float(self.speed))
+            return max(0.002, min(1.0, delay_s))
+
+    def step_play_tick(
+        self,
+        driver: PressbrakeTelemetryDriver,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[bytes], Optional[float]]:
+        """Advance playback by 1 frame during `play`; returns `(sim_frame, mesh_bytes, next_delay_s)`."""
+        with self._lock:
+            n = len(self.frames)
+            if not self.playing or n == 0:
+                return None, None, None
+            nxt_idx = self.cursor + 1
+            if nxt_idx >= n:
+                self.playing = False
+                return None, None, None
+            self.cursor = nxt_idx
+            tf = self.frames[nxt_idx]
+            cur_cursor = self.cursor
+            total = n
+            if cur_cursor < n - 1:
+                delta_ms = int(self.frames[cur_cursor + 1].sourceMonoMs) - int(tf.sourceMonoMs)
+                if delta_ms <= 0:
+                    delta_ms = 16
+                next_delay: Optional[float] = max(
+                    0.002, min(1.0, (delta_ms / 1000.0) / max(0.05, float(self.speed)))
+                )
+            else:
+                self.playing = False
+                next_delay = None
+
+        sim_frame, mesh_bytes = driver.ingest_telemetry(tf, motion_source_mode="REPLAY_JSONL")
+        sim_frame["total_frames"] = total
+        sim_frame["frame_index"] = cur_cursor
+        return sim_frame, mesh_bytes, next_delay
+
+    def control_with_mesh(
         self,
         action: ReplayAction,
         *,
@@ -117,21 +165,23 @@ class PressbrakeJsonlReplayController:
         index: Optional[int] = None,
         delta: int = 1,
         multiplier: float = 1.0,
-    ) -> Dict[str, Any]:
-        """Execute replay transport command (`play|pause|seek|step|speed|jump_to_fault`)."""
+    ) -> Tuple[Dict[str, Any], Optional[bytes]]:
+        """Execute replay transport command and also return any updated `0x01` binary mesh."""
         eval_frame: Optional[TelemetryFrame] = None
         with self._lock:
             n = len(self.frames)
             if action == "play":
                 self.playing = n > 0
-                if self.cursor < 0 and n > 0:
-                    self.cursor = 0
-                    eval_frame = self.frames[0]
+                if self.playing:
+                    if self.cursor < 0 or self.cursor >= n - 1:
+                        self.cursor = 0
+                    eval_frame = self.frames[self.cursor]
             elif action == "pause":
                 self.playing = False
             elif action == "speed":
                 self.speed = max(0.05, min(16.0, float(multiplier)))
             elif action == "seek":
+                self.playing = False
                 if n > 0:
                     target = 0 if index is None else int(index)
                     self.cursor = max(0, min(n - 1, target))
@@ -156,6 +206,7 @@ class PressbrakeJsonlReplayController:
 
             result = self._status_unlocked()
 
+        mesh_bytes: Optional[bytes] = None
         if eval_frame is not None and driver is not None:
             sim_frame, mesh_bytes = driver.ingest_telemetry(
                 eval_frame,
@@ -166,4 +217,23 @@ class PressbrakeJsonlReplayController:
             result["sim_frame"] = sim_frame
             result["mesh_updated"] = mesh_bytes is not None
 
+        return result, mesh_bytes
+
+    def control(
+        self,
+        action: ReplayAction,
+        *,
+        driver: Optional[PressbrakeTelemetryDriver] = None,
+        index: Optional[int] = None,
+        delta: int = 1,
+        multiplier: float = 1.0,
+    ) -> Dict[str, Any]:
+        """Execute replay transport command (`play|pause|seek|step|speed|jump_to_fault`)."""
+        result, _ = self.control_with_mesh(
+            action,
+            driver=driver,
+            index=index,
+            delta=delta,
+            multiplier=multiplier,
+        )
         return result

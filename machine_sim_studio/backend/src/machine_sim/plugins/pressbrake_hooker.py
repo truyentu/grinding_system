@@ -15,7 +15,7 @@ Zero-Jump Invariant:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, Literal, Optional
+from typing import Any, Dict, Literal, Mapping, Optional
 
 import numpy as np
 
@@ -141,24 +141,34 @@ class WorkpieceHookerController:
         sf_enabled: bool = False,
         robot_holding: bool = False,
         t_world_robot: Optional[np.ndarray] = None,
+        automation_handshake: Optional[Mapping[str, bool]] = None,
     ) -> np.ndarray:
         """Automatic hooker state machine for telemetry/cycle playback (Zero-Jump on transition)."""
         sp = sub_phase or "None"
-        if robot_holding and t_world_robot is not None:
+        hs = automation_handshake or {}
+        hs_robot_grip = bool(hs.get("atBdcWaitRobotGrip", False))
+        hs_pinch_clamped = bool(hs.get("atPinchPointClamped", False))
+
+        if (robot_holding or hs_robot_grip) and t_world_robot is not None:
             if self.mode != "ROBOT_GRIPPER":
                 return self.switch_parent("ROBOT_GRIPPER", "E29_robot_gripper", t_world_robot)
             return self.update_parent_pose(t_world_robot)
 
-        if sp == "PinchPointClamp":
-            # Sheet stays on die shoulder at pinch point, or transitions cleanly if clamped
-            if self.mode != "DIE_SHOULDER":
-                self.switch_parent("DIE_SHOULDER", "workpiece", t_world_die_mount)
-            return self.update_parent_pose(t_world_die_mount)
+        if (sp == "PinchPointClamp" or hs_pinch_clamped) and "E09_upper_ram" in kin_link_poses:
+            t_ram = kin_link_poses["E09_upper_ram"]
+            if self.mode != "PINCH_CLAMP":
+                return self.switch_parent("PINCH_CLAMP", "E09_upper_ram", t_ram)
+            # While clamped stationary at pinch point, maintain exact Zero-Jump sheet pose on die
+            return self.switch_parent("PINCH_CLAMP", "E09_upper_ram", t_ram)
 
-        if sp in ("BendingPress", "Dwell", "Decompression", "AngleCheckReHit") and sf_enabled and "E27_sf1_arm" in kin_link_poses:
-            # Track on die shoulder datum while sheet follower supports front wing
-            if self.mode != "DIE_SHOULDER":
-                self.switch_parent("DIE_SHOULDER", "workpiece", t_world_die_mount)
+        if (
+            sp in ("BendingPress", "Dwell", "Decompression", "AngleCheckReHit")
+            and sf_enabled
+            and "E27_sf1_arm" in kin_link_poses
+        ):
+            # Maintain sheet root on die shoulder while marking SF1/SF2 follower support active
+            if self.mode != "SF1_SF2_FOLLOWER":
+                return self.switch_parent("SF1_SF2_FOLLOWER", "workpiece", t_world_die_mount)
             return self.update_parent_pose(t_world_die_mount)
 
         if self.mode != "DIE_SHOULDER":

@@ -1287,3 +1287,339 @@ def test_pressbrake_router_endpoints_and_ws_telemetry_v13() -> None:
         assert reply["pressbrake_state"]["sub_phase"] == "BendingPress"
         assert reply["pressbrake_state"]["motion_source_mode"] == "LIVE_TWIN_RO"
         assert "X2" not in reply["axes"]
+
+
+# ---------------------------------------------------------------------------
+# 11. Audit Regression Suite (BLOCKER-1, BLOCKER-2, MAJOR-1, MAJOR-2)
+# ---------------------------------------------------------------------------
+
+
+def test_audit_blocker1_and_blocker2_exact_register_map_and_enums_parity() -> None:
+    """Verify 1:1 bit-level parity of pressbrake_hil_driver & pressbrake_telemetry vs smc606_register_map.json."""
+    from machine_sim.drivers import pressbrake_hil_driver as hd
+
+    # BLOCKER-2: SubPhase 11/12 = Homing/Jogging; TriggerModeDto strictly OperatorPedal | RobotAutoCell
+    assert SUB_PHASES[11] == "Homing"
+    assert SUB_PHASES[12] == "Jogging"
+    for sp_valid in ("Homing", "Jogging"):
+        tf_sp = TelemetryFrame.model_validate(
+            {
+                "bootCounter": 1, "sequence": 1, "sourceMonoMs": 100,
+                "clockQuality": "VALID_SIM", "cyclePhase": "Homing", "subPhase": sp_valid,
+                "triggerMode": "OperatorPedal", "stoppedEvidence": False,
+                "pedal": "Released", "safetyStoLatched": False, "y1Y2SkewMm": 0.0,
+                "activeFaultCodes": [],
+                "axes": [{"axisId": "Y1", "commandMm": 150.0, "encoderMm": 150.0, "quality": "VALID_SIM"}],
+            }
+        )
+        assert tf_sp.subPhase == sp_valid
+
+    for sp_bad in ("HoldAtPinch", "FaultStop"):
+        with pytest.raises(Exception):
+            TelemetryFrame.model_validate(
+                {
+                    "bootCounter": 1, "sequence": 1, "sourceMonoMs": 100,
+                    "clockQuality": "VALID_SIM", "cyclePhase": "Idle", "subPhase": sp_bad,
+                    "stoppedEvidence": True, "pedal": "Released", "safetyStoLatched": False,
+                    "y1Y2SkewMm": 0.0, "activeFaultCodes": [],
+                    "axes": [{"axisId": "Y1", "commandMm": 150.0, "encoderMm": 150.0, "quality": "VALID_SIM"}],
+                }
+            )
+    for tm_bad in ("TwoHandButton", "DryRunSim"):
+        with pytest.raises(Exception):
+            TelemetryFrame.model_validate(
+                {
+                    "bootCounter": 1, "sequence": 1, "sourceMonoMs": 100,
+                    "clockQuality": "VALID_SIM", "cyclePhase": "Idle", "triggerMode": tm_bad,
+                    "stoppedEvidence": True, "pedal": "Released", "safetyStoLatched": False,
+                    "y1Y2SkewMm": 0.0, "activeFaultCodes": [],
+                    "axes": [{"axisId": "Y1", "commandMm": 150.0, "encoderMm": 150.0, "quality": "VALID_SIM"}],
+                }
+            )
+
+    # BLOCKER-1: Exact DDS offsets, stride-8 slot offsets, enum tables, bitmasks
+    assert (hd.DDS_MAGIC, hd.DDS_BOOT_COUNTER, hd.DDS_PLC_ACK_SEQ) == (0, 2, 4)
+    assert (hd.DDS_CYCLE_PHASE_CODE, hd.DDS_SUB_PHASE_CODE, hd.DDS_TRIGGER_MODE_CODE) == (5, 6, 7)
+    assert (hd.DDS_PEDAL_STATE_CODE, hd.DDS_SAFETY_FLAGS, hd.DDS_AUTOMATION_HANDSHAKE_BITS) == (8, 9, 10)
+    assert (hd.DDS_ACTIVE_FAULT_BITMASK, hd.DDS_Y1Y2_SKEW_NM, hd.DDS_SNAP_SEQ_HEAD) == (11, 12, 13)
+    assert (hd.DDS_SCHEMA_CRC32, hd.DDS_HOST_CMD, hd.DDS_HOST_CMD_SEQ) == (14, 15, 16)
+    assert (hd.DDS_HOST_SIM_PEDAL_CODE, hd.DDS_HOST_SIM_ROBOT_BITS, hd.DDS_PLC_MONO_MS) == (19, 20, 22)
+    assert (hd.AXIS_OFF_CMD_POS_UM, hd.AXIS_OFF_ACT_POS_UM, hd.AXIS_OFF_ACT_TORQUE_PERMILLE, hd.AXIS_OFF_SLOT_FLAGS) == (0, 1, 4, 7)
+
+    # Live raw DDS write test (zero torque, InPosition bit4=0x10 set -> VALID_SIM; Fault bit6=0x40 -> FAULT)
+    with MockVirtualPlcModbusServer(host="127.0.0.1", port=0) as plc:
+        plc.write_dds(5, 3)            # CyclePhase.Bending = 3
+        plc.write_dds(6, 11)           # SubPhase.Homing = 11
+        plc.write_dds(7, 1)            # TriggerMode.RobotAutoCell = 1
+        plc.write_dds(8, 3)            # PedalCode.DownBend = 3
+        plc.write_dds(9, 0x09, unsigned=True)  # StoppedEvidence (0x01) + SafetyStoLatched (0x08)
+        plc.write_dds(10, 0x10F, unsigned=True)  # All 5 AutomationHandshake bits in DDS[10]
+        plc.write_dds(11, (1 << 2) | (1 << 5) | (1 << 11), unsigned=True)  # Skew + AOPD + GuardDoor
+        plc.write_dds(12, 250_000)     # 0.25 mm skew
+        plc.write_dds(22, 98765)       # PlcMonoMs
+        # Slot 0: torque=0 (DDS+4 == 0!), SlotFlags at DDS+7 == 0x1F (Enabled|Mapped|ServoOn|Homed|InPosition)
+        plc.set_slot(0, cmd_mm=145.5, act_mm=145.5, torque_permille=0, flags=0x1F)
+        # Slot 1: Fault bit6 (0x40) set -> quality == "FAULT"
+        plc.set_slot(1, cmd_mm=145.75, act_mm=145.75, torque_permille=0, flags=0x4F)
+        # Slot 7: unmapped
+        plc.set_slot(7, cmd_mm=0.0, act_mm=0.0, torque_permille=500, flags=0x00)
+
+        hil = PressbrakeHilModbusDriver(host="127.0.0.1", port=plc.port)
+        hil.connect()
+        try:
+            snap = hil.read_atomic_snapshot()
+            tf = hil.snapshot_to_telemetry_frame(snap)
+            assert tf.cyclePhase == "Bending"
+            assert tf.subPhase == "Homing"
+            assert tf.triggerMode == "RobotAutoCell"
+            assert tf.pedal == "DownBend"
+            assert tf.sourceMonoMs == 98765
+            assert tf.stoppedEvidence is True
+            assert tf.safetyStoLatched is True
+            assert tf.y1Y2SkewMm == pytest.approx(0.25, abs=1e-6)
+            assert tf.automationHandshake is not None
+            assert tf.automationHandshake.readyToLoad is True
+            assert tf.automationHandshake.partSeatedOnFingers is True
+            assert tf.automationHandshake.atPinchPointClamped is True
+            assert tf.automationHandshake.atBdcWaitRobotGrip is True
+            assert tf.automationHandshake.robotPermitMotion is True
+            assert set(tf.activeFaultCodes) == {
+                "SMC606_Y1_Y2_SKEW_FAULT",
+                "SMC606_AOPD_VIOLATION",
+                "SMC606_GUARD_DOOR_FAULT",
+            }
+            assert tf.axes[0].quality == "VALID_SIM"
+            assert tf.axes[0].encoderMm == pytest.approx(145.5)
+            assert tf.axes[1].quality == "FAULT"
+            assert tf.axes[7].quality == "UNMAPPED" and tf.axes[7].encoderMm is None
+        finally:
+            hil.disconnect()
+
+
+def test_audit_major1_hil_60hz_poll_auto_feedback_and_replay_ws_broadcast() -> None:
+    """Verify 60 Hz HIL background loop -> /ws/sim broadcast + auto reverse feedback & replay play/broadcast/path guard."""
+    app = create_app(machines_dir=STUDIO_ROOT / "machines")
+
+    def _recv_next_json(ws: Any) -> Dict[str, Any]:
+        for _ in range(16):
+            msg = ws.receive()
+            if msg.get("text") is not None:
+                return json.loads(msg["text"])
+        raise AssertionError("No JSON frame received on /ws/sim")
+
+    with TestClient(app) as client:
+        # 1. Mode B HIL 60 Hz poll loop -> /ws/sim broadcast + auto reverse feedback on CRITICAL crash!
+        with MockVirtualPlcModbusServer(host="127.0.0.1", port=0) as plc:
+            plc.set_slot(0, cmd_mm=150.0, act_mm=150.0, flags=0x0F)
+            plc.set_slot(1, cmd_mm=152.0, act_mm=152.0, flags=0x0F)  # 2.0 mm skew > 1.0 mm -> CRITICAL!
+            plc.set_slot(2, cmd_mm=100.0, act_mm=100.0, flags=0x0F)
+            plc.set_slot(3, cmd_mm=20.0, act_mm=20.0, flags=0x0F)
+            plc.set_slot(4, cmd_mm=550.0, act_mm=550.0, flags=0x0F)
+            plc.set_slot(5, cmd_mm=1950.0, act_mm=1950.0, flags=0x0F)
+            plc.set_slot(6, cmd_mm=0.1, act_mm=0.1, flags=0x0F)
+
+            with client.websocket_connect("/ws/sim?machine_id=electric_servo_pressbrake_7axis") as ws_sim:
+                _init_frame = _recv_next_json(ws_sim)
+                r_conn = client.post(
+                    "/api/pressbrake/hil/connect",
+                    json={
+                        "machine_id": "electric_servo_pressbrake_7axis",
+                        "host": "127.0.0.1",
+                        "port": plc.port,
+                        "poll_hz": 50.0,
+                        "feedback_mode": "softplc_fc16",
+                    },
+                )
+                assert r_conn.status_code == 200, r_conn.text
+
+                hil_frame = None
+                deadline = time.perf_counter() + 3.0
+                while time.perf_counter() < deadline:
+                    msg = _recv_next_json(ws_sim)
+                    if (msg.get("pressbrake_state") or {}).get("motion_source_mode") == "HIL_LOOPBACK":
+                        hil_frame = msg
+                        break
+                assert hil_frame is not None
+                assert hil_frame["has_fatal_crash"] is True
+
+                # Wait briefly for auto reverse feedback FC16 write
+                time.sleep(0.08)
+                assert plc.read_dds(19) == 4  # PedalCode.EmergencyStop
+                assert plc.read_dds(15) == 3  # HostCmd.RequestStop
+                assert plc.read_dds(16) >= 1
+                assert (plc.read_dds(14) & 0xFFFFFFFF) == SCHEMA_FINGERPRINT_CRC32
+
+                st_hil = client.get("/api/pressbrake/hil/status").json()
+                assert st_hil["connected"] is True
+                assert st_hil["read_count"] >= 1
+                assert st_hil["feedback_sent_count"] >= 1
+
+                r_disc = client.post("/api/pressbrake/hil/disconnect")
+                assert r_disc.status_code == 200
+                assert r_disc.json()["connected"] is False
+
+        # 2. Mode C Replay path traversal / excluded dir guard + /ws/sim broadcast + play loop
+        r_bad_trav = client.post(
+            "/api/pressbrake/replay/load",
+            json={"file_path": "../outside.jsonl"},
+        )
+        assert r_bad_trav.status_code == 403
+        r_bad_excl = client.post(
+            "/api/pressbrake/replay/load",
+            json={"file_path": "E:/DEV_CONTEXT_PROJECTs/dmc_motion/606bas/docs/a.jsonl"},
+        )
+        assert r_bad_excl.status_code == 403
+
+        def _rline(seq: int, mono: int) -> str:
+            return json.dumps(
+                {
+                    "BootCounter": 1, "Sequence": seq, "SourceMonoMs": mono,
+                    "ClockQuality": "VALID_SIM", "CyclePhase": "Positioning",
+                    "SubPhase": "WaitLoadAndTrigger", "StoppedEvidence": False,
+                    "Pedal": "ReadyMid", "SafetyStoLatched": False, "Y1Y2SkewMm": 0.0,
+                    "ActiveFaultCodes": [],
+                    "Axes": [
+                        {"AxisId": "Y1", "CommandMm": 230.0 - seq * 5.0, "EncoderMm": 230.0 - seq * 5.0, "Quality": "VALID_SIM"},
+                        {"AxisId": "Y2", "CommandMm": 230.0 - seq * 5.0, "EncoderMm": 230.0 - seq * 5.0, "Quality": "VALID_SIM"},
+                    ],
+                }
+            )
+
+        r_ld = client.post(
+            "/api/pressbrake/replay/load",
+            json={"jsonl_text": "\n".join([_rline(1, 1000), _rline(2, 1020), _rline(3, 1040)]) + "\n"},
+        )
+        assert r_ld.status_code == 200 and r_ld.json()["frame_count"] == 3
+
+        with client.websocket_connect("/ws/sim?machine_id=electric_servo_pressbrake_7axis") as ws_rep:
+            _init_rep = _recv_next_json(ws_rep)
+            r_play = client.post(
+                "/api/pressbrake/replay/control",
+                json={"action": "play", "machine_id": "electric_servo_pressbrake_7axis"},
+            )
+            assert r_play.status_code == 200 and r_play.json()["playing"] is True
+            seen_indices: List[int] = []
+            deadline = time.perf_counter() + 3.0
+            while len(seen_indices) < 3 and time.perf_counter() < deadline:
+                msg = _recv_next_json(ws_rep)
+                if (msg.get("pressbrake_state") or {}).get("motion_source_mode") == "REPLAY_JSONL":
+                    seen_indices.append(int(msg["frame_index"]))
+            assert seen_indices == [0, 1, 2]
+
+
+def test_audit_major2_multistep_playback_cad_http_hooker_and_variant_validator() -> None:
+    """Verify all 4 MAJOR-2 fixes: multi-step commit playback, HTTP cad-assets metadata, hooker sync, variant validator."""
+    # (a) Mode A multi-step commit in evaluate_cycle_frame + stepRecipes/use10Phase on PressbrakeProgramRequest
+    raw = json.loads(SAMPLE_PROGRAM_PATH.read_text(encoding="utf-8"))
+    step2 = dict(raw["part"]["bends"][0])
+    step2["bendIndex"] = 2
+    step2["backgaugeXMm"] = 75.0
+    raw["part"]["bends"].append(step2)
+    raw["use10Phase"] = True
+
+    manifest = MachineManifest.load_file(MANIFEST_PATH)
+    drv = PressbrakeTelemetryDriver(manifest, base_dir=PRESSBRAKE_DIR)
+    drv.configure_program(raw)
+
+    # Locate first frame of step 2 -> step 1 bend MUST be committed into rear_chain!
+    step2_idx = next(i for i, cf in enumerate(drv.cycle_frames) if cf.bend_index == 2)
+    f_step2, _ = drv.evaluate_cycle_frame(step2_idx)
+    assert len(f_step2["pressbrake_state"]["committed_bends"]) == 1
+    assert len(drv.plugin.rear_chain) == 1
+    # Scrubbing back to step 1 restores empty chains!
+    f_step1, _ = drv.evaluate_cycle_frame(0)
+    assert len(f_step1["pressbrake_state"]["committed_bends"]) == 0
+    assert len(drv.plugin.rear_chain) == 0
+
+    # (b) HTTP POST /api/machines/{id}/program accepts stepRecipes + use10Phase,
+    #     and POST /api/machines/{id}/cad-assets preserves SHELL_HOOD & XRAY_GHOST when omitted from query
+    app = create_app(machines_dir=STUDIO_ROOT / "machines")
+    client = TestClient(app)
+    raw_recipes = json.loads(SAMPLE_PROGRAM_PATH.read_text(encoding="utf-8"))
+    raw_recipes["use10Phase"] = True
+    raw_recipes["stepRecipes"] = [
+        {"StepIndex": 1, "TargetY1Mm": 144.6, "TargetY2Mm": 144.6, "BackgaugeXMm": 100.0, "BackgaugeRMm": 20.0},
+        {"StepIndex": 2, "TargetY1Mm": 144.6, "TargetY2Mm": 144.6, "BackgaugeXMm": 75.0, "BackgaugeRMm": 20.0, "FlipPart": True},
+    ]
+    r_prog = client.post("/api/machines/electric_servo_pressbrake_7axis/program", json=raw_recipes)
+    assert r_prog.status_code == 200, r_prog.text
+    assert r_prog.json()["total_frames"] >= 80
+    box_bytes = bytes(trimesh.creation.box([100.0, 100.0, 100.0]).export(file_type="stl"))
+    r_cad = client.post(
+        "/api/machines/electric_servo_pressbrake_7axis/cad-assets",
+        params={
+            "filename": "hood_http.stl",
+            "link_id": "E24_top_hood",
+            "replace_existing": "true",
+            "persist": "false",
+        },
+        content=box_bytes,
+    )
+    assert r_cad.status_code == 200, r_cad.text
+    r_m = client.get("/api/machines/electric_servo_pressbrake_7axis")
+    e24 = next(lk for lk in r_m.json()["links"] if lk["id"] == "E24_top_hood")
+    assert e24["element_code"] == "E24"
+    assert e24["visibility_group"] == "SHELL_HOOD"
+    assert e24["default_visibility"] == "XRAY_GHOST"
+    assert e24["xray_alpha"] == pytest.approx(0.18)
+
+    # (c) Hooker DIE_SHOULDER Zero-Jump offset still triggers collision via np.allclose(t_sheet, t_die)
+    drv_h = PressbrakeTelemetryDriver(manifest, base_dir=PRESSBRAKE_DIR)
+    st_open = drv_h.solver.solve({"Y1": 83.0, "Y2": 83.0, "X": 120.0, "R": 20.0, "Z1": 550.0, "Z2": 1950.0})
+    t_die = st_open.mount_poses["workpiece"]
+    # Move sheet up by +120 mm (Y in [120, 123], squarely inside E14_upper_punch [83, 203]) via ROBOT_GRIPPER,
+    # then Zero-Jump back to DIE_SHOULDER so DIE_SHOULDER preserves the non-identity offset.
+    t_robot_crash = make_origin_transform([0.0, 80.0, 1250.0], [0.0, 0.0, 0.0])
+    drv_h.hooker.switch_parent("ROBOT_GRIPPER", "E29_robot_gripper", t_robot_crash)
+    drv_h.hooker.update_parent_pose(make_origin_transform([0.0, 200.0, 1250.0], [0.0, 0.0, 0.0]))
+    t_after_back = drv_h.hooker.switch_parent("DIE_SHOULDER", "workpiece", t_die)
+    assert not np.allclose(t_after_back, t_die, atol=1e-7)
+    # Ingest telemetry with sheet still offset -> visual & collision both use shifted T_world_sheet!
+    f_hook, _ = drv_h.ingest_telemetry(
+        {
+            "bootCounter": 1, "sequence": 1, "sourceMonoMs": 100,
+            "clockQuality": "VALID_SIM", "cyclePhase": "Positioning",
+            "subPhase": "WaitLoadAndTrigger", "stoppedEvidence": False,
+            "pedal": "ReadyMid", "safetyStoLatched": False, "y1Y2SkewMm": 0.0,
+            "activeFaultCodes": [],
+            "axes": [
+                {"axisId": "Y1", "commandMm": 230.0, "encoderMm": 230.0, "quality": "VALID_SIM"},
+                {"axisId": "Y2", "commandMm": 230.0, "encoderMm": 230.0, "quality": "VALID_SIM"},
+            ],
+        }
+    )
+    assert f_hook["link_matrices"]["E22_sheet_metal"][13] == pytest.approx(120.0, abs=1e-4)
+    assert f_hook["has_fatal_crash"] is True
+
+    # (d) PressbrakeVariantGenerator supports [300, 6000] mm & enforces MachineSettingsValidator.cs bounds
+    d_300 = build_preset_drive_config("3axis", bending_length_mm=300.0)
+    m_300 = generate_pressbrake_variant_manifest(d_300, machine_id="pb_mini_300")
+    assert tuple(m_300.mounts["workpiece"].origin_xyz) == pytest.approx((0.0, 0.0, 150.0))
+    sols_300 = {lk.id: build_link_solid(lk) for lk in m_300.links}
+    assert all(s.is_watertight for s in sols_300.values())
+    rep_300 = CollisionEngine(m_300, sols_300).check(KinematicTreeSolver(m_300).solve(enforce_limits=True))
+    assert not rep_300.has_fatal_crash
+
+    # Reject out-of-range bendingLengthMm
+    with pytest.raises(ValueError, match="INVALID_BENDING_LENGTH"):
+        generate_pressbrake_variant_manifest(MachineDriveConfigDto(bendingLengthMm=250.0))
+    # Reject SingleScrewY with Y2 enabled
+    d_bad_topo = build_preset_drive_config("7axis")
+    d_bad_topo.ramTopology = "SingleScrewY"
+    with pytest.raises(ValueError, match="INVALID_TOPOLOGY_AXIS_STATE"):
+        generate_pressbrake_variant_manifest(d_bad_topo)
+    # Reject maxStrokeMm >= maxDaylightMm
+    with pytest.raises(ValueError, match="INVALID_STROKE_DAYLIGHT"):
+        generate_pressbrake_variant_manifest(MachineDriveConfigDto(maxStrokeMm=450.0, maxDaylightMm=400.0))
+    # Reject criticalSkewTripMm <= dynamicSkewWarningMm
+    with pytest.raises(ValueError, match="INVALID_SKEW_THRESHOLDS"):
+        generate_pressbrake_variant_manifest(
+            MachineDriveConfigDto(),
+            calibration=MachineCalibrationLimitsDto(dynamicSkewWarningMm=0.8, criticalSkewTripMm=0.5),
+        )
+    # Reject ISO 12622 working speed > 10 mm/s without AOPD
+    with pytest.raises(ValueError, match="ISO12622"):
+        generate_pressbrake_variant_manifest(
+            MachineDriveConfigDto(aopdLaserGuardInstalled=False),
+            calibration=MachineCalibrationLimitsDto(maxWorkingSpeedMmS=15.0),
+        )

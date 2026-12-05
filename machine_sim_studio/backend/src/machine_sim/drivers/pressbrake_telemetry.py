@@ -83,8 +83,8 @@ SUB_PHASES: Tuple[str, ...] = (
     "WaitUnloadHold",
     "Decompression",
     "FastReturn",
-    "HoldAtPinch",
-    "FaultStop",
+    "Homing",
+    "Jogging",
 )
 
 NULLABLE_AXIS_QUALITIES = frozenset({"UNMAPPED", "FAULT", "STALE", "NOT_INSTALLED"})
@@ -120,15 +120,13 @@ SubPhase = Literal[
     "WaitUnloadHold",
     "Decompression",
     "FastReturn",
-    "HoldAtPinch",
-    "FaultStop",
+    "Homing",
+    "Jogging",
 ]
 
 TriggerModeDto = Literal[
     "OperatorPedal",
-    "TwoHandButton",
     "RobotAutoCell",
-    "DryRunSim",
 ]
 
 RamTopologyDto = Literal["SingleScrewY", "DualScrewY1Y2"]
@@ -447,6 +445,8 @@ class PressbrakeProgramRequest(_CamelCasePressbrakeModel):
     die: DieDto
     drive: Optional[MachineDriveConfigDto] = None
     calibration: Optional[MachineCalibrationLimitsDto] = None
+    stepRecipes: Optional[List[Smc606StepRecipeDto]] = None
+    use10Phase: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -653,6 +653,7 @@ class PressbrakeTelemetryDriver:
 
         self.program: PressbrakeProgramRequest = _default_sample_program()
         self.cycle_frames: List[PressbrakeCycleFrame] = []
+        self._frame_chains: List[Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]] = []
         self.pinch_y_mm: float = self._extract_manifest_pinch_y(manifest)
         self.last_sequence: int = 0
         self.telemetry_frame_count: int = 0
@@ -856,14 +857,15 @@ class PressbrakeTelemetryDriver:
                 home_state.mount_poses.get("workpiece", np.eye(4, dtype=np.float64))
             )
 
-            if use_10phase or step_recipes:
+            effective_recipes = step_recipes if step_recipes is not None else req.stepRecipes
+            if use_10phase or req.use10Phase or effective_recipes:
                 self.cycle_frames = generate_10phase_multistep_cycle(
-                    part=req.part if not step_recipes else None,
+                    part=req.part if not effective_recipes else None,
                     punch=req.punch,
                     die=req.die,
                     drive=drive,
                     calibration=calib,
-                    step_recipes=step_recipes,
+                    step_recipes=effective_recipes,
                     pinch_y_mm=self.pinch_y_mm,
                 )
             else:
@@ -875,6 +877,30 @@ class PressbrakeTelemetryDriver:
                     calibration=calib,
                     pinch_y_mm=self.pinch_y_mm,
                 )
+
+            # Precompute per-frame committed flange chains for multi-step playback & timeline scrub
+            self._frame_chains = []
+            sim_mem = SheetMetalPlasticMemory()
+            for cf in self.cycle_frames:
+                self._frame_chains.append(
+                    (
+                        [dict(s) for s in sim_mem.front_chain],
+                        [dict(s) for s in sim_mem.rear_chain],
+                        [cb.to_dict() for cb in sim_mem.committed_bends],
+                    )
+                )
+                if cf.commit_bend_after_frame:
+                    sim_mem.active.bend_index = int(cf.bend_index)
+                    sim_mem.active.d_peak_mm = max(1.0, float(cf.penetration_depth_mm))
+                    sim_mem.active.alpha_unloaded_deg = float(cf.bend_angle_deg)
+                    flange_len = max(20.0, float(cf.axes.get("X", step0.backgaugeXMm)))
+                    sim_mem.commit_active_bend(
+                        side="rear",
+                        flange_length_mm=flange_len,
+                        direction="up",
+                        flip_part=bool(cf.flip_part_after_commit),
+                        next_bend_index=int(cf.bend_index) + 1,
+                    )
 
             phases_ordered: List[str] = []
             for cf in self.cycle_frames:
@@ -905,10 +931,28 @@ class PressbrakeTelemetryDriver:
             idx = max(0, min(len(self.cycle_frames) - 1, int(frame_index)))
             cf = self.cycle_frames[idx]
 
-            modified = self.plugin.set_bend_state(
-                penetration_depth_mm=cf.penetration_depth_mm,
-                bend_angle_deg=cf.bend_angle_deg,
-                punch_tip_y_mm=cf.punch_tip_y_mm,
+            # Apply multi-step committed flange chains for this frame index (supports forward/backward scrub!)
+            chain_modified = False
+            committed_bends_at_frame: List[Dict[str, Any]] = [
+                cb.to_dict() for cb in self.plastic_memory.committed_bends
+            ]
+            if idx < len(self._frame_chains):
+                f_chain, r_chain, c_bends = self._frame_chains[idx]
+                committed_bends_at_frame = list(c_bends)
+                if f_chain != self.plugin.front_chain or r_chain != self.plugin.rear_chain:
+                    self.plugin.apply_committed_chains(
+                        front_chain=f_chain,
+                        rear_chain=r_chain,
+                    )
+                    chain_modified = True
+
+            modified = (
+                self.plugin.set_bend_state(
+                    penetration_depth_mm=cf.penetration_depth_mm,
+                    bend_angle_deg=cf.bend_angle_deg,
+                    punch_tip_y_mm=cf.punch_tip_y_mm,
+                )
+                or chain_modified
             )
             kin_state = self.solver.solve(cf.axes, enforce_limits=False)
             t_die = kin_state.mount_poses.get("workpiece", np.eye(4, dtype=np.float64))
@@ -917,6 +961,7 @@ class PressbrakeTelemetryDriver:
                 kin_link_poses=kin_state.link_poses,
                 t_world_die_mount=t_die,
                 sf_enabled=("SF1" in cf.axes or "SF2" in cf.axes),
+                automation_handshake=cf.automation_handshake,
             )
             sf_map = (
                 {"SF1": cf.sf1_angle_deg, "SF2": cf.sf2_angle_deg}
@@ -924,6 +969,9 @@ class PressbrakeTelemetryDriver:
                 else None
             )
             calib = self.program.calibration or MachineCalibrationLimitsDto()
+            t_work_override = (
+                t_sheet if not np.allclose(t_sheet, t_die, atol=1e-7) else None
+            )
             report = evaluate_pressbrake_safety(
                 manifest=self.manifest,
                 collision_engine=self.collision,
@@ -934,7 +982,7 @@ class PressbrakeTelemetryDriver:
                 punch=self.program.punch,
                 die=self.program.die,
                 calibration=calib,
-                t_work_override=t_sheet if self.hooker.mode != "DIE_SHOULDER" else None,
+                t_work_override=t_work_override,
                 sf_angles_deg=sf_map,
             )
 
@@ -973,7 +1021,7 @@ class PressbrakeTelemetryDriver:
                     "sf1_angle_deg": round(cf.sf1_angle_deg, 3),
                     "sf2_angle_deg": round(cf.sf2_angle_deg, 3),
                     "active_bend_index": int(cf.bend_index),
-                    "committed_bends": [cb.to_dict() for cb in self.plastic_memory.committed_bends],
+                    "committed_bends": committed_bends_at_frame,
                     "hooker_mode": self.hooker.mode,
                     "motion_source_mode": self.motion_source_mode,
                 },
@@ -1112,17 +1160,26 @@ class PressbrakeTelemetryDriver:
             t_die = kin_state.mount_poses.get("workpiece", np.eye(4, dtype=np.float64))
             sf1_val = valid_axes.get("SF1")
             sf2_val = valid_axes.get("SF2")
+            hs_dict = (
+                tf.automationHandshake.model_dump()
+                if tf.automationHandshake is not None
+                else None
+            )
             t_sheet = self.hooker.sync_for_sub_phase(
                 sub_phase=tf.subPhase,
                 kin_link_poses=kin_state.link_poses,
                 t_world_die_mount=t_die,
                 sf_enabled=(sf1_val is not None or sf2_val is not None),
+                automation_handshake=hs_dict,
             )
 
             sf_angles_arg: Optional[Dict[str, Optional[float]]] = None
             if sf1_val is not None or sf2_val is not None:
                 sf_angles_arg = {"SF1": sf1_val, "SF2": sf2_val}
 
+            t_work_override = (
+                t_sheet if not np.allclose(t_sheet, t_die, atol=1e-7) else None
+            )
             report = evaluate_pressbrake_safety(
                 manifest=self.manifest,
                 collision_engine=self.collision,
@@ -1135,7 +1192,7 @@ class PressbrakeTelemetryDriver:
                 calibration=calib,
                 aopd_obstructed=aopd_obstructed,
                 extra_obstructions=extra_obstructions,
-                t_work_override=t_sheet if self.hooker.mode != "DIE_SHOULDER" else None,
+                t_work_override=t_work_override,
                 sf_angles_deg=sf_angles_arg,
             )
 
@@ -1147,12 +1204,6 @@ class PressbrakeTelemetryDriver:
                     fault_codes.append("SAFETY_STO_LATCHED")
                 if "PEDAL_EMERGENCY_STOP" not in fault_codes:
                     fault_codes.append("PEDAL_EMERGENCY_STOP")
-
-            hs_dict = (
-                tf.automationHandshake.model_dump()
-                if tf.automationHandshake is not None
-                else None
-            )
 
             sim_frame = build_pressbrake_sim_state_frame(
                 manifest=self.manifest,

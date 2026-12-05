@@ -4283,8 +4283,8 @@ def create_app(
         axis_name: Optional[str] = Query(default=None),
         source_unit: str = Query(default="auto"),
         color_hex: str = Query(default="#94a3b8"),
-        visibility_group: Optional[str] = Query(default="ACTUATOR"),
-        default_visibility: str = Query(default="SOLID"),
+        visibility_group: Optional[str] = Query(default=None),
+        default_visibility: Optional[str] = Query(default=None),
         attach_to_tree: bool = Query(default=True),
         replace_existing: bool = Query(default=False),
         persist: bool = Query(default=True),
@@ -4302,7 +4302,9 @@ def create_app(
         resolved_source_unit = str(json_meta.get("source_unit", source_unit))
         resolved_color_hex = str(json_meta.get("color_hex", color_hex))
         resolved_vis_group = json_meta.get("visibility_group", visibility_group)
-        resolved_def_vis = str(json_meta.get("default_visibility", default_visibility))
+        resolved_def_vis = json_meta.get("default_visibility", default_visibility)
+        if isinstance(resolved_def_vis, str) and not resolved_def_vis.strip():
+            resolved_def_vis = None
         resolved_attach = bool(json_meta.get("attach_to_tree", attach_to_tree))
         resolved_replace = bool(json_meta.get("replace_existing", replace_existing))
         resolved_persist = bool(json_meta.get("persist", persist))

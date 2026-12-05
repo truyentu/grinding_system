@@ -1,22 +1,35 @@
-"""Mode B Pressbrake HIL Modbus TCP Driver (`M4-U3` §2.2 & `Smc606RegisterMap.g.cs`).
+"""Mode B Pressbrake HIL Modbus TCP Driver (`M4-U3` §2.2 & `smc606_register_map.json`).
 
-Implements bit-for-bit parity with `.NET Pressbrake.Transport.Smc606Modbus`:
-- 0-based Modbus word addressing: `word_addr = 10000 + dds_index * 2` (`HOLDING_INT32_CDAB` / `HOLDING_UINT32_CDAB`).
+Implements bit-for-bit 1:1 parity with `docs/contracts/smc606_register_map.json`,
+`Smc606RegisterMap.g.cs`, `Smc606ModbusMapper.cs`, and `VirtualPlcStateEngine.cs`:
+- 0-based Modbus word addressing: `word_addr = 10000 + dds_index * 2`
+  (`HOLDING_INT32_CDAB` / `HOLDING_UINT32_CDAB`, LowWordFirst).
 - Exact 4 atomic FC03 chunks (`<= 60` DINTs / `<= 120` words, even word count):
   1. `DDS[0..22]`   -> `(10000, 46)`
   2. `DDS[64..123]` -> `(10128, 120)`
   3. `DDS[124..183]`-> `(10248, 120)`
   4. `DDS[184..192]`-> `(10368, 18)`
-- Header verification: `DDS[0] == 0x50423630`, `uint32(DDS[14]) == 0xE7FE7A80`,
-  and atomic snapshot torn-read guard `DDS[13] == DDS[192]` (retry `<= 3`, fail-closed).
-- 16 canonical slots (stride 8 DINTs at `DDS[64..191]`): `(slotFlags & 0x03) == 0` decodes
-  strictly to `commandMm=None, encoderMm=None, quality="UNMAPPED"`.
+- SystemHeader `DDS[0..22]` exact register offsets:
+  - `DDS[0]` MagicHeader (`0x50423630`), `DDS[1]` MapSchemaVersion, `DDS[2]` BootCounter,
+  - `DDS[3]` CoreHeartbeatSeq, `DDS[4]` PlcAckSeq, `DDS[5]` CyclePhaseCode,
+  - `DDS[6]` SubPhaseCode, `DDS[7]` TriggerModeCode, `DDS[8]` PedalStateCode,
+  - `DDS[9]` SafetyFlags, `DDS[10]` AutomationHandshakeBits, `DDS[11]` ActiveFaultBitmask,
+  - `DDS[12]` Y1Y2SkewNm, `DDS[13]` TelemetryFrameSeqHead, `DDS[14]` SchemaFingerprintCrc32 (`0xE7FE7A80`),
+  - `DDS[15]` HostCmdCode, `DDS[16]` HostCmdSeq, `DDS[17..18]` HostCmdParam0/1,
+  - `DDS[19]` HostSimPedalCode, `DDS[20]` HostSimRobotBits, `DDS[21]` HostCmdResultCode,
+  - `DDS[22]` PlcMonoMs.
+- AxisTelemetry `DDS[64..191]` (16 slots x stride 8 DINTs) + `DDS[192]` TelemetryFrameSeqTail:
+  - `+0 CmdPosUm, +1 ActPosUm, +2 MotorEquivUm, +3 ActVelUmS, +4 ActTorquePermille,`
+    `+5 AxisStateCode, +6 AxisErrorCode, +7 SlotFlags`.
+  - `(slotFlags & 0x03) == 0` -> `commandMm=None, encoderMm=None, quality="UNMAPPED"`.
+  - `(slotFlags & 0x40) != 0` -> `quality="FAULT"` (`SlotFlags.Fault` bit 6).
 - Safety invariant: loopback-only (`127.0.0.1`, `::1`, `localhost`) when `allow_live_hardware=False`
-  (non-loopback raises `PermissionError`, mapped to HTTP 403 by the FastAPI router).
+  (non-loopback raises `PermissionError`, mapped to HTTP 403 by `routers/pressbrake.py`).
 - Reverse sensor feedback preserving `DDS[14] == 0xE7FE7A80`:
-  - Branch B1 (`virtual_plc_http`): loopback HTTP POST to `VirtualPlcHilBridge` (`X-Hil-Session-Token`).
-  - Branch B2 (`softplc_fc16`): FC16 writes to `DDS[19]` (`PedalCode`), `DDS[15..16]` (`HostCmd`/`Seq`),
-    and `DDS[20]` (`HandshakeBits`: `0x02/0x100/0x200/0x400`).
+  - Branch B1 (`virtual_plc_http`): direct loopback HTTP POST (`http.client`, zero proxy lookup)
+    to `VirtualPlcHilBridge` with `X-Hil-Session-Token`.
+  - Branch B2 (`softplc_fc16`): FC16 writes to `DDS[19]` (`HostSimPedalCode`),
+    `DDS[15..16]` (`HostCmdCode`/`HostCmdSeq`), and `DDS[20]` (`HostSimRobotBits`).
 """
 
 from __future__ import annotations
@@ -53,84 +66,124 @@ MAX_MODBUS_WORDS_PER_FRAME = 120
 MAGIC_HEADER_VALUE = 0x50423630
 SCHEMA_FINGERPRINT_CRC32 = 0xE7FE7A80
 
+# Exact SystemHeader DDS[0..22] offsets from `smc606_register_map.json` / `Smc606RegisterMap.g.cs`
 DDS_MAGIC = 0
-DDS_PROTO_VER = 1
+DDS_MAP_SCHEMA_VERSION = 1
 DDS_BOOT_COUNTER = 2
-DDS_PLC_HEARTBEAT = 3
-DDS_CYCLE_PHASE = 4
-DDS_SUB_PHASE = 5
-DDS_FAULT_BITMASK = 6
-DDS_SAFETY_BITS = 7
-DDS_Y1Y2_SKEW_NM = 8
-DDS_ACTIVE_RECIPE_SEQ = 9
-DDS_TRIGGER_MODE = 10
-DDS_STATUS_FLAGS = 11
-DDS_SOURCE_MONO_MS = 12
+DDS_CORE_HEARTBEAT_SEQ = 3
+DDS_PLC_ACK_SEQ = 4
+DDS_CYCLE_PHASE_CODE = 5
+DDS_SUB_PHASE_CODE = 6
+DDS_TRIGGER_MODE_CODE = 7
+DDS_PEDAL_STATE_CODE = 8
+DDS_SAFETY_FLAGS = 9
+DDS_AUTOMATION_HANDSHAKE_BITS = 10
+DDS_ACTIVE_FAULT_BITMASK = 11
+DDS_Y1Y2_SKEW_NM = 12
 DDS_SNAP_SEQ_HEAD = 13
 DDS_SCHEMA_CRC32 = 14
 DDS_HOST_CMD = 15
 DDS_HOST_CMD_SEQ = 16
-DDS_PEDAL_CODE = 19
-DDS_HANDSHAKE_BITS = 20
+DDS_HOST_CMD_PARAM0 = 17
+DDS_HOST_CMD_PARAM1 = 18
+DDS_HOST_SIM_PEDAL_CODE = 19
+DDS_HOST_SIM_ROBOT_BITS = 20
+DDS_HOST_CMD_RESULT_CODE = 21
+DDS_PLC_MONO_MS = 22
+
+# Exact AxisTelemetry DDS[64..192] offsets (stride 8 DINTs)
 DDS_SLOT_BASE = 64
 DDS_SLOT_STRIDE = 8
+AXIS_OFF_CMD_POS_UM = 0
+AXIS_OFF_ACT_POS_UM = 1
+AXIS_OFF_MOTOR_EQUIV_UM = 2
+AXIS_OFF_ACT_VEL_UM_S = 3
+AXIS_OFF_ACT_TORQUE_PERMILLE = 4
+AXIS_OFF_AXIS_STATE_CODE = 5
+AXIS_OFF_AXIS_ERROR_CODE = 6
+AXIS_OFF_SLOT_FLAGS = 7
 DDS_SNAP_SEQ_TAIL = 192
 
+# HostCmd & PedalCode constants
 HOST_CMD_REQUEST_STOP = 3
+PEDAL_CODE_UNKNOWN = 0
+PEDAL_CODE_RELEASED = 1
+PEDAL_CODE_READY_MID = 2
+PEDAL_CODE_DOWN_BEND = 3
 PEDAL_CODE_EMERGENCY_STOP = 4
 
-HANDSHAKE_BIT_PART_SEATED = 0x02
-HANDSHAKE_BIT_PERMIT_APPROACH = 0x100
-HANDSHAKE_BIT_READY_TO_BEND = 0x200
-HANDSHAKE_BIT_HOLDING_PART = 0x400
+# SafetyFlags bitmask (DDS[9])
+SAFE_BIT_STOPPED_EVIDENCE = 1 << 0
+SAFE_BIT_ALL_AXES_HOMED = 1 << 1
+SAFE_BIT_HEARTBEAT_HEALTHY = 1 << 2
+SAFE_BIT_SAFETY_STO_LATCHED = 1 << 3
+SAFE_BIT_ESTOP_ACTIVE = 1 << 4
+SAFE_BIT_AOPD_BEAM_BLOCKED = 1 << 5
+SAFE_BIT_GUARD_DOOR_OPEN = 1 << 6
+SAFE_BIT_LINEAR_SCALE_ACTIVE = 1 << 7
+SAFE_BIT_DUAL_SCREW_MODE = 1 << 8
 
+# HandshakeBits bitmask (DDS[10] PLC->PC and DDS[20] PC->PLC)
+HANDSHAKE_BIT_READY_TO_LOAD = 1 << 0       # 0x001
+HANDSHAKE_BIT_PART_SEATED = 1 << 1         # 0x002
+HANDSHAKE_BIT_AT_PINCH_POINT = 1 << 2      # 0x004
+HANDSHAKE_BIT_AT_BDC_WAIT_GRIP = 1 << 3    # 0x008
+HANDSHAKE_BIT_PERMIT_APPROACH = 1 << 8     # 0x100
+HANDSHAKE_BIT_READY_TO_BEND = 1 << 9       # 0x200
+HANDSHAKE_BIT_HOLDING_PART = 1 << 10       # 0x400
+
+# SlotFlags bitmask (AxisTelemetry offset +7)
+SLOT_BIT_ENABLED = 1 << 0                  # 0x01
+SLOT_BIT_MAPPED = 1 << 1                   # 0x02
+SLOT_BIT_SERVO_ON = 1 << 2                 # 0x04
+SLOT_BIT_HOMED = 1 << 3                    # 0x08
+SLOT_BIT_IN_POSITION = 1 << 4              # 0x10
+SLOT_BIT_MOVING = 1 << 5                   # 0x20
+SLOT_BIT_FAULT = 1 << 6                    # 0x40
+SLOT_BIT_SCALE_FEEDBACK_ACTIVE = 1 << 7    # 0x80
+
+# Exact CyclePhase enum (0..8, else "Unknown") from `smc606_register_map.json` & `Smc606ModbusMapper.cs`
 _CYCLE_PHASE_BY_CODE: Dict[int, str] = {
     0: "Idle",
     1: "Preparing",
     2: "Positioning",
-    3: "FastApproach",
-    4: "MuteTransition",
-    5: "Bending",
-    6: "Dwell",
-    7: "Decompression",
-    8: "Returning",
-    9: "Completed",
-    10: "StopRequested",
-    11: "Stopped",
-    12: "FaultStopped",
-    13: "Homing",
-    14: "Faulted",
-    15: "Unknown",
+    3: "Bending",
+    4: "Returning",
+    5: "Completed",
+    6: "StopRequested",
+    7: "Stopped",
+    8: "FaultStopped",
 }
 
+# Exact PedalCode enum (0..4) from `smc606_register_map.json` & `Smc606ModbusMapper.cs`
 _PEDAL_BY_CODE: Dict[int, str] = {
-    0: "Released",
-    1: "ReadyMid",
-    2: "DownBend",
-    3: "Released",
+    0: "Unknown",
+    1: "Released",
+    2: "ReadyMid",
+    3: "DownBend",
     4: "EmergencyStop",
 }
 
+# Exact TriggerMode enum (0..1) from `smc606_register_map.json` & `Smc606ModbusMapper.cs`
 _TRIGGER_MODE_BY_CODE: Dict[int, str] = {
     0: "OperatorPedal",
-    1: "TwoHandButton",
-    2: "RobotAutoCell",
-    3: "DryRunSim",
+    1: "RobotAutoCell",
 }
 
+# Exact FaultBits bit positions 0..11 from `smc606_register_map.json:976-1039` & `Smc606ModbusMapper.cs:185-196`
 _FAULT_BIT_NAMES: Tuple[Tuple[int, str], ...] = (
     (1 << 0, "SMC606_SAFETY_STO"),
-    (1 << 1, "SMC606_Y1_Y2_SKEW_FAULT"),
-    (1 << 2, "SMC606_BELT_SLIP"),
-    (1 << 3, "SMC606_AOPD_VIOLATION"),
-    (1 << 4, "SMC606_PEDAL_EMERGENCY_STOP"),
-    (1 << 5, "SMC606_GUARD_DOOR_FAULT"),
-    (1 << 6, "SMC606_HEARTBEAT_TIMEOUT"),
-    (1 << 7, "SMC606_HARD_LIMIT_TRIPPED"),
-    (1 << 8, "SMC606_DRIVE_ALARM"),
-    (1 << 9, "SMC606_THERMAL_I2T_FAULT"),
+    (1 << 1, "SMC606_PEDAL_EMERGENCY_STOP"),
+    (1 << 2, "SMC606_Y1_Y2_SKEW_FAULT"),
+    (1 << 3, "SMC606_BELT_SLIP"),
+    (1 << 4, "SMC606_HEARTBEAT_TIMEOUT"),
+    (1 << 5, "SMC606_AOPD_VIOLATION"),
+    (1 << 6, "SMC606_HARD_LIMIT_TRIPPED"),
+    (1 << 7, "SMC606_DRIVE_ALARM"),
+    (1 << 8, "SMC606_THERMAL_I2T_FAULT"),
+    (1 << 9, "SMC606_RECIPE_CRC32_MISMATCH"),
     (1 << 10, "SMC606_CFG_CRC32_MISMATCH"),
-    (1 << 11, "SMC606_RECIPE_CRC32_MISMATCH"),
+    (1 << 11, "SMC606_GUARD_DOOR_FAULT"),
 )
 
 FeedbackMode = Literal["softplc_fc16", "virtual_plc_http"]
@@ -164,13 +217,20 @@ class HilSlotReading:
     axis_id: str
     command_um: int
     actual_um: int
+    motor_equiv_um: int
     velocity_um_s: int
     torque_permille: int
+    axis_state_code: int
+    axis_error_code: int
     slot_flags: int
 
     @property
     def is_mapped(self) -> bool:
-        return (self.slot_flags & 0x03) != 0
+        return (self.slot_flags & (SLOT_BIT_ENABLED | SLOT_BIT_MAPPED)) != 0
+
+    @property
+    def has_fault(self) -> bool:
+        return (self.slot_flags & SLOT_BIT_FAULT) != 0
 
 
 @dataclass
@@ -178,20 +238,19 @@ class HilAtomicSnapshot:
     magic: int
     schema_crc32: int
     boot_counter: int
-    plc_heartbeat: int
+    core_heartbeat_seq: int
+    plc_ack_seq: int
     cycle_phase_code: int
     sub_phase_code: int
-    fault_bitmask: int
-    safety_bits: int
-    y1_y2_skew_nm: int
-    active_recipe_seq: int
     trigger_mode_code: int
-    status_flags: int
-    source_mono_ms: int
+    pedal_state_code: int
+    safety_flags: int
+    automation_handshake_bits: int
+    fault_bitmask: int
+    y1_y2_skew_nm: int
     head_seq: int
     tail_seq: int
-    pedal_code: int
-    handshake_bits: int
+    plc_mono_ms: int
     slots: List[HilSlotReading] = field(default_factory=list)
     receive_mono_ms: int = 0
 
@@ -242,6 +301,8 @@ class PressbrakeHilModbusDriver:
         self._cmd_seq: int = 0
         self._last_snapshot: Optional[HilAtomicSnapshot] = None
         self._read_count: int = 0
+        self._feedback_sent_count: int = 0
+        self._last_error: Optional[str] = None
 
     @property
     def connected(self) -> bool:
@@ -306,11 +367,14 @@ class PressbrakeHilModbusDriver:
                     HilSlotReading(
                         slot_index=s,
                         axis_id=CANONICAL_SLOT_IDS[s],
-                        command_um=dds_map[base + 0],
-                        actual_um=dds_map[base + 1],
-                        velocity_um_s=dds_map[base + 2],
-                        torque_permille=dds_map[base + 3],
-                        slot_flags=dds_map[base + 4] & 0xFFFFFFFF,
+                        command_um=dds_map[base + AXIS_OFF_CMD_POS_UM],
+                        actual_um=dds_map[base + AXIS_OFF_ACT_POS_UM],
+                        motor_equiv_um=dds_map[base + AXIS_OFF_MOTOR_EQUIV_UM],
+                        velocity_um_s=dds_map[base + AXIS_OFF_ACT_VEL_UM_S],
+                        torque_permille=dds_map[base + AXIS_OFF_ACT_TORQUE_PERMILLE],
+                        axis_state_code=dds_map[base + AXIS_OFF_AXIS_STATE_CODE],
+                        axis_error_code=dds_map[base + AXIS_OFF_AXIS_ERROR_CODE],
+                        slot_flags=dds_map[base + AXIS_OFF_SLOT_FLAGS] & 0xFFFFFFFF,
                     )
                 )
 
@@ -318,31 +382,31 @@ class PressbrakeHilModbusDriver:
                 magic=magic,
                 schema_crc32=schema_crc,
                 boot_counter=max(0, dds_map[DDS_BOOT_COUNTER]),
-                plc_heartbeat=dds_map[DDS_PLC_HEARTBEAT],
-                cycle_phase_code=dds_map[DDS_CYCLE_PHASE],
-                sub_phase_code=dds_map[DDS_SUB_PHASE],
-                fault_bitmask=dds_map[DDS_FAULT_BITMASK] & 0xFFFFFFFF,
-                safety_bits=dds_map[DDS_SAFETY_BITS] & 0xFFFFFFFF,
+                core_heartbeat_seq=dds_map[DDS_CORE_HEARTBEAT_SEQ],
+                plc_ack_seq=dds_map[DDS_PLC_ACK_SEQ],
+                cycle_phase_code=dds_map[DDS_CYCLE_PHASE_CODE],
+                sub_phase_code=dds_map[DDS_SUB_PHASE_CODE],
+                trigger_mode_code=dds_map[DDS_TRIGGER_MODE_CODE],
+                pedal_state_code=dds_map[DDS_PEDAL_STATE_CODE],
+                safety_flags=dds_map[DDS_SAFETY_FLAGS] & 0xFFFFFFFF,
+                automation_handshake_bits=dds_map[DDS_AUTOMATION_HANDSHAKE_BITS] & 0xFFFFFFFF,
+                fault_bitmask=dds_map[DDS_ACTIVE_FAULT_BITMASK] & 0xFFFFFFFF,
                 y1_y2_skew_nm=dds_map[DDS_Y1Y2_SKEW_NM],
-                active_recipe_seq=dds_map[DDS_ACTIVE_RECIPE_SEQ],
-                trigger_mode_code=dds_map[DDS_TRIGGER_MODE],
-                status_flags=dds_map[DDS_STATUS_FLAGS] & 0xFFFFFFFF,
-                source_mono_ms=max(0, dds_map[DDS_SOURCE_MONO_MS]),
                 head_seq=head_seq,
                 tail_seq=tail_seq,
-                pedal_code=dds_map[DDS_PEDAL_CODE],
-                handshake_bits=dds_map[DDS_HANDSHAKE_BITS] & 0xFFFFFFFF,
+                plc_mono_ms=max(0, dds_map[DDS_PLC_MONO_MS]),
                 slots=slots,
                 receive_mono_ms=int(time.monotonic() * 1000.0),
             )
             self._last_snapshot = snap
             self._read_count += 1
+            self._last_error = None
             return snap
 
         raise RuntimeError(f"Failed atomic snapshot after {retries} attempts: {last_err}")
 
     def snapshot_to_telemetry_frame(self, snap: HilAtomicSnapshot) -> TelemetryFrame:
-        """Convert verified `HilAtomicSnapshot` into canonical v1.3.0 `TelemetryFrame`."""
+        """Convert verified `HilAtomicSnapshot` into canonical v1.3.0 `TelemetryFrame` matching `Smc606ModbusMapper.cs`."""
         phase = _CYCLE_PHASE_BY_CODE.get(snap.cycle_phase_code, "Unknown")
         sub_phase = (
             SUB_PHASES[snap.sub_phase_code]
@@ -350,9 +414,11 @@ class PressbrakeHilModbusDriver:
             else "None"
         )
         trigger_mode = _TRIGGER_MODE_BY_CODE.get(snap.trigger_mode_code, "OperatorPedal")
-        pedal = _PEDAL_BY_CODE.get(snap.pedal_code, "Unknown")
-        sto_latched = bool(snap.safety_bits & 0x01) or (snap.pedal_code == PEDAL_CODE_EMERGENCY_STOP)
-        stopped_evidence = bool(snap.safety_bits & 0x02) or phase in ("Idle", "Stopped", "FaultStopped")
+        pedal = _PEDAL_BY_CODE.get(snap.pedal_state_code, "Unknown")
+
+        # Exact SafetyFlags bit positions from `smc606_register_map.json:884-932`
+        stopped_evidence = bool(snap.safety_flags & SAFE_BIT_STOPPED_EVIDENCE)
+        sto_latched = bool(snap.safety_flags & SAFE_BIT_SAFETY_STO_LATCHED)
 
         fault_codes = [
             name for mask, name in _FAULT_BIT_NAMES if (snap.fault_bitmask & mask) != 0
@@ -370,28 +436,29 @@ class PressbrakeHilModbusDriver:
                     )
                 )
             else:
-                has_fault = bool(sr.slot_flags & 0x10)
                 axes.append(
                     TelemetryAxisSample(
                         axisId=sr.axis_id,  # type: ignore[arg-type]
                         commandMm=sr.command_um / 1000.0,
                         encoderMm=sr.actual_um / 1000.0,
-                        quality="FAULT" if has_fault else "VALID_SIM",
+                        quality="FAULT" if sr.has_fault else "VALID_SIM",
                     )
                 )
 
+        # All 5 AutomationHandshake flags reside in DDS[10] (`AutomationHandshakeBits`)
+        hs_bits = snap.automation_handshake_bits
         hs = AutomationHandshakeDto(
-            readyToLoad=bool(snap.status_flags & 0x01),
-            partSeatedOnFingers=bool(snap.handshake_bits & HANDSHAKE_BIT_PART_SEATED),
-            atPinchPointClamped=bool(snap.status_flags & 0x04),
-            atBdcWaitRobotGrip=bool(snap.status_flags & 0x08),
-            robotPermitMotion=bool(snap.handshake_bits & HANDSHAKE_BIT_PERMIT_APPROACH),
+            readyToLoad=bool(hs_bits & HANDSHAKE_BIT_READY_TO_LOAD),
+            partSeatedOnFingers=bool(hs_bits & HANDSHAKE_BIT_PART_SEATED),
+            atPinchPointClamped=bool(hs_bits & HANDSHAKE_BIT_AT_PINCH_POINT),
+            atBdcWaitRobotGrip=bool(hs_bits & HANDSHAKE_BIT_AT_BDC_WAIT_GRIP),
+            robotPermitMotion=bool(hs_bits & HANDSHAKE_BIT_PERMIT_APPROACH),
         )
 
         return TelemetryFrame(
             bootCounter=snap.boot_counter,
             sequence=max(0, snap.head_seq),
-            sourceMonoMs=snap.source_mono_ms,
+            sourceMonoMs=snap.plc_mono_ms,
             receiveMonoMs=snap.receive_mono_ms,
             clockQuality="VALID_SIM",
             cyclePhase=phase,  # type: ignore[arg-type]
@@ -420,7 +487,7 @@ class PressbrakeHilModbusDriver:
     ) -> Dict[str, Any]:
         """Inject physical/sensor feedback back into VirtualPlc (B1 HTTP) or SoftPLC (B2 FC16).
 
-        Strictly preserves `DDS[14] == 0xE7FE7A80` (never touches SchemaCrc32).
+        Strictly preserves `DDS[14] == 0xE7FE7A80` (never touches SchemaFingerprintCrc32).
         """
         if self.feedback_mode == "virtual_plc_http":
             if not self.virtual_plc_bridge_url:
@@ -463,6 +530,7 @@ class PressbrakeHilModbusDriver:
                 conn.close()
             if status_code >= 400:
                 raise RuntimeError(f"VirtualPlcHilBridge returned HTTP {status_code}: {body}")
+            self._feedback_sent_count += 1
             return {"mode": "virtual_plc_http", "status": status_code, "response": body}
 
         # Branch B2: SoftPLC FC16 (DDS[19]=4, DDS[15..16]=[3, seq++], DDS[20]=HandshakeBits)
@@ -471,7 +539,7 @@ class PressbrakeHilModbusDriver:
                 raise ConnectionError("PressbrakeHilModbusDriver is not connected")
             if critical_crash or aopd_blocked or guard_door_open:
                 self._client.write_multiple_registers(
-                    dds_to_modbus_word(DDS_PEDAL_CODE),
+                    dds_to_modbus_word(DDS_HOST_SIM_PEDAL_CODE),
                     encode_holding_registers("HOLDING_INT32_CDAB", PEDAL_CODE_EMERGENCY_STOP),
                 )
             if request_stop or critical_crash or aopd_blocked:
@@ -494,9 +562,10 @@ class PressbrakeHilModbusDriver:
             if holding_part:
                 hs_mask |= HANDSHAKE_BIT_HOLDING_PART
             self._client.write_multiple_registers(
-                dds_to_modbus_word(DDS_HANDSHAKE_BITS),
+                dds_to_modbus_word(DDS_HOST_SIM_ROBOT_BITS),
                 encode_holding_registers("HOLDING_UINT32_CDAB", hs_mask),
             )
+            self._feedback_sent_count += 1
             return {
                 "mode": "softplc_fc16",
                 "cmd_seq": self._cmd_seq,
@@ -510,17 +579,19 @@ class PressbrakeHilModbusDriver:
             "port": self.port,
             "feedback_mode": self.feedback_mode,
             "read_count": self._read_count,
+            "feedback_sent_count": self._feedback_sent_count,
+            "last_error": self._last_error,
             "hardware_authorized": False,
         }
 
 
 # ---------------------------------------------------------------------------
-# Loopback Mock VirtualPlc Modbus TCP Server (for HIL Unit & Integration Tests)
+# Loopback Mock VirtualPlc Modbus TCP Server (1:1 Smc606RegisterMap Layout)
 # ---------------------------------------------------------------------------
 
 
 class MockVirtualPlcModbusServer:
-    """Real loopback Modbus TCP server speaking `Smc606RegisterMap` CDAB on `127.0.0.1:0`."""
+    """Real loopback Modbus TCP server speaking canonical `smc606_register_map.json` CDAB layout."""
 
     def __init__(self, *, host: str = "127.0.0.1", port: int = 0) -> None:
         if not is_loopback_host(host):
@@ -535,15 +606,23 @@ class MockVirtualPlcModbusServer:
         self._srv_sock: Optional[socket.socket] = None
         self._accept_thread: Optional[threading.Thread] = None
 
-        # Initialize canonical SMC606 header registers
+        # Initialize canonical SMC606 SystemHeader registers matching `smc606_register_map.json`
         self.write_dds(DDS_MAGIC, MAGIC_HEADER_VALUE)
-        self.write_dds(DDS_PROTO_VER, 1)
+        self.write_dds(DDS_MAP_SCHEMA_VERSION, 1)
         self.write_dds(DDS_BOOT_COUNTER, 1)
-        self.write_dds(DDS_PLC_HEARTBEAT, 1)
-        self.write_dds(DDS_CYCLE_PHASE, 5)  # Bending
-        self.write_dds(DDS_SUB_PHASE, 5)    # BendingPress
+        self.write_dds(DDS_CORE_HEARTBEAT_SEQ, 1)
+        self.write_dds(DDS_PLC_ACK_SEQ, 1)
+        self.write_dds(DDS_CYCLE_PHASE_CODE, 3)  # CyclePhase.Bending = 3
+        self.write_dds(DDS_SUB_PHASE_CODE, 5)    # SubPhase.BendingPress = 5
+        self.write_dds(DDS_TRIGGER_MODE_CODE, 0) # TriggerMode.OperatorPedal = 0
+        self.write_dds(DDS_PEDAL_STATE_CODE, PEDAL_CODE_DOWN_BEND)  # PedalCode.DownBend = 3
+        self.write_dds(DDS_SAFETY_FLAGS, SAFE_BIT_ALL_AXES_HOMED | SAFE_BIT_HEARTBEAT_HEALTHY | SAFE_BIT_DUAL_SCREW_MODE, unsigned=True)
+        self.write_dds(DDS_AUTOMATION_HANDSHAKE_BITS, 0, unsigned=True)
+        self.write_dds(DDS_ACTIVE_FAULT_BITMASK, 0, unsigned=True)
+        self.write_dds(DDS_Y1Y2_SKEW_NM, 0)
         self.write_dds(DDS_SNAP_SEQ_HEAD, 1)
         self.write_dds(DDS_SCHEMA_CRC32, SCHEMA_FINGERPRINT_CRC32, unsigned=True)
+        self.write_dds(DDS_PLC_MONO_MS, 1000)
         self.write_dds(DDS_SNAP_SEQ_TAIL, 1)
 
     def write_dds(self, dds_index: int, value: int, *, unsigned: bool = False) -> None:
@@ -568,16 +647,23 @@ class MockVirtualPlcModbusServer:
         *,
         cmd_mm: float = 0.0,
         act_mm: float = 0.0,
+        motor_equiv_mm: Optional[float] = None,
         vel_mm_s: float = 0.0,
         torque_permille: int = 0,
+        axis_state_code: int = 1,
+        axis_error_code: int = 0,
         flags: int = 0x0F,
     ) -> None:
         base = DDS_SLOT_BASE + int(slot_index) * DDS_SLOT_STRIDE
-        self.write_dds(base + 0, int(round(cmd_mm * 1000.0)))
-        self.write_dds(base + 1, int(round(act_mm * 1000.0)))
-        self.write_dds(base + 2, int(round(vel_mm_s * 1000.0)))
-        self.write_dds(base + 3, int(torque_permille))
-        self.write_dds(base + 4, int(flags) & 0xFFFFFFFF, unsigned=True)
+        equiv_um = int(round((act_mm if motor_equiv_mm is None else motor_equiv_mm) * 1000.0))
+        self.write_dds(base + AXIS_OFF_CMD_POS_UM, int(round(cmd_mm * 1000.0)))
+        self.write_dds(base + AXIS_OFF_ACT_POS_UM, int(round(act_mm * 1000.0)))
+        self.write_dds(base + AXIS_OFF_MOTOR_EQUIV_UM, equiv_um)
+        self.write_dds(base + AXIS_OFF_ACT_VEL_UM_S, int(round(vel_mm_s * 1000.0)))
+        self.write_dds(base + AXIS_OFF_ACT_TORQUE_PERMILLE, int(torque_permille))
+        self.write_dds(base + AXIS_OFF_AXIS_STATE_CODE, int(axis_state_code))
+        self.write_dds(base + AXIS_OFF_AXIS_ERROR_CODE, int(axis_error_code))
+        self.write_dds(base + AXIS_OFF_SLOT_FLAGS, int(flags) & 0xFFFFFFFF, unsigned=True)
 
     def inject_torn_reads(self, count: int) -> None:
         with self._lock:
@@ -668,7 +754,6 @@ class MockVirtualPlcModbusServer:
             tail_w0 = dds_to_modbus_word(DDS_SNAP_SEQ_TAIL)
             with self._lock:
                 vals = [self._regs.get(start_addr + i, 0) & 0xFFFF for i in range(count)]
-                # If reading chunk covering DDS[192] while torn reads active, perturb TailSeq!
                 if (
                     self._torn_reads_remaining > 0
                     and start_addr <= tail_w0
