@@ -1,7 +1,9 @@
-"""Modular FastAPI Router for Shared Pressbrake Platform v1.3.0 (`M4-U3` §3.8).
+"""Modular FastAPI Router for Shared Pressbrake Platform v1.3.0 (`M4-U3` §3.8 / `M4-U4`).
 
 Exposes all `/api/pressbrake/*` endpoints cleanly outside `server/app.py`:
 - `GET  /api/pressbrake/health`
+- `GET  /api/pressbrake/machines/{machine_id}/scene-bundle` (Native OpenGL 3D scene manifest)
+- `GET  /api/pressbrake/machines/{machine_id}/links/{link_id}/mesh.bin` (12-byte `<B3xII` binary mesh)
 - `POST /api/pressbrake/variants/generate`
 - `GET  /api/pressbrake/tooling/catalog`
 - `POST /api/pressbrake/tooling/catalog`
@@ -18,13 +20,16 @@ Exposes all `/api/pressbrake/*` endpoints cleanly outside `server/app.py`:
 from __future__ import annotations
 
 import asyncio
+import re
 import tempfile
 import threading
 import time
+import weakref
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
-from fastapi import FastAPI, HTTPException
+import numpy as np
+from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from machine_sim.builder.pressbrake_variant_generator import (
@@ -32,6 +37,8 @@ from machine_sim.builder.pressbrake_variant_generator import (
     build_preset_drive_config,
     generate_pressbrake_variant_manifest,
 )
+from machine_sim.core.geometry_builder import LinkSolid
+from machine_sim.core.kinematic_tree import matrix_to_column_major_list
 from machine_sim.drivers.pressbrake_hil_driver import (
     FeedbackMode,
     PressbrakeHilModbusDriver,
@@ -41,10 +48,17 @@ from machine_sim.drivers.pressbrake_replay import (
     ReplayAction,
 )
 from machine_sim.drivers.pressbrake_telemetry import (
+    WORKPIECE_STOCK_ID,
     MachineCalibrationLimitsDto,
     MachineDriveConfigDto,
 )
 from machine_sim.drivers.smc606_bridge import is_loopback_host
+from machine_sim.plugins.base_plugin import (
+    MeshData,
+    encode_workpiece_mesh_binary,
+    manifold_to_mesh_data,
+)
+from machine_sim.plugins.pressbrake_bending import SHEET_BODY_ID, SHEET_COLOR_HEX
 from machine_sim.tooling.pressbrake_tooling import (
     DieToolDef,
     PressbrakeToolCatalog,
@@ -57,6 +71,8 @@ from machine_sim.tooling.pressbrake_tooling import (
 
 HARDWARE_AUTHORIZED: bool = False
 _EXCLUDED_PATH_TOKENS = ("606bas", "dmc_motion")
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_ELEMENT_CODE_RE = re.compile(r"^(E\d{2})(?:_|$)")
 
 
 class VariantGenerateRequest(BaseModel):
@@ -134,6 +150,180 @@ class ReplayControlRequest(BaseModel):
     multiplier: float = 1.0
 
 
+def _validate_safe_pressbrake_id(raw_id: str, label: str) -> str:
+    """Reject traversal tokens (`..`, `/`, `\\`, NUL) and non-identifier characters."""
+    if (
+        not raw_id
+        or "\x00" in raw_id
+        or ".." in raw_id
+        or "/" in raw_id
+        or "\\" in raw_id
+        or not _SAFE_ID_RE.match(raw_id)
+    ):
+        raise HTTPException(status_code=400, detail=f"Invalid {label}: '{raw_id}'")
+    return raw_id
+
+
+def _parse_hex_rgb_float(color_hex: Optional[str]) -> List[float]:
+    """Parse `#RRGGBB` / `#RRGGBBAA` into normalized `[r, g, b]` floats in `[0.0, 1.0]`."""
+    raw = (color_hex or "#8899aa").strip().lstrip("#")
+    if len(raw) in (6, 8):
+        try:
+            r = int(raw[0:2], 16) / 255.0
+            g = int(raw[2:4], 16) / 255.0
+            b = int(raw[4:6], 16) / 255.0
+            return [round(r, 6), round(g, 6), round(b, 6)]
+        except ValueError:
+            pass
+    return [round(136 / 255.0, 6), round(153 / 255.0, 6), round(170 / 255.0, 6)]
+
+
+def _trimesh_to_mesh_data(tm: Any, version: int = 0) -> MeshData:
+    """Extract unshared flat-shaded `[px,py,pz]` & `[nx,ny,nz]` from a `trimesh.Trimesh`."""
+    verts_raw = np.asarray(tm.vertices, dtype=np.float64)
+    tris = np.asarray(tm.faces, dtype=np.int64)
+    if verts_raw.size == 0 or tris.size == 0:
+        return MeshData(
+            vertices=np.zeros((0, 3), dtype=np.float32),
+            normals=np.zeros((0, 3), dtype=np.float32),
+            indices=np.zeros((0,), dtype=np.uint32),
+            version=int(version),
+        )
+    tri_pts = verts_raw[tris]  # (T, 3, 3)
+    finite_mask = np.all(np.isfinite(tri_pts), axis=(1, 2))
+    cross = np.cross(tri_pts[:, 1, :] - tri_pts[:, 0, :], tri_pts[:, 2, :] - tri_pts[:, 0, :])
+    lengths = np.linalg.norm(cross, axis=1)
+    valid = finite_mask & np.isfinite(lengths) & (lengths > 1e-12)
+    if not np.any(valid):
+        return MeshData(
+            vertices=np.zeros((0, 3), dtype=np.float32),
+            normals=np.zeros((0, 3), dtype=np.float32),
+            indices=np.zeros((0,), dtype=np.uint32),
+            version=int(version),
+        )
+    tri_pts = tri_pts[valid]
+    face_normals = cross[valid] / lengths[valid, None]
+    vertices = np.ascontiguousarray(tri_pts.reshape(-1, 3), dtype=np.float32)
+    normals = np.ascontiguousarray(np.repeat(face_normals, 3, axis=0), dtype=np.float32)
+    indices = np.arange(vertices.shape[0], dtype=np.uint32)
+    return MeshData(
+        vertices=vertices,
+        normals=normals,
+        indices=indices,
+        version=int(version),
+    )
+
+
+def encode_link_solid_binary(solid: LinkSolid, *, version: int = 0) -> bytes:
+    """Encode any `LinkSolid` (analytic, CAD STL/STEP, segmented tooling) into `<B3xII` binary format."""
+    mesh_data: Optional[MeshData] = None
+    if solid.visual_trimesh is not None:
+        candidate = _trimesh_to_mesh_data(solid.visual_trimesh, version=version)
+        if candidate.vertices.shape[0] > 0 and candidate.indices.size > 0:
+            mesh_data = candidate
+    if mesh_data is None:
+        mesh_data = manifold_to_mesh_data(solid.manifold, version=version)
+    return encode_workpiece_mesh_binary(mesh_data)
+
+
+def _infer_element_code(link: Any, manifest: Any) -> str:
+    extra = getattr(link, "model_extra", None) or {}
+    code = extra.get("element_code")
+    if isinstance(code, str) and code.strip():
+        return code.strip()
+    m_extra = getattr(manifest, "model_extra", None) or {}
+    scene_map = m_extra.get("scene_graph_elements")
+    if isinstance(scene_map, dict):
+        for el_code, link_ids in scene_map.items():
+            if isinstance(link_ids, list) and link.id in link_ids:
+                return str(el_code)
+    match = _ELEMENT_CODE_RE.match(str(link.id))
+    return match.group(1) if match else ""
+
+
+def _infer_scene_group(link: Any) -> str:
+    extra = getattr(link, "model_extra", None) or {}
+    grp = extra.get("scene_group")
+    return grp.strip() if isinstance(grp, str) and grp.strip() else "GRP_CUSTOM"
+
+
+def _compute_pressbrake_envelope(
+    manifest: Any,
+    *,
+    drive_hint: Optional[Any] = None,
+    stored_envelope: Optional[Dict[str, float]] = None,
+) -> Dict[str, float]:
+    """Derive canonical pressbrake machine envelope dimensions (mm) for Native OpenGL framing."""
+    stored = stored_envelope or {}
+
+    bending_length_mm: Optional[float] = stored.get("bendingLengthMm")
+    if bending_length_mm is None:
+        for link in manifest.links:
+            if link.id == "E02_lower_bed" and getattr(link.geometry, "type", None) == "box":
+                bending_length_mm = float(link.geometry.size[2])
+                break
+            if link.id == "E16_lower_vdie" and getattr(link.geometry, "type", None) == "extruded_profile":
+                bending_length_mm = float(link.geometry.extrude_depth)
+                break
+    if bending_length_mm is None and "workpiece" in manifest.mounts:
+        wp_z = float(manifest.mounts["workpiece"].origin_xyz[2])
+        if wp_z > 0.0:
+            bending_length_mm = 2.0 * wp_z
+    if bending_length_mm is None and drive_hint is not None:
+        bending_length_mm = float(drive_hint.bendingLengthMm)
+    if bending_length_mm is None or bending_length_mm <= 0.0:
+        bending_length_mm = 2500.0
+
+    screw_center_mm: Optional[float] = stored.get("screwCenterDistanceMm")
+    if screw_center_mm is None:
+        for joint in manifest.joints:
+            if joint.type == "dual_gantry_coupled" and joint.dual_gantry is not None:
+                screw_center_mm = float(joint.dual_gantry.span_mm)
+                break
+    if screw_center_mm is None and drive_hint is not None:
+        screw_center_mm = float(drive_hint.screwCenterDistanceMm)
+    if screw_center_mm is None or screw_center_mm <= 0.0:
+        screw_center_mm = max(300.0, bending_length_mm - 350.0)
+
+    throat_depth_mm: Optional[float] = stored.get("throatDepthMm")
+    if throat_depth_mm is None:
+        for link in manifest.links:
+            if (
+                link.id in ("E01_side_frame_L", "E01_side_frame_R")
+                and getattr(link.geometry, "type", None) == "extruded_profile"
+            ):
+                notch_xs = [
+                    float(pt[0])
+                    for pt in link.geometry.profile_xy
+                    if -50.0 <= float(pt[1]) <= 300.0 and float(pt[0]) > 0.0
+                ]
+                if notch_xs:
+                    throat_depth_mm = max(notch_xs)
+                    break
+    if throat_depth_mm is None or throat_depth_mm <= 0.0:
+        throat_depth_mm = 350.0
+
+    max_daylight_mm: Optional[float] = stored.get("maxDaylightMm")
+    if max_daylight_mm is None and drive_hint is not None:
+        max_daylight_mm = float(drive_hint.maxDaylightMm)
+    if max_daylight_mm is None or max_daylight_mm <= 0.0:
+        max_daylight_mm = 420.0
+
+    max_stroke_mm: Optional[float] = stored.get("maxStrokeMm")
+    if max_stroke_mm is None and drive_hint is not None:
+        max_stroke_mm = float(drive_hint.maxStrokeMm)
+    if max_stroke_mm is None or max_stroke_mm <= 0.0:
+        max_stroke_mm = 200.0
+
+    return {
+        "bendingLengthMm": round(float(bending_length_mm), 3),
+        "maxDaylightMm": round(float(max_daylight_mm), 3),
+        "throatDepthMm": round(float(throat_depth_mm), 3),
+        "screwCenterDistanceMm": round(float(screw_center_mm), 3),
+        "maxStrokeMm": round(float(max_stroke_mm), 3),
+    }
+
+
 def _validate_safe_replay_file_path(raw_path: str, allowed_roots: List[Path]) -> Path:
     """Reject path traversal (`..`), excluded vendor docs, non-`.jsonl`, and out-of-root files."""
     if not raw_path or "\x00" in raw_path:
@@ -178,6 +368,9 @@ def register_pressbrake_routes(
     """Register all modular `/api/pressbrake/*` endpoints on `app`."""
     tool_catalog = PressbrakeToolCatalog(load_defaults=True)
     replay_ctrl = PressbrakeJsonlReplayController()
+    variant_envelopes: Dict[str, Dict[str, float]] = {}
+    mesh_cache_lock = threading.Lock()
+    mesh_bin_cache: Dict[Tuple[str, str], Tuple[weakref.ReferenceType[Any], bytes]] = {}
     hil_lock = threading.Lock()
     hil_state: Dict[str, Any] = {
         "driver": None,
@@ -300,6 +493,131 @@ def register_pressbrake_routes(
             "hardware_authorized": HARDWARE_AUTHORIZED,
         }
 
+    @app.get("/api/pressbrake/machines/{machine_id}/scene-bundle")
+    def get_pressbrake_scene_bundle(machine_id: str) -> Dict[str, Any]:
+        _validate_safe_pressbrake_id(machine_id, "machine_id")
+        bundle = store.get_bundle(machine_id)
+        if bundle.manifest.machine_category != "pressbrake":
+            raise HTTPException(
+                status_code=404,
+                detail=f"Pressbrake machine '{machine_id}' not found",
+            )
+        drv = pb_manager.get_driver(machine_id)
+        kin_state = drv.solver.solve(enforce_limits=False)
+        drive_hint = (
+            bundle.pressbrake_program.drive
+            if getattr(bundle, "pressbrake_program", None) is not None
+            and bundle.pressbrake_program.drive is not None
+            else drv.program.drive
+        )
+        envelope = _compute_pressbrake_envelope(
+            bundle.manifest,
+            drive_hint=drive_hint,
+            stored_envelope=variant_envelopes.get(machine_id),
+        )
+
+        links_out: List[Dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for link in bundle.manifest.links:
+            seen_ids.add(link.id)
+            pose = kin_state.link_poses.get(link.id, np.eye(4, dtype=np.float64))
+            solid = bundle.solids.get(link.id)
+            color_hex = (
+                solid.color_hex
+                if solid is not None
+                else getattr(link.geometry, "color_hex", "#8899aa")
+            )
+            scale = kin_state.link_scales.get(link.id, (1.0, 1.0, 1.0))
+            links_out.append(
+                {
+                    "linkId": link.id,
+                    "elementCode": _infer_element_code(link, bundle.manifest),
+                    "sceneGroup": _infer_scene_group(link),
+                    "visibilityGroup": link.visibility_group or "SHELL_FRAME",
+                    "defaultVisibility": link.default_visibility,
+                    "xrayAlpha": round(float(link.xray_alpha), 4),
+                    "featureFlag": link.feature_flag,
+                    "baseColorRgb": _parse_hex_rgb_float(color_hex),
+                    "initialMatrix4x4": matrix_to_column_major_list(pose),
+                    "initialScale": [float(scale[0]), float(scale[1]), float(scale[2])],
+                    "meshUrl": f"/api/pressbrake/machines/{machine_id}/links/{link.id}/mesh.bin",
+                }
+            )
+
+        if SHEET_BODY_ID not in seen_ids:
+            wp_pose = kin_state.mount_poses.get("workpiece", np.eye(4, dtype=np.float64))
+            links_out.append(
+                {
+                    "linkId": SHEET_BODY_ID,
+                    "elementCode": "E22",
+                    "sceneGroup": "GRP_06_WORKPIECE",
+                    "visibilityGroup": "WORKPIECE",
+                    "defaultVisibility": "SOLID",
+                    "xrayAlpha": 0.18,
+                    "featureFlag": "ALWAYS",
+                    "baseColorRgb": _parse_hex_rgb_float(SHEET_COLOR_HEX),
+                    "initialMatrix4x4": matrix_to_column_major_list(wp_pose),
+                    "initialScale": [1.0, 1.0, 1.0],
+                    "meshUrl": f"/api/pressbrake/machines/{machine_id}/links/{SHEET_BODY_ID}/mesh.bin",
+                }
+            )
+
+        return {
+            "machineId": bundle.manifest.machine_id,
+            "displayName": bundle.manifest.display_name,
+            "worldUp": bundle.manifest.world_up,
+            "schemaVersion": "1.3.0",
+            "axes": list(bundle.manifest.axis_mapping.keys()),
+            "runtimeOptions": {
+                "yFeedbackMode": bundle.manifest.runtime_options.y_feedback_mode or "WithLinearScale",
+                "aopdLaserGuardInstalled": bool(
+                    bundle.manifest.runtime_options.aopd_laser_guard_installed
+                ),
+                "defaultCameraPreset": bundle.manifest.runtime_options.default_camera_preset,
+            },
+            "envelope": envelope,
+            "workpieceLinkId": SHEET_BODY_ID,
+            "links": links_out,
+        }
+
+    @app.get("/api/pressbrake/machines/{machine_id}/links/{link_id}/mesh.bin")
+    def get_pressbrake_link_mesh_binary(machine_id: str, link_id: str) -> Response:
+        _validate_safe_pressbrake_id(machine_id, "machine_id")
+        _validate_safe_pressbrake_id(link_id, "link_id")
+        bundle = store.get_bundle(machine_id)
+        if bundle.manifest.machine_category != "pressbrake":
+            raise HTTPException(
+                status_code=404,
+                detail=f"Pressbrake machine '{machine_id}' not found",
+            )
+
+        if link_id in (SHEET_BODY_ID, WORKPIECE_STOCK_ID):
+            drv = pb_manager.get_driver(machine_id)
+            payload = drv.plugin.get_mesh_binary()
+            return Response(
+                content=payload,
+                media_type="application/octet-stream",
+                headers={"Cache-Control": "no-store"},
+            )
+
+        solid = bundle.solids.get(link_id)
+        if solid is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Link '{link_id}' not found on machine '{machine_id}'",
+            )
+
+        cache_key = (machine_id, link_id)
+        with mesh_cache_lock:
+            cached_entry = mesh_bin_cache.get(cache_key)
+            if cached_entry is not None and cached_entry[0]() is solid:
+                return Response(content=cached_entry[1], media_type="application/octet-stream")
+
+        payload = encode_link_solid_binary(solid)
+        with mesh_cache_lock:
+            mesh_bin_cache[cache_key] = (weakref.ref(solid), payload)
+        return Response(content=payload, media_type="application/octet-stream")
+
     @app.post("/api/pressbrake/variants/generate")
     def generate_pressbrake_variant(req: VariantGenerateRequest) -> Dict[str, Any]:
         try:
@@ -320,9 +638,22 @@ def register_pressbrake_routes(
                 machine_id=req.machine_id,
                 display_name=req.display_name,
             )
+            variant_envelopes[manifest.machine_id] = {
+                "bendingLengthMm": float(drive.bendingLengthMm),
+                "maxDaylightMm": float(drive.maxDaylightMm),
+                "throatDepthMm": max(200.0, float(req.throat_depth_mm)),
+                "screwCenterDistanceMm": float(drive.screwCenterDistanceMm),
+                "maxStrokeMm": float(drive.maxStrokeMm),
+            }
             persisted = False
             if req.register_in_store:
+                if hasattr(pb_manager, "invalidate"):
+                    pb_manager.invalidate(manifest.machine_id)
                 _, persisted = store.register_manifest(manifest, persist=req.persist)
+                with mesh_cache_lock:
+                    stale_keys = [k for k in mesh_bin_cache if k[0] == manifest.machine_id]
+                    for k in stale_keys:
+                        mesh_bin_cache.pop(k, None)
             return {
                 "ok": True,
                 "machine_id": manifest.machine_id,
@@ -432,9 +763,13 @@ def register_pressbrake_routes(
         if upper_solid is not None:
             bundle.solids["E14_upper_punch"] = upper_solid
             bundle.glb_cache.pop("E14_upper_punch", None)
+            with mesh_cache_lock:
+                mesh_bin_cache.pop((machine_id, "E14_upper_punch"), None)
         if lower_solid is not None:
             bundle.solids["E16_lower_vdie"] = lower_solid
             bundle.glb_cache.pop("E16_lower_vdie", None)
+            with mesh_cache_lock:
+                mesh_bin_cache.pop((machine_id, "E16_lower_vdie"), None)
 
         return {
             "ok": True,

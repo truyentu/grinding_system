@@ -22,7 +22,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Union
 
 from machine_sim.core.collision_engine import (
     CollisionEngine,
@@ -35,8 +35,10 @@ from machine_sim.core.geometry_builder import LinkSolid, build_link_solid
 from machine_sim.core.kinematic_tree import KinematicState, KinematicTreeSolver
 from machine_sim.core.manifest_schema import MachineManifest
 from machine_sim.core.virtual_sensors import ProbeTriggerEvent, VirtualSensorEngine
-from machine_sim.drivers.headless_batch import ConservativeCollisionEvaluator
 from machine_sim.drivers.trajectory_player import WORKPIECE_ID, home_axes_for_manifest
+
+if TYPE_CHECKING:
+    from machine_sim.drivers.headless_batch import ConservativeCollisionEvaluator
 
 BridgeProtocol = Literal["modbus_tcp", "raw_tcp"]
 
@@ -713,6 +715,8 @@ class SMC606_LiveBridgeDriver:
             )
 
         # Exact real-time collision evaluator (conservative concave-shell pruning; all links active!)
+        from machine_sim.drivers.headless_batch import ConservativeCollisionEvaluator
+
         self._evaluator = ConservativeCollisionEvaluator(
             self.collision, evaluate_watchlist=False
         )

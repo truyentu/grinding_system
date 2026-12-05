@@ -19,20 +19,18 @@ import tempfile
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Collection, Dict, List, Optional, Sequence, Tuple
 
 from pydantic import ValidationError
 
 from machine_sim.builder.cad_importer import validate_safe_id
 from machine_sim.core.geometry_builder import build_link_solid
 from machine_sim.core.manifest_schema import MachineManifest
-from machine_sim.drivers.plc_config_mapper import PlcMappingConfig
-from machine_sim.gcode.machine_steps import MachineStepsDocument
-from machine_sim.tooling.tool_library import (
-    MachineToolingConfig,
-    ToolDefinition,
-    build_tool_link_solid,
-)
+
+if TYPE_CHECKING:
+    from machine_sim.drivers.plc_config_mapper import PlcMappingConfig
+    from machine_sim.gcode.machine_steps import MachineStepsDocument
+    from machine_sim.tooling.tool_library import MachineToolingConfig, ToolDefinition
 
 MAX_ARCHIVE_UNCOMPRESSED_BYTES = 200 * 1024 * 1024  # 200 MB zip-bomb cap
 _READ_CHUNK_BYTES = 256 * 1024
@@ -214,6 +212,7 @@ def import_msim_archive(
     *,
     machine_id_override: Optional[str] = None,
     persist: bool = True,
+    allowed_categories: Optional[Collection[str]] = None,
 ) -> Tuple[MachineManifest, Path, bool]:
     """Validate and extract a `.msim` archive safely into `target_machines_dir` (or temp dir).
 
@@ -329,9 +328,17 @@ def import_msim_archive(
     except ValidationError as exc:
         raise ValueError(f"Invalid MachineManifest in .msim archive: {exc}") from exc
 
-    imported_plc_mapping: Optional[PlcMappingConfig] = None
+    if allowed_categories is not None and manifest.machine_category not in set(allowed_categories):
+        raise ValueError(
+            f"NON_PRESSBRAKE_PACKAGE_FORBIDDEN: machine_category='{manifest.machine_category}' "
+            f"is not in allowed categories {sorted(set(allowed_categories))}"
+        )
+
+    imported_plc_mapping: Optional[Any] = None
     if "plc_mapping.json" in extracted_files:
         try:
+            from machine_sim.drivers.plc_config_mapper import PlcMappingConfig
+
             plc_raw = json.loads(extracted_files["plc_mapping.json"].decode("utf-8"))
             imported_plc_mapping = PlcMappingConfig.model_validate(plc_raw).model_copy(
                 update={"machine_id": manifest.machine_id}
@@ -339,9 +346,11 @@ def import_msim_archive(
         except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, ValueError) as exc:
             raise ValueError(f"Invalid plc_mapping.json in .msim archive: {exc}") from exc
 
-    imported_tools: Optional[List[ToolDefinition]] = None
+    imported_tools: Optional[List[Any]] = None
     if "tools.json" in extracted_files:
         try:
+            from machine_sim.tooling.tool_library import ToolDefinition
+
             tools_raw = json.loads(extracted_files["tools.json"].decode("utf-8"))
             if not isinstance(tools_raw, list):
                 raise ValueError("tools.json must be a JSON array of ToolDefinition objects")
@@ -349,9 +358,11 @@ def import_msim_archive(
         except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, ValueError) as exc:
             raise ValueError(f"Invalid tools.json in .msim archive: {exc}") from exc
 
-    imported_tooling: Optional[MachineToolingConfig] = None
+    imported_tooling: Optional[Any] = None
     if "tooling.json" in extracted_files:
         try:
+            from machine_sim.tooling.tool_library import MachineToolingConfig
+
             tooling_raw = json.loads(extracted_files["tooling.json"].decode("utf-8"))
             imported_tooling = MachineToolingConfig.model_validate(tooling_raw).model_copy(
                 update={"machine_id": manifest.machine_id}
@@ -365,9 +376,11 @@ def import_msim_archive(
         except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, ValueError) as exc:
             raise ValueError(f"Invalid tooling.json in .msim archive: {exc}") from exc
 
-    imported_program: Optional[MachineStepsDocument] = None
+    imported_program: Optional[Any] = None
     if "active_program.msteps.json" in extracted_files:
         try:
+            from machine_sim.gcode.machine_steps import MachineStepsDocument
+
             prog_raw = json.loads(extracted_files["active_program.msteps.json"].decode("utf-8"))
             imported_program = MachineStepsDocument.model_validate(prog_raw).model_copy(
                 update={"machine_id": manifest.machine_id}
@@ -417,6 +430,8 @@ def import_msim_archive(
             build_link_solid(link, base_dir=staging_dir)
 
         if imported_tools is not None:
+            from machine_sim.tooling.tool_library import build_tool_link_solid
+
             for t_def in imported_tools:
                 build_tool_link_solid(t_def, base_dir=staging_dir)
 
