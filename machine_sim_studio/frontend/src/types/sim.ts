@@ -87,11 +87,34 @@ export const CYCLE_PHASES = [
   "StopRequested",
   "Stopped",
   "FaultStopped",
+  "Faulted",
   "Homing",
+  "Unknown",
 ] as const;
 export type CyclePhase = (typeof CYCLE_PHASES)[number];
 
+export const SUB_PHASES = [
+  "None",
+  "WaitLoadAndTrigger",
+  "FastApproach",
+  "MuteTransition",
+  "PinchPointClamp",
+  "BendingPress",
+  "Dwell",
+  "AngleCheckReHit",
+  "WaitUnloadHold",
+  "Decompression",
+  "FastReturn",
+  "Homing",
+  "Jogging",
+] as const;
+export type SubPhase = (typeof SUB_PHASES)[number];
+
+export const TRIGGER_MODES = ["OperatorPedal", "RobotAutoCell"] as const;
+export type TriggerMode = (typeof TRIGGER_MODES)[number];
+
 export const PEDAL_STATES = [
+  "Unknown",
   "Released",
   "ReadyMid",
   "DownBend",
@@ -107,10 +130,27 @@ export const TELEMETRY_AXIS_IDS = [
   "Z1",
   "Z2",
   "CROWN",
+  "X2",
+  "R2",
+  "SF1",
+  "SF2",
+  "Y3",
+  "Y4",
+  "AUX1",
+  "AUX2",
+  "AUX3",
 ] as const;
 export type TelemetryAxisId = (typeof TELEMETRY_AXIS_IDS)[number];
 
+export type RamTopologyKind = "SingleScrewY" | "DualScrewY1Y2";
 export type YFeedbackMode = "WithLinearScale" | "WithoutLinearScaleServoOaOb";
+
+export interface PressbrakeEnvelope {
+  bendingLengthMm: number;
+  maxDaylightMm?: number;
+  throatDepthMm?: number;
+  floorY?: number;
+}
 
 export type JointType =
   | "fixed"
@@ -459,10 +499,19 @@ export interface DistanceMeasurement3DDTO {
 // Pressbrake / Wire Protocol v1.1 Telemetry & Program DTOs
 // ---------------------------------------------------------------------------
 
+export interface AutomationHandshakeDto {
+  readyToLoad: boolean;
+  partSeatedOnFingers: boolean;
+  atPinchPointClamped: boolean;
+  atBdcWaitRobotGrip: boolean;
+  robotPermitMotion: boolean;
+  [key: string]: unknown;
+}
+
 export interface TelemetryAxisSample {
   axisId: TelemetryAxisId;
-  commandMm: number;
-  encoderMm: number;
+  commandMm: number | null;
+  encoderMm: number | null;
   quality: string;
   [key: string]: unknown;
 }
@@ -471,13 +520,17 @@ export interface TelemetryFrame {
   bootCounter: number;
   sequence: number;
   sourceMonoMs: number;
+  receiveMonoMs?: number | null;
   clockQuality: string;
   cyclePhase: CyclePhase;
+  subPhase?: SubPhase | null;
+  triggerMode?: TriggerMode;
   stoppedEvidence: boolean;
-  pedal: PedalState;
+  pedal?: PedalState | null;
   safetyStoLatched: boolean;
-  y1Y2SkewMm: number;
-  activeFaultCodes: string[];
+  y1Y2SkewMm?: number | null;
+  automationHandshake?: AutomationHandshakeDto | null;
+  activeFaultCodes?: string[] | null;
   axes: TelemetryAxisSample[];
   [key: string]: unknown;
 }
@@ -499,7 +552,7 @@ export interface MachineDriveAxisDto {
 export interface MachineDriveConfigDto {
   schemaId: "MACHINE_DRIVE/1";
   revision: number;
-  ramTopology: "DualScrewY1Y2";
+  ramTopology: RamTopologyKind;
   bendingLengthMm: number;
   screwCenterDistanceMm: number;
   scaleCenterDistanceMm: number;
@@ -551,8 +604,8 @@ export interface BendStepDto {
   openingMm: number;
   speedMmPerSec: number;
   dwellMs: number;
-  y1IndepCorrMm?: number;
-  y2IndepCorrMm?: number;
+  y1IndepCorrMm?: number | null;
+  y2IndepCorrMm?: number | null;
   calculation?: {
     status?: string;
     unloadedAngleDeg?: number;
@@ -581,7 +634,7 @@ export interface PunchDto {
   heightMm: number;
   radiusMm: number;
   angleDeg: number;
-  maxLoadTonPerMeter: number;
+  maxLoadTonPerMeter?: number | null;
   [key: string]: unknown;
 }
 
@@ -591,7 +644,7 @@ export interface DieDto {
   heightMm: number;
   radiusMm: number;
   angleDeg: number;
-  maxLoadTonPerMeter: number;
+  maxLoadTonPerMeter?: number | null;
   [key: string]: unknown;
 }
 
@@ -630,12 +683,21 @@ export interface ProbeLatchDTO {
 }
 
 export interface PressbrakeStateDTO {
-  pedal?: PedalState;
+  pedal?: PedalState | null;
   safety_sto_latched?: boolean;
-  y1_y2_skew_mm?: number;
+  y1_y2_skew_mm?: number | null;
   aopd_blocked?: boolean;
   crowning_mm?: number;
-  active_fault_codes?: string[];
+  active_fault_codes?: string[] | null;
+  sub_phase?: SubPhase | null;
+  trigger_mode?: TriggerMode;
+  automation_handshake?: AutomationHandshakeDto | null;
+  sf1_angle_deg?: number;
+  sf2_angle_deg?: number;
+  active_bend_index?: number;
+  committed_bends?: Array<Record<string, unknown>>;
+  hooker_mode?: string;
+  motion_source_mode?: string;
   [key: string]: unknown;
 }
 

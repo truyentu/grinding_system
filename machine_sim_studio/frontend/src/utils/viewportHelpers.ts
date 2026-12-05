@@ -16,6 +16,7 @@ import type {
   CollisionLevel,
   LinkSpecDTO,
   MachineCategory,
+  PressbrakeEnvelope,
   RuntimeOptionsDTO,
   ShellVisibilityMode,
   Vec3,
@@ -83,6 +84,7 @@ export function getWorldUpVector(worldUp: WorldUp): Vec3 {
 export function getFloorGridTransform(
   worldUp: WorldUp,
   machineCategory?: MachineCategory,
+  envelope?: PressbrakeEnvelope,
 ): {
   position: Vec3;
   rotation: Vec3;
@@ -92,6 +94,22 @@ export function getFloorGridTransform(
 } {
   if (worldUp === "+Y") {
     const isPressbrake = machineCategory === "pressbrake";
+    if (isPressbrake && envelope && Number.isFinite(envelope.bendingLengthMm)) {
+      const bedL = Math.max(300, envelope.bendingLengthMm);
+      const zMid = bedL / 2;
+      const floorY =
+        typeof envelope.floorY === "number" && Number.isFinite(envelope.floorY)
+          ? envelope.floorY
+          : -940;
+      const gridSpan = Math.max(3000, Math.ceil((bedL * 2) / 500) * 500);
+      return {
+        position: [0, floorY, zMid],
+        rotation: [0, 0, 0],
+        size: [gridSpan, gridSpan],
+        cellSize: 100,
+        sectionSize: 500,
+      };
+    }
     return {
       position: isPressbrake ? [0, -940, 1250] : [0, 0, 0],
       rotation: [0, 0, 0],
@@ -141,6 +159,7 @@ export function getCameraPresetPose(
   worldUp: WorldUp,
   machineCategory?: MachineCategory,
   machineId?: string,
+  envelope?: PressbrakeEnvelope,
 ): CameraPresetPose {
   const up = getWorldUpVector(worldUp);
 
@@ -200,53 +219,60 @@ export function getCameraPresetPose(
   if (worldUp === "+Y") {
     const isPressbrake = machineCategory === "pressbrake";
     if (isPressbrake) {
-      // Pressbrake frame: X in [-400, +700], Y in [-940, +1500], Z in [0, 2500] (mid 1250)
+      // Pressbrake frame: X in [-400, +700], Y in [-940, +1500], Z in [0, L] (default L=2500, mid 1250)
+      const bedL =
+        envelope && Number.isFinite(envelope.bendingLengthMm)
+          ? Math.max(300, envelope.bendingLengthMm)
+          : 2500;
+      const zMid = bedL / 2;
+      const s = Math.max(1.0, bedL / 2500);
+      const farPlane = Math.max(25000, Math.round(25000 * s));
       switch (preset) {
         case "FRONT_OPERATOR":
           return {
-            position: [-4600, 300, 1250],
-            target: [150, 280, 1250],
+            position: [150 - 4750 * s, 300, zMid],
+            target: [150, 280, zMid],
             up,
             fov: 38,
             near: 5,
-            far: 25000,
+            far: farPlane,
           };
         case "SIDE_THROAT_CUTAWAY":
           return {
-            position: [150, 280, 8800],
-            target: [150, 280, 1250],
+            position: [150, 280, bedL + 6300],
+            target: [150, 280, zMid],
             up,
             fov: 24,
             near: 5,
-            far: 25000,
+            far: farPlane,
           };
         case "REAR_BACKGAUGE":
           return {
-            position: [4050, 1450, 4300],
-            target: [180, 260, 1250],
+            position: [180 + 3870 * s, 260 + 1190 * s, zMid + 3050 * s],
+            target: [180, 260, zMid],
             up,
             fov: 42,
             near: 5,
-            far: 25000,
+            far: farPlane,
           };
         case "TOP_DRIVETRAIN":
           return {
-            position: [-950, 4500, 1250],
-            target: [150, 500, 1250],
+            position: [150 - 1100 * s, 500 + 4000 * s, zMid],
+            target: [150, 500, zMid],
             up,
             fov: 40,
             near: 5,
-            far: 25000,
+            far: farPlane,
           };
         case "ISO_FRONT_RIGHT":
         default:
           return {
-            position: [-3700, 1550, 4450],
-            target: [150, 280, 1250],
+            position: [150 - 3850 * s, 280 + 1270 * s, zMid + 3200 * s],
+            target: [150, 280, zMid],
             up,
             fov: 42,
             near: 5,
-            far: 25000,
+            far: farPlane,
           };
       }
     }

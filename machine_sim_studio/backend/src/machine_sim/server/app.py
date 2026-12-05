@@ -158,6 +158,7 @@ from machine_sim.gcode import (
     decode_gcode_bytes,
 )
 from machine_sim.hmi.api_routes import register_operator_hmi_routes
+from machine_sim.routers.pressbrake import register_pressbrake_routes
 from machine_sim.plugins.arc_welding_3p2r import ArcWelding3P2RPlugin
 from machine_sim.plugins.grinding_subtractive import GrindingSubtractivePlugin
 from machine_sim.plugins.laser_tube import LaserTubePlugin
@@ -7432,6 +7433,14 @@ def create_app(
         sim_subscribers=sim_subscribers,
     )
 
+    register_pressbrake_routes(
+        app,
+        store=store,
+        pb_manager=pb_manager,
+        sim_subscribers=sim_subscribers,
+        session_registry=session_registry,
+    )
+
     @app.websocket("/ws/telemetry")
     async def ws_telemetry(
         ws: WebSocket,
@@ -7454,7 +7463,9 @@ def create_app(
                 except ValidationError as exc:
                     await ws.send_json({"type": "error", "detail": str(exc)})
                     continue
-                sim_frame, mesh_bytes = await asyncio.to_thread(drv.ingest_telemetry, tf)
+                sim_frame, mesh_bytes = await asyncio.to_thread(
+                    drv.ingest_telemetry, tf, motion_source_mode="LIVE_TWIN_RO"
+                )
                 await ws.send_json(sim_frame)
                 await sim_subscribers.broadcast(
                     machine_id, sim_frame, mesh_bytes, throttle_mesh=True

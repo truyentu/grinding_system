@@ -43,6 +43,52 @@ from machine_sim.core.manifest_schema import (
 )
 
 
+PRESSBRAKE_ACTIVE_COLLISION_TRI_BUDGET: int = 25_000
+
+PRESSBRAKE_LINK_MAX_FACES: Dict[str, int] = {
+    "E14": 3_000,
+    "E16": 3_000,
+    "E20": 3_000,
+    "E21": 3_000,
+    "E09": 4_000,
+    "E10": 4_000,
+    "E11": 4_000,
+    "E12": 4_000,
+    "E13": 4_000,
+    "E15": 4_000,
+    "E17": 4_000,
+    "E18": 4_000,
+    "E19": 4_000,
+    "E27": 4_000,
+    "E28": 4_000,
+    "E01": 5_000,
+    "E02": 5_000,
+    "E03": 5_000,
+    "E04": 5_000,
+    "E05": 5_000,
+    "E06": 5_000,
+    "E07": 5_000,
+    "E08": 5_000,
+    "E23": 5_000,
+    "E24": 15_000,
+    "E25": 15_000,
+    "E26": 15_000,
+}
+
+_PRESERVED_LINK_METADATA_KEYS: Tuple[str, ...] = (
+    "element_code",
+    "scene_group",
+    "xray_alpha",
+    "feature_flag",
+)
+
+
+def recommended_max_faces_for_pressbrake_link(link_id: str) -> int:
+    """Return CAD decimation triangle budget for a pressbrake `E01..E28` link."""
+    prefix = str(link_id).split("_", 1)[0].upper()
+    return PRESSBRAKE_LINK_MAX_FACES.get(prefix, 4_000)
+
+
 def rpy_deg_to_matrix(rpy_deg: Sequence[float]) -> np.ndarray:
     """Convert `[roll, pitch, yaw]` degrees to 3x3 rotation matrix `Rz(y) @ Ry(p) @ Rx(r)`."""
     roll = math.radians(float(rpy_deg[0]))
@@ -191,8 +237,8 @@ def attach_imported_cad_link(
     origin_rpy: Sequence[float] = (0.0, 0.0, 0.0),
     axis: Optional[Sequence[float]] = None,
     color_hex: str = "#94a3b8",
-    visibility_group: Optional[VisibilityGroup] = "ACTUATOR",
-    default_visibility: ShellVisibilityMode = "SOLID",
+    visibility_group: Optional[VisibilityGroup] = None,
+    default_visibility: Optional[ShellVisibilityMode] = None,
     replace_existing: bool = False,
 ) -> Tuple[MachineManifest, str]:
     """Attach (or replace) a CAD mesh link and its connecting joint on a MachineManifest."""
@@ -209,6 +255,17 @@ def attach_imported_cad_link(
         prev_rev = int(existing_link.get("geometry", {}).get("mesh_revision", 1))
     mesh_revision = prev_rev + 1
 
+    resolved_vis_group: Optional[str] = (
+        visibility_group
+        if visibility_group is not None
+        else (existing_link.get("visibility_group", "ACTUATOR") if existing_link is not None else "ACTUATOR")
+    )
+    resolved_def_vis: str = (
+        default_visibility
+        if default_visibility is not None
+        else (existing_link.get("default_visibility", "SOLID") if existing_link is not None else "SOLID")
+    )
+
     new_link_dict: Dict[str, Any] = {
         "id": import_result.link_id,
         "geometry": {
@@ -218,12 +275,16 @@ def attach_imported_cad_link(
             "color_hex": color_hex,
             "mesh_revision": mesh_revision,
         },
-        "visibility_group": visibility_group,
-        "default_visibility": default_visibility,
+        "visibility_group": resolved_vis_group,
+        "default_visibility": resolved_def_vis,
         "cad_bounds": import_result.bounds.model_dump(),
     }
 
     if existing_link is not None:
+        # Preserve pressbrake/semantic metadata keys on replace_existing=True
+        for meta_key in _PRESERVED_LINK_METADATA_KEYS:
+            if meta_key in existing_link and existing_link[meta_key] is not None:
+                new_link_dict[meta_key] = copy.deepcopy(existing_link[meta_key])
         idx = links.index(existing_link)
         links[idx] = new_link_dict
         existing_joint = next((j for j in joints if j["child"] == import_result.link_id), None)

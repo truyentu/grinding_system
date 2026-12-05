@@ -59,11 +59,24 @@ const ALERT_PHASE_META: Partial<
     text: "#fecaca",
     pulse: true,
   },
+  Faulted: {
+    label: "FAULTED",
+    bg: "rgba(127, 29, 29, 0.85)",
+    border: "#ef4444",
+    text: "#fecaca",
+    pulse: true,
+  },
   Homing: {
     label: "HOMING",
     bg: "rgba(14, 116, 144, 0.65)",
     border: "#38bdf8",
     text: "#e0f2fe",
+  },
+  Unknown: {
+    label: "UNKNOWN PHASE",
+    bg: "rgba(71, 85, 105, 0.65)",
+    border: "#94a3b8",
+    text: "#e2e8f0",
   },
 };
 
@@ -71,6 +84,12 @@ const PEDAL_STYLE: Record<
   PedalState,
   { dot: string; bg: string; border: string; text: string }
 > = {
+  Unknown: {
+    dot: "#64748b",
+    bg: "#0f172a",
+    border: "#475569",
+    text: "#94a3b8",
+  },
   Released: {
     dot: "#94a3b8",
     bg: "#0f172a",

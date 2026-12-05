@@ -70,14 +70,14 @@ function getCyclePhasePillStyle(phase: CyclePhase): {
   border: string;
   text: string;
 } {
-  if (phase === "FaultStopped") {
+  if (phase === "FaultStopped" || phase === "Faulted") {
     return {
       bg: "rgba(127, 29, 29, 0.85)",
       border: "#ef4444",
       text: "#fecaca",
     };
   }
-  if (phase === "StopRequested" || phase === "Stopped") {
+  if (phase === "StopRequested" || phase === "Stopped" || phase === "Unknown") {
     return {
       bg: "rgba(120, 53, 15, 0.82)",
       border: "#f59e0b",

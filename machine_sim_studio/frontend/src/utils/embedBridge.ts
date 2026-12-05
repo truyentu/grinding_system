@@ -13,9 +13,12 @@ import {
   OUTBOUND_EMBED_MESSAGE_TYPES,
   PEDAL_STATES,
   SHELL_VISIBILITY_MODES,
+  SUB_PHASES,
   TELEMETRY_AXIS_IDS,
+  TRIGGER_MODES,
 } from "../types/sim.ts";
 import type {
+  AutomationHandshakeDto,
   CameraPreset,
   CollisionEventDto,
   CyclePhase,
@@ -29,9 +32,11 @@ import type {
   SimCollisionAlertMessage,
   SimErrorMessage,
   SimReadyMessage,
+  SubPhase,
   TelemetryAxisId,
   TelemetryAxisSample,
   TelemetryFrame,
+  TriggerMode,
   WorldUp,
 } from "../types/sim.ts";
 
@@ -39,8 +44,16 @@ const CAMERA_PRESET_SET: ReadonlySet<string> = new Set(CAMERA_PRESETS);
 const SHELL_VISIBILITY_SET: ReadonlySet<string> = new Set(SHELL_VISIBILITY_MODES);
 const HUD_MODE_SET: ReadonlySet<string> = new Set(HUD_MODES);
 const CYCLE_PHASE_SET: ReadonlySet<string> = new Set(CYCLE_PHASES);
+const SUB_PHASE_SET: ReadonlySet<string> = new Set(SUB_PHASES);
+const TRIGGER_MODE_SET: ReadonlySet<string> = new Set(TRIGGER_MODES);
 const PEDAL_STATE_SET: ReadonlySet<string> = new Set(PEDAL_STATES);
 const TELEMETRY_AXIS_SET: ReadonlySet<string> = new Set(TELEMETRY_AXIS_IDS);
+const NULLABLE_AXIS_QUALITIES: ReadonlySet<string> = new Set([
+  "UNMAPPED",
+  "FAULT",
+  "STALE",
+  "NOT_INSTALLED",
+]);
 const OUTBOUND_TYPE_SET: ReadonlySet<string> = new Set(OUTBOUND_EMBED_MESSAGE_TYPES);
 const ALLOWED_ENVELOPE_KEYS: ReadonlySet<string> = new Set([
   "channel",
@@ -141,15 +154,34 @@ export function getCategoryDefaultFrameMode(
   return category === "pressbrake" ? "XRAY_GHOST" : "SOLID";
 }
 
-function isValidTelemetryAxisSample(value: unknown): value is TelemetryAxisSample {
+function isValidAutomationHandshake(
+  value: unknown,
+): value is AutomationHandshakeDto {
   if (!isPlainObject(value)) return false;
   return (
-    typeof value.axisId === "string" &&
-    TELEMETRY_AXIS_SET.has(value.axisId as TelemetryAxisId) &&
-    isFiniteNumber(value.commandMm) &&
-    isFiniteNumber(value.encoderMm) &&
-    typeof value.quality === "string"
+    typeof value.readyToLoad === "boolean" &&
+    typeof value.partSeatedOnFingers === "boolean" &&
+    typeof value.atPinchPointClamped === "boolean" &&
+    typeof value.atBdcWaitRobotGrip === "boolean" &&
+    typeof value.robotPermitMotion === "boolean"
   );
+}
+
+function isValidTelemetryAxisSample(value: unknown): value is TelemetryAxisSample {
+  if (!isPlainObject(value)) return false;
+  if (
+    typeof value.axisId !== "string" ||
+    !TELEMETRY_AXIS_SET.has(value.axisId as TelemetryAxisId)
+  ) {
+    return false;
+  }
+  if (typeof value.quality !== "string") return false;
+  const allowNull = NULLABLE_AXIS_QUALITIES.has(value.quality.toUpperCase());
+  const cmdValid =
+    isFiniteNumber(value.commandMm) || (allowNull && value.commandMm === null);
+  const encValid =
+    isFiniteNumber(value.encoderMm) || (allowNull && value.encoderMm === null);
+  return cmdValid && encValid;
 }
 
 export function isValidTelemetryFrame(value: unknown): value is TelemetryFrame {
@@ -157,6 +189,13 @@ export function isValidTelemetryFrame(value: unknown): value is TelemetryFrame {
   if (!isNonNegativeInteger(value.bootCounter)) return false;
   if (!isNonNegativeInteger(value.sequence)) return false;
   if (!isNonNegativeInteger(value.sourceMonoMs)) return false;
+  if (
+    value.receiveMonoMs !== undefined &&
+    value.receiveMonoMs !== null &&
+    !isNonNegativeInteger(value.receiveMonoMs)
+  ) {
+    return false;
+  }
   if (typeof value.clockQuality !== "string") return false;
   if (
     typeof value.cyclePhase !== "string" ||
@@ -164,24 +203,57 @@ export function isValidTelemetryFrame(value: unknown): value is TelemetryFrame {
   ) {
     return false;
   }
+  if (
+    value.subPhase !== undefined &&
+    value.subPhase !== null &&
+    (typeof value.subPhase !== "string" ||
+      !SUB_PHASE_SET.has(value.subPhase as SubPhase))
+  ) {
+    return false;
+  }
+  if (
+    value.triggerMode !== undefined &&
+    (typeof value.triggerMode !== "string" ||
+      !TRIGGER_MODE_SET.has(value.triggerMode as TriggerMode))
+  ) {
+    return false;
+  }
   if (typeof value.stoppedEvidence !== "boolean") return false;
   if (
-    typeof value.pedal !== "string" ||
-    !PEDAL_STATE_SET.has(value.pedal as PedalState)
+    value.pedal !== undefined &&
+    value.pedal !== null &&
+    (typeof value.pedal !== "string" ||
+      !PEDAL_STATE_SET.has(value.pedal as PedalState))
   ) {
     return false;
   }
   if (typeof value.safetyStoLatched !== "boolean") return false;
-  if (!isFiniteNumber(value.y1Y2SkewMm)) return false;
   if (
-    !Array.isArray(value.activeFaultCodes) ||
-    !value.activeFaultCodes.every((item) => typeof item === "string")
+    value.y1Y2SkewMm !== undefined &&
+    value.y1Y2SkewMm !== null &&
+    !isFiniteNumber(value.y1Y2SkewMm)
+  ) {
+    return false;
+  }
+  if (
+    value.automationHandshake !== undefined &&
+    value.automationHandshake !== null &&
+    !isValidAutomationHandshake(value.automationHandshake)
+  ) {
+    return false;
+  }
+  if (
+    value.activeFaultCodes !== undefined &&
+    value.activeFaultCodes !== null &&
+    (!Array.isArray(value.activeFaultCodes) ||
+      !value.activeFaultCodes.every((item) => typeof item === "string"))
   ) {
     return false;
   }
   if (
     !Array.isArray(value.axes) ||
     value.axes.length < 1 ||
+    value.axes.length > 16 ||
     !value.axes.every(isValidTelemetryAxisSample)
   ) {
     return false;

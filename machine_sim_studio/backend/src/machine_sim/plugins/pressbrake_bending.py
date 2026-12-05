@@ -48,6 +48,11 @@ from machine_sim.plugins.base_plugin import (
     encode_workpiece_mesh_binary,
     manifold_to_mesh_data,
 )
+from machine_sim.plugins.pressbrake_plasticity import (
+    SheetMetalPlasticMemory,
+    are_adjacent_sheet_components,
+    build_multistep_sheet_manifolds,
+)
 
 SHEET_BODY_ID = "E22_sheet_metal"
 SHEET_COLOR_HEX = "#EBC448"
@@ -176,6 +181,14 @@ class PressbrakeCycleFrame:
     force_ton: float = 0.0
     i2t_load_pct: float = 0.0
     active_fault_codes: List[str] = field(default_factory=list)
+    sub_phase: str = "None"
+    trigger_mode: str = "OperatorPedal"
+    automation_handshake: Optional[Dict[str, bool]] = None
+    sf1_angle_deg: float = 0.0
+    sf2_angle_deg: float = 0.0
+    commit_bend_after_frame: bool = False
+    flip_part_after_commit: bool = False
+    rehit_pass: int = 0
 
 
 def _quintic_scurve(u: float) -> Tuple[float, float]:
@@ -915,6 +928,621 @@ def generate_8phase_cycle(
     return frames
 
 
+def _normalize_recipe_steps(
+    *,
+    part: Optional[Any],
+    punch: Optional[Any],
+    die: Optional[Any],
+    step_recipes: Optional[Sequence[Any]],
+    pinch_y_mm: float,
+) -> Tuple[float, float, List[Dict[str, Any]]]:
+    """Normalize either `(part, punch, die)` or `Smc606StepRecipeDto[]` into step dicts."""
+    if step_recipes:
+        steps: List[Dict[str, Any]] = []
+        thickness = 3.0
+        v_opening = 24.0
+        for idx, rec in enumerate(step_recipes, start=1):
+            t_um = float(_attr_or_key(rec, "sheetThicknessUm", 3000) or 3000)
+            v_um = float(_attr_or_key(rec, "dieVOpeningUm", 24000) or 24000)
+            if idx == 1:
+                thickness = max(0.5, t_um / 1000.0)
+                v_opening = max(4.0, v_um / 1000.0)
+            slots = list(_attr_or_key(rec, "slotTargetPosUm", ()) or ())
+            while len(slots) < 16:
+                slots.append(0)
+            y1_target_mm = float(slots[0]) / 1000.0
+            y2_target_mm = float(slots[1]) / 1000.0 if slots[1] != 0 else y1_target_mm
+            x_mm = float(slots[2]) / 1000.0
+            r_mm = float(slots[3]) / 1000.0
+            z1_mm = float(slots[4]) / 1000.0 if slots[4] != 0 else 550.0
+            z2_mm = float(slots[5]) / 1000.0 if slots[5] != 0 else 1950.0
+            crown_mm = float(slots[6]) / 1000.0
+            x2_mm = float(slots[7]) / 1000.0 if slots[7] != 0 else None
+            r2_mm = float(slots[8]) / 1000.0 if slots[8] != 0 else None
+            pinch_y = float(_attr_or_key(rec, "pinchPointYUm", int(pinch_y_mm * 1000)) or int(pinch_y_mm * 1000)) / 1000.0
+            mute_y = float(_attr_or_key(rec, "muteYUm", int((pinch_y + 4.0) * 1000)) or int((pinch_y + 4.0) * 1000)) / 1000.0
+            ret_y = float(_attr_or_key(rec, "returnYUm", int((pinch_y + 80.0) * 1000)) or int((pinch_y + 80.0) * 1000)) / 1000.0
+            d_target = max(0.5, pinch_y - 0.5 * (y1_target_mm + y2_target_mm))
+            retract_x_mm = max(0.0, float(_attr_or_key(rec, "backgaugeRetractXUm", 0) or 0) / 1000.0)
+            press_speed = max(0.5, float(_attr_or_key(rec, "pressSpeedUmS", 10000) or 10000) / 1000.0)
+            dwell_ms = min(MAX_DWELL_I2T_MS, max(0.0, float(_attr_or_key(rec, "dwellMs", 200) or 200)))
+            decomp_dist = max(0.1, float(_attr_or_key(rec, "decompDistUm", 600) or 600) / 1000.0)
+            decomp_speed = max(0.5, float(_attr_or_key(rec, "decompSpeedUmS", 4000) or 4000) / 1000.0)
+            trig_mode = str(_attr_or_key(rec, "triggerMode", "OperatorPedal") or "OperatorPedal")
+            pinch_pause = bool(_attr_or_key(rec, "pinchPauseEnable", False))
+            steps.append(
+                {
+                    "bendIndex": int(_attr_or_key(rec, "recipeSeqId", idx) or idx),
+                    "targetAngleDeg": 90.0,
+                    "unloadedAngleDeg": 90.0,
+                    "bendLengthMm": 1600.0,
+                    "backgaugeXMm": x_mm,
+                    "backgaugeX2Mm": x2_mm,
+                    "backgaugeRMm": r_mm,
+                    "backgaugeR2Mm": r2_mm,
+                    "fingerZ1Mm": z1_mm,
+                    "fingerZ2Mm": z2_mm,
+                    "openingMm": max(10.0, ret_y - pinch_y),
+                    "muteOffsetMm": max(1.0, mute_y - pinch_y),
+                    "speedMmPerSec": press_speed,
+                    "dwellMs": dwell_ms,
+                    "decompDistMm": decomp_dist,
+                    "decompSpeedMmS": decomp_speed,
+                    "y1IndepCorrMm": 0.0,
+                    "y2IndepCorrMm": y2_target_mm - y1_target_mm,
+                    "penetrationDepthMm": d_target,
+                    "crowningMm": crown_mm,
+                    "stepPinchY": pinch_y,
+                    "backgaugeRetractXMm": retract_x_mm,
+                    "pinchPauseEnable": pinch_pause,
+                    "angleCheckReHitEnable": bool(_attr_or_key(rec, "angleCheckReHitEnable", False)),
+                    "sheetFollowerEnable": bool(_attr_or_key(rec, "sheetFollowerEnable", False)),
+                    "triggerMode": trig_mode,
+                    "flipPart": bool(_attr_or_key(rec, "flipPart", False)),
+                }
+            )
+        return thickness, v_opening, steps
+
+    if part is None:
+        raise ValueError("Either `part` or `step_recipes` must be provided")
+    thickness = float(_attr_or_key(part, "thicknessMm", 3.0))
+    v_opening = float(_attr_or_key(die, "vOpeningMm", 24.0))
+    raw_bends = list(_attr_or_key(part, "bends", ()))
+    if not raw_bends:
+        raise ValueError("PartProgramDto must contain at least one bend step")
+
+    steps = []
+    for step in raw_bends:
+        bend_idx = int(_attr_or_key(step, "bendIndex", 1))
+        target_angle = float(_attr_or_key(step, "targetAngleDeg", 90.0))
+        calc = _attr_or_key(step, "calculation", None)
+        unloaded_angle = float(_attr_or_key(calc, "unloadedAngleDeg", target_angle) or target_angle)
+        d_target = float(_attr_or_key(calc, "penetrationDepthMm", 0.0) or 0.0)
+        if d_target <= 0.0:
+            theta_t = math.radians(0.5 * (180.0 - unloaded_angle))
+            d_target = max(0.5, 0.5 * v_opening * math.tan(theta_t) * 0.45)
+        step_pinch_y = pinch_y_mm
+        calc_y_left = _attr_or_key(calc, "targetYLeftMm", None)
+        if calc_y_left is not None:
+            step_pinch_y = float(calc_y_left) + d_target
+        steps.append(
+            {
+                "bendIndex": bend_idx,
+                "targetAngleDeg": target_angle,
+                "unloadedAngleDeg": unloaded_angle,
+                "bendLengthMm": float(_attr_or_key(step, "bendLengthMm", 1600.0)),
+                "backgaugeXMm": float(_attr_or_key(step, "backgaugeXMm", 100.0)),
+                "backgaugeX2Mm": _attr_or_key(step, "backgaugeX2Mm", None),
+                "backgaugeRMm": float(_attr_or_key(step, "backgaugeRMm", 20.0)),
+                "backgaugeR2Mm": _attr_or_key(step, "backgaugeR2Mm", None),
+                "fingerZ1Mm": float(_attr_or_key(step, "fingerZ1Mm", 550.0)),
+                "fingerZ2Mm": float(_attr_or_key(step, "fingerZ2Mm", 1950.0)),
+                "openingMm": float(_attr_or_key(step, "openingMm", 80.0)),
+                "muteOffsetMm": None,
+                "speedMmPerSec": float(_attr_or_key(step, "speedMmPerSec", 10.0)),
+                "dwellMs": min(MAX_DWELL_I2T_MS, max(0.0, float(_attr_or_key(step, "dwellMs", 250.0)))),
+                "decompDistMm": None,
+                "decompSpeedMmS": None,
+                "y1IndepCorrMm": float(_attr_or_key(step, "y1IndepCorrMm", 0.0) or 0.0),
+                "y2IndepCorrMm": float(_attr_or_key(step, "y2IndepCorrMm", 0.0) or 0.0),
+                "penetrationDepthMm": d_target,
+                "crowningMm": float(_attr_or_key(calc, "crowningMm", 0.12) or 0.12),
+                "stepPinchY": step_pinch_y,
+                "backgaugeRetractXMm": max(0.0, float(_attr_or_key(step, "backgaugeRetractXMm", 0.0) or 0.0)),
+                "pinchPauseEnable": bool(_attr_or_key(step, "pinchPauseEnable", False)),
+                "angleCheckReHitEnable": bool(_attr_or_key(step, "angleCheckReHitEnable", False)),
+                "sheetFollowerEnable": bool(_attr_or_key(step, "sheetFollowerEnable", False)),
+                "triggerMode": str(_attr_or_key(step, "triggerMode", "OperatorPedal") or "OperatorPedal"),
+                "flipPart": bool(_attr_or_key(step, "flipPart", False)),
+            }
+        )
+    return thickness, v_opening, steps
+
+
+def generate_10phase_multistep_cycle(
+    *,
+    part: Optional[Any] = None,
+    punch: Optional[Any] = None,
+    die: Optional[Any] = None,
+    drive: Optional[Any] = None,
+    calibration: Optional[Any] = None,
+    step_recipes: Optional[Sequence[Any]] = None,
+    pinch_y_mm: float = DEFAULT_PINCH_Y_MM,
+    pedal_interrupt: Optional[Mapping[str, Any]] = None,
+) -> List[PressbrakeCycleFrame]:
+    """Generate the v1.3.0 10-phase multi-step S-curve cycle (`M4-U3` §2.1 & §3.1).
+
+    Supports both `PressbrakeProgramRequest` (`part/punch/die`) and `Smc606StepRecipeDto[]`,
+    covering all 13 `SubPhase` states, `BackgaugeRetractX` at `PinchPointClamp`,
+    `AngleCheckReHit` with `SheetMetalPlasticMemory`, synchronized `SF1/SF2` front sheet
+    followers, `H1-H3` automation cell handshake flags, and multi-step bend commit markers.
+    """
+    thickness, v_opening, steps = _normalize_recipe_steps(
+        part=part,
+        punch=punch,
+        die=die,
+        step_recipes=step_recipes,
+        pinch_y_mm=pinch_y_mm,
+    )
+    bend_radius = compute_inner_bend_radius_mm(v_opening)
+
+    y_feedback_mode = str(_attr_or_key(drive, "yFeedbackMode", "WithLinearScale"))
+    aopd_installed = bool(_attr_or_key(drive, "aopdLaserGuardInstalled", True))
+
+    fast_approach_v = float(_attr_or_key(calibration, "fastApproachSpeedMmS", 100.0))
+    default_mute_offset = float(_attr_or_key(calibration, "defaultMuteOffsetMm", 4.0))
+    max_working_v = float(_attr_or_key(calibration, "maxWorkingSpeedMmS", 10.0))
+    default_decomp_dist = float(_attr_or_key(calibration, "decompressionDistanceMm", 0.6))
+    default_decomp_v = float(_attr_or_key(calibration, "decompressionSpeedMmS", 4.0))
+    fast_return_v = float(_attr_or_key(calibration, "fastReturnSpeedMmS", 110.0))
+    ram_acc = float(_attr_or_key(calibration, "ramAccMmS2", 800.0))
+    ram_dec = float(_attr_or_key(calibration, "ramDecMmS2", 800.0))
+    jerk_ms = float(_attr_or_key(calibration, "sCurveJerkMs", 60.0))
+    max_tonnage = float(_attr_or_key(calibration, "maxMachineTonnageTon", 32.0))
+    compliance_mm_per_ton = float(_attr_or_key(calibration, "noScaleComplianceMmPerTon", 0.014))
+    max_comp_cap = float(_attr_or_key(calibration, "maxCompensationCapMm", 2.0))
+
+    frames: List[PressbrakeCycleFrame] = []
+    time_s = 0.0
+
+    first = steps[0]
+    curr_x = float(first["backgaugeXMm"])
+    curr_r = float(first["backgaugeRMm"])
+    curr_z1 = float(first["fingerZ1Mm"])
+    curr_z2 = float(first["fingerZ2Mm"])
+    curr_crown = float(first["crowningMm"])
+    curr_x2 = float(first["backgaugeX2Mm"]) if first["backgaugeX2Mm"] is not None else None
+    curr_r2 = float(first["backgaugeR2Mm"]) if first["backgaugeR2Mm"] is not None else None
+
+    def _make_hs(
+        *,
+        ready_to_load: bool = False,
+        part_seated: bool = False,
+        at_pinch: bool = False,
+        at_bdc: bool = False,
+        robot_permit: bool = False,
+    ) -> Dict[str, bool]:
+        return {
+            "readyToLoad": ready_to_load,
+            "partSeatedOnFingers": part_seated,
+            "atPinchPointClamped": at_pinch,
+            "atBdcWaitRobotGrip": at_bdc,
+            "robotPermitMotion": robot_permit,
+        }
+
+    def _emit(
+        *,
+        bend_idx: int,
+        phase: str,
+        sub_phase: str,
+        trigger_mode: str,
+        label: str,
+        y_tip: float,
+        y1_corr: float,
+        y2_corr: float,
+        x_val: float,
+        r_val: float,
+        z1_val: float,
+        z2_val: float,
+        crown_val: float,
+        ctrl_y1: float,
+        ctrl_y2: float,
+        ram_vel: float,
+        pen_d: float,
+        angle_deg: float,
+        pedal: str,
+        sto: bool,
+        aopd_active: bool,
+        is_bending: bool,
+        is_rapid: bool,
+        comp_mm: float,
+        force_ton: float,
+        i2t_pct: float,
+        sf_enabled: bool,
+        sf_angle_deg: float,
+        handshake: Optional[Dict[str, bool]] = None,
+        commit_after: bool = False,
+        flip_after: bool = False,
+        rehit_pass: int = 0,
+        faults: Optional[List[str]] = None,
+    ) -> None:
+        ax_map: Dict[str, float] = {
+            "Y1": float(y_tip + y1_corr),
+            "Y2": float(y_tip + y2_corr),
+            "X": float(x_val),
+            "R": float(r_val),
+            "Z1": float(z1_val),
+            "Z2": float(z2_val),
+            "CROWN": float(crown_val),
+        }
+        if curr_x2 is not None:
+            ax_map["X2"] = float(curr_x2)
+        if curr_r2 is not None:
+            ax_map["R2"] = float(curr_r2)
+        if sf_enabled:
+            ax_map["SF1"] = float(sf_angle_deg)
+            ax_map["SF2"] = float(sf_angle_deg)
+        frames.append(
+            PressbrakeCycleFrame(
+                frame_index=len(frames),
+                time_s=round(time_s, 6),
+                bend_index=bend_idx,
+                cycle_phase=phase,
+                label=label,
+                axes=ax_map,
+                controller_y1_mm=float(ctrl_y1),
+                controller_y2_mm=float(ctrl_y2),
+                ram_velocity_mm_s=float(ram_vel),
+                penetration_depth_mm=float(pen_d),
+                bend_angle_deg=float(angle_deg),
+                punch_tip_y_mm=float(y_tip),
+                bend_radius_mm=bend_radius,
+                pedal=pedal,
+                safety_sto_latched=sto,
+                aopd_active=aopd_active,
+                is_bending=is_bending,
+                is_rapid=is_rapid,
+                compliance_comp_mm=float(comp_mm),
+                force_ton=float(force_ton),
+                i2t_load_pct=float(i2t_pct),
+                active_fault_codes=list(faults) if faults else [],
+                sub_phase=sub_phase,
+                trigger_mode=trigger_mode,
+                automation_handshake=handshake,
+                sf1_angle_deg=float(sf_angle_deg) if sf_enabled else 0.0,
+                sf2_angle_deg=float(sf_angle_deg) if sf_enabled else 0.0,
+                commit_bend_after_frame=commit_after,
+                flip_part_after_commit=flip_after,
+                rehit_pass=rehit_pass,
+            )
+        )
+
+    mem = SheetMetalPlasticMemory()
+
+    for step in steps:
+        bend_idx = int(step["bendIndex"])
+        unloaded_angle = float(step["unloadedAngleDeg"])
+        loaded_angle = max(15.0, unloaded_angle - DEFAULT_SPRINGBACK_DEG)
+        d_target = float(step["penetrationDepthMm"])
+        bend_len = float(step["bendLengthMm"])
+        target_x = float(step["backgaugeXMm"])
+        target_r = float(step["backgaugeRMm"])
+        target_z1 = float(step["fingerZ1Mm"])
+        target_z2 = float(step["fingerZ2Mm"])
+        target_crown = float(step["crowningMm"])
+        opening_mm = float(step["openingMm"])
+        mute_offset = float(step["muteOffsetMm"]) if step["muteOffsetMm"] is not None else default_mute_offset
+        decomp_dist = float(step["decompDistMm"]) if step["decompDistMm"] is not None else default_decomp_dist
+        decomp_v = float(step["decompSpeedMmS"]) if step["decompSpeedMmS"] is not None else default_decomp_v
+        dwell_ms = float(step["dwellMs"])
+        y1_corr = float(step["y1IndepCorrMm"])
+        y2_corr = float(step["y2IndepCorrMm"])
+        step_pinch_y = float(step["stepPinchY"])
+        retract_x = float(step["backgaugeRetractXMm"])
+        rehit_enabled = bool(step["angleCheckReHitEnable"])
+        sf_enabled = bool(step["sheetFollowerEnable"])
+        trigger_mode = str(step["triggerMode"])
+        flip_part = bool(step["flipPart"])
+        is_robot = trigger_mode == "RobotAutoCell"
+
+        working_v = min(max(0.5, float(step["speedMmPerSec"])), max_working_v)
+        peak_force_ton = estimate_bending_force_ton(
+            thickness, bend_len, v_opening, max_machine_tonnage_ton=max_tonnage
+        )
+        peak_comp_mm = compute_no_scale_compliance_mm(
+            peak_force_ton, compliance_mm_per_ton, max_comp_cap, y_feedback_mode
+        )
+
+        mem.configure_step(
+            bend_index=bend_idx,
+            d_max_mm=d_target,
+            target_unloaded_angle_deg=unloaded_angle,
+            springback_deg=DEFAULT_SPRINGBACK_DEG,
+            decomp_dist_mm=decomp_dist,
+        )
+
+        y_open = compute_punch_tip_y_mm(thickness, 0.0, 180.0, opening_mm=opening_mm)
+        y_mute = thickness + mute_offset
+        y_pinch = compute_punch_tip_y_mm(thickness, 0.0, 180.0, opening_mm=0.0)
+        y_bdc = compute_punch_tip_y_mm(thickness, d_target, loaded_angle)
+
+        ctrl_y_open = step_pinch_y + opening_mm
+        ctrl_y_mute = step_pinch_y + mute_offset
+        ctrl_y_pinch = step_pinch_y
+
+        # 1. Preparing + Positioning / WaitLoadAndTrigger (H1 readyToLoad -> partSeatedOnFingers)
+        time_s += 0.02
+        _emit(
+            bend_idx=bend_idx, phase="Preparing", sub_phase="None", trigger_mode=trigger_mode,
+            label=f"Bend {bend_idx}: Preparing",
+            y_tip=y_open, y1_corr=0.0, y2_corr=0.0,
+            x_val=curr_x, r_val=curr_r, z1_val=curr_z1, z2_val=curr_z2, crown_val=curr_crown,
+            ctrl_y1=ctrl_y_open, ctrl_y2=ctrl_y_open, ram_vel=0.0, pen_d=0.0, angle_deg=180.0,
+            pedal="ReadyMid", sto=False, aopd_active=False, is_bending=False, is_rapid=False,
+            comp_mm=0.0, force_ton=0.0, i2t_pct=5.0, sf_enabled=sf_enabled, sf_angle_deg=0.0,
+            handshake=_make_hs(ready_to_load=True, robot_permit=is_robot),
+        )
+
+        x0, r0, z10, z20, c0 = curr_x, curr_r, curr_z1, curr_z2, curr_crown
+        for k in range(1, 5):
+            s, _ = _quintic_scurve(k / 4.0)
+            time_s += 0.04
+            curr_x = x0 + (target_x - x0) * s
+            curr_r = r0 + (target_r - r0) * s
+            curr_z1 = z10 + (target_z1 - z10) * s
+            curr_z2 = z20 + (target_z2 - z20) * s
+            curr_crown = c0 + (target_crown - c0) * s
+            _emit(
+                bend_idx=bend_idx, phase="Positioning", sub_phase="WaitLoadAndTrigger",
+                trigger_mode=trigger_mode,
+                label=f"Bend {bend_idx}: WaitLoadAndTrigger",
+                y_tip=y_open, y1_corr=0.0, y2_corr=0.0,
+                x_val=curr_x, r_val=curr_r, z1_val=curr_z1, z2_val=curr_z2, crown_val=curr_crown,
+                ctrl_y1=ctrl_y_open, ctrl_y2=ctrl_y_open, ram_vel=0.0, pen_d=0.0, angle_deg=180.0,
+                pedal="ReadyMid", sto=False, aopd_active=False, is_bending=False, is_rapid=False,
+                comp_mm=0.0, force_ton=0.0, i2t_pct=10.0, sf_enabled=sf_enabled, sf_angle_deg=0.0,
+                handshake=_make_hs(ready_to_load=(k < 4), part_seated=(k == 4), robot_permit=is_robot),
+            )
+
+        # 2. FastApproach (Y_open -> Y_mute)
+        dist_fast = max(0.0, y_open - y_mute)
+        dur_fast = _scurve_duration(dist_fast, fast_approach_v, ram_acc, jerk_ms, min_duration_s=0.10)
+        for k in range(1, 7):
+            s, ds = _quintic_scurve(k / 6.0)
+            time_s += dur_fast / 6.0
+            y_curr = y_open - dist_fast * s
+            ctrl_y = ctrl_y_open - dist_fast * s
+            vel_curr = -dist_fast * ds / dur_fast
+            _emit(
+                bend_idx=bend_idx, phase="FastApproach", sub_phase="FastApproach",
+                trigger_mode=trigger_mode,
+                label=f"Bend {bend_idx}: FastApproach",
+                y_tip=y_curr, y1_corr=0.0, y2_corr=0.0,
+                x_val=curr_x, r_val=curr_r, z1_val=curr_z1, z2_val=curr_z2, crown_val=curr_crown,
+                ctrl_y1=ctrl_y, ctrl_y2=ctrl_y, ram_vel=vel_curr, pen_d=0.0, angle_deg=180.0,
+                pedal="DownBend", sto=False, aopd_active=aopd_installed, is_bending=False, is_rapid=True,
+                comp_mm=0.0, force_ton=0.0, i2t_pct=20.0, sf_enabled=sf_enabled, sf_angle_deg=0.0,
+                handshake=_make_hs(part_seated=True, robot_permit=False),
+            )
+
+        # 3. MuteTransition (Y_mute -> Y_pinch)
+        dist_mute = max(0.0, y_mute - y_pinch)
+        dur_mute = _scurve_duration(dist_mute, working_v, ram_dec, jerk_ms, min_duration_s=0.06)
+        for k in range(1, 4):
+            s, ds = _quintic_scurve(k / 3.0)
+            time_s += dur_mute / 3.0
+            y_curr = y_mute - dist_mute * s
+            ctrl_y = ctrl_y_mute - dist_mute * s
+            vel_curr = -dist_mute * ds / dur_mute
+            _emit(
+                bend_idx=bend_idx, phase="MuteTransition", sub_phase="MuteTransition",
+                trigger_mode=trigger_mode,
+                label=f"Bend {bend_idx}: MuteTransition",
+                y_tip=y_curr, y1_corr=0.0, y2_corr=0.0,
+                x_val=curr_x, r_val=curr_r, z1_val=curr_z1, z2_val=curr_z2, crown_val=curr_crown,
+                ctrl_y1=ctrl_y, ctrl_y2=ctrl_y, ram_vel=vel_curr, pen_d=0.0, angle_deg=180.0,
+                pedal="DownBend", sto=False, aopd_active=(aopd_installed and k == 1),
+                is_bending=False, is_rapid=False, comp_mm=0.0, force_ton=0.0, i2t_pct=25.0,
+                sf_enabled=sf_enabled, sf_angle_deg=0.0,
+                handshake=_make_hs(part_seated=True, robot_permit=False),
+            )
+
+        # 4. PinchPointClamp (H2 atPinchPointClamped + BackgaugeRetractX)
+        x_pinch_start = curr_x
+        x_retracted = target_x + retract_x
+        for k in range(1, 4):
+            s, _ = _quintic_scurve(k / 3.0)
+            time_s += 0.03
+            curr_x = x_pinch_start + (x_retracted - x_pinch_start) * s
+            _emit(
+                bend_idx=bend_idx, phase="Bending", sub_phase="PinchPointClamp",
+                trigger_mode=trigger_mode,
+                label=f"Bend {bend_idx}: PinchPointClamp (Retract X +{retract_x:.1f} mm)",
+                y_tip=y_pinch, y1_corr=0.0, y2_corr=0.0,
+                x_val=curr_x, r_val=curr_r, z1_val=curr_z1, z2_val=curr_z2, crown_val=curr_crown,
+                ctrl_y1=ctrl_y_pinch, ctrl_y2=ctrl_y_pinch, ram_vel=0.0, pen_d=0.0, angle_deg=180.0,
+                pedal="DownBend", sto=False, aopd_active=False, is_bending=True, is_rapid=False,
+                comp_mm=0.0, force_ton=0.0, i2t_pct=30.0, sf_enabled=sf_enabled, sf_angle_deg=0.0,
+                handshake=_make_hs(part_seated=True, at_pinch=True, robot_permit=is_robot),
+            )
+
+        # 5. BendingPress (+ optional AngleCheckReHit pass)
+        d_first_pass = (0.92 * d_target) if rehit_enabled else d_target
+        dur_bend = max(
+            _scurve_duration(d_first_pass, working_v, ram_acc, jerk_ms, min_duration_s=0.10),
+            0.12,
+        )
+        n_bend = 10
+        prev_y = y_pinch
+        dt_b = dur_bend / n_bend
+        for k in range(1, n_bend + 1):
+            s, _ = _quintic_scurve(k / n_bend)
+            time_s += dt_b
+            d_curr = d_first_pass * s
+            alpha_curr, d_sheet = mem.update(d_curr)
+            y_curr = compute_punch_tip_y_mm(thickness, d_curr, alpha_curr)
+            vel_curr = max(-working_v, min(working_v, (y_curr - prev_y) / dt_b))
+            prev_y = y_curr
+            force_curr = peak_force_ton * math.sin(0.5 * math.pi * (d_curr / max(0.1, d_target)))
+            comp_curr = compute_no_scale_compliance_mm(
+                force_curr, compliance_mm_per_ton, max_comp_cap, y_feedback_mode
+            )
+            wing_deg = 0.5 * (180.0 - alpha_curr)
+            _emit(
+                bend_idx=bend_idx, phase="Bending", sub_phase="BendingPress",
+                trigger_mode=trigger_mode,
+                label=f"Bend {bend_idx}: BendingPress ({alpha_curr:.1f} deg)",
+                y_tip=y_curr, y1_corr=y1_corr * s, y2_corr=y2_corr * s,
+                x_val=curr_x, r_val=curr_r, z1_val=curr_z1, z2_val=curr_z2, crown_val=curr_crown,
+                ctrl_y1=ctrl_y_pinch - d_curr - comp_curr + y1_corr * s,
+                ctrl_y2=ctrl_y_pinch - d_curr - comp_curr + y2_corr * s,
+                ram_vel=vel_curr, pen_d=d_sheet, angle_deg=alpha_curr,
+                pedal="DownBend", sto=False, aopd_active=False, is_bending=True, is_rapid=False,
+                comp_mm=comp_curr, force_ton=force_curr, i2t_pct=40.0 + 50.0 * s,
+                sf_enabled=sf_enabled, sf_angle_deg=wing_deg,
+                handshake=_make_hs(at_pinch=False, robot_permit=False),
+            )
+
+        # Optional 5b: AngleCheckReHit (measure springback via plastic memory + re-hit to d_target)
+        if rehit_enabled:
+            d_meas = max(0.0, d_first_pass - decomp_dist)
+            for lift_d, r_label in (
+                (d_meas, "AngleCheckReHit (Measure Springback)"),
+                (d_target, "AngleCheckReHit (Re-Hit Compensation)"),
+            ):
+                time_s += 0.08
+                alpha_r, d_sheet_r = mem.update(lift_d)
+                y_r = compute_punch_tip_y_mm(thickness, lift_d, alpha_r)
+                wing_r = 0.5 * (180.0 - alpha_r)
+                force_r = peak_force_ton if lift_d >= d_target - 1e-3 else 0.0
+                comp_r = compute_no_scale_compliance_mm(
+                    force_r, compliance_mm_per_ton, max_comp_cap, y_feedback_mode
+                )
+                _emit(
+                    bend_idx=bend_idx, phase="Bending", sub_phase="AngleCheckReHit",
+                    trigger_mode=trigger_mode,
+                    label=f"Bend {bend_idx}: {r_label}",
+                    y_tip=y_r, y1_corr=y1_corr, y2_corr=y2_corr,
+                    x_val=curr_x, r_val=curr_r, z1_val=curr_z1, z2_val=curr_z2, crown_val=curr_crown,
+                    ctrl_y1=ctrl_y_pinch - lift_d - comp_r + y1_corr,
+                    ctrl_y2=ctrl_y_pinch - lift_d - comp_r + y2_corr,
+                    ram_vel=0.0, pen_d=d_sheet_r, angle_deg=alpha_r,
+                    pedal="DownBend", sto=False, aopd_active=False, is_bending=True, is_rapid=False,
+                    comp_mm=comp_r, force_ton=force_r, i2t_pct=85.0,
+                    sf_enabled=sf_enabled, sf_angle_deg=wing_r,
+                    handshake=_make_hs(robot_permit=False),
+                    rehit_pass=1,
+                )
+
+        # 6. Dwell
+        dur_dwell = max(0.04, dwell_ms / 1000.0)
+        ctrl_y1_bdc = ctrl_y_pinch - d_target - peak_comp_mm + y1_corr
+        ctrl_y2_bdc = ctrl_y_pinch - d_target - peak_comp_mm + y2_corr
+        wing_bdc = 0.5 * (180.0 - loaded_angle)
+        for k in range(1, 4):
+            time_s += dur_dwell / 3.0
+            _emit(
+                bend_idx=bend_idx, phase="Dwell", sub_phase="Dwell",
+                trigger_mode=trigger_mode,
+                label=f"Bend {bend_idx}: Dwell ({int(dwell_ms)} ms)",
+                y_tip=y_bdc, y1_corr=y1_corr, y2_corr=y2_corr,
+                x_val=curr_x, r_val=curr_r, z1_val=curr_z1, z2_val=curr_z2, crown_val=curr_crown,
+                ctrl_y1=ctrl_y1_bdc, ctrl_y2=ctrl_y2_bdc, ram_vel=0.0,
+                pen_d=d_target, angle_deg=loaded_angle,
+                pedal="DownBend", sto=False, aopd_active=False, is_bending=True, is_rapid=False,
+                comp_mm=peak_comp_mm, force_ton=peak_force_ton, i2t_pct=95.0,
+                sf_enabled=sf_enabled, sf_angle_deg=wing_bdc,
+                handshake=_make_hs(at_bdc=is_robot, robot_permit=False),
+            )
+
+        # 7. WaitUnloadHold (H3 atBdcWaitRobotGrip when RobotAutoCell)
+        if is_robot:
+            time_s += 0.05
+            _emit(
+                bend_idx=bend_idx, phase="Dwell", sub_phase="WaitUnloadHold",
+                trigger_mode=trigger_mode,
+                label=f"Bend {bend_idx}: WaitUnloadHold (H3 Robot Grip)",
+                y_tip=y_bdc, y1_corr=y1_corr, y2_corr=y2_corr,
+                x_val=curr_x, r_val=curr_r, z1_val=curr_z1, z2_val=curr_z2, crown_val=curr_crown,
+                ctrl_y1=ctrl_y1_bdc, ctrl_y2=ctrl_y2_bdc, ram_vel=0.0,
+                pen_d=d_target, angle_deg=loaded_angle,
+                pedal="DownBend", sto=False, aopd_active=False, is_bending=True, is_rapid=False,
+                comp_mm=peak_comp_mm, force_ton=peak_force_ton, i2t_pct=95.0,
+                sf_enabled=sf_enabled, sf_angle_deg=wing_bdc,
+                handshake=_make_hs(at_bdc=True, robot_permit=True),
+            )
+
+        # 8. Decompression (Plastic memory hysteresis release -> unloaded_angle)
+        dur_decomp = _scurve_duration(decomp_dist, decomp_v, ram_acc, jerk_ms, min_duration_s=0.08)
+        y_decomp_end = y_bdc + decomp_dist
+        for k in range(1, 5):
+            s, ds = _quintic_scurve(k / 4.0)
+            time_s += dur_decomp / 4.0
+            d_dec = max(0.0, d_target - decomp_dist * s)
+            alpha_dec, d_sheet_dec = mem.update(d_dec)
+            y_curr = y_bdc + decomp_dist * s
+            vel_curr = decomp_dist * ds / dur_decomp
+            wing_dec = 0.5 * (180.0 - alpha_dec)
+            _emit(
+                bend_idx=bend_idx, phase="Decompression", sub_phase="Decompression",
+                trigger_mode=trigger_mode,
+                label=f"Bend {bend_idx}: Decompression ({alpha_dec:.1f} deg)",
+                y_tip=y_curr, y1_corr=y1_corr * (1.0 - s), y2_corr=y2_corr * (1.0 - s),
+                x_val=curr_x, r_val=curr_r, z1_val=curr_z1, z2_val=curr_z2, crown_val=curr_crown,
+                ctrl_y1=ctrl_y1_bdc + (decomp_dist + peak_comp_mm) * s,
+                ctrl_y2=ctrl_y2_bdc + (decomp_dist + peak_comp_mm) * s,
+                ram_vel=vel_curr, pen_d=d_sheet_dec, angle_deg=alpha_dec,
+                pedal="DownBend", sto=False, aopd_active=False, is_bending=True, is_rapid=False,
+                comp_mm=peak_comp_mm * (1.0 - s), force_ton=peak_force_ton * (1.0 - s),
+                i2t_pct=90.0 * (1.0 - s), sf_enabled=sf_enabled, sf_angle_deg=wing_dec,
+                handshake=_make_hs(at_bdc=False, robot_permit=is_robot),
+            )
+
+        # 9. FastReturn
+        dist_ret = max(0.0, y_open - y_decomp_end)
+        dur_ret = _scurve_duration(dist_ret, fast_return_v, ram_acc, jerk_ms, min_duration_s=0.08)
+        ctrl_y_ret_start = ctrl_y_pinch - d_target + decomp_dist
+        wing_unloaded = 0.5 * (180.0 - unloaded_angle)
+        for k in range(1, 6):
+            s, ds = _quintic_scurve(k / 5.0)
+            time_s += dur_ret / 5.0
+            y_curr = y_decomp_end + dist_ret * s
+            ctrl_y = ctrl_y_ret_start + (ctrl_y_open - ctrl_y_ret_start) * s
+            vel_curr = dist_ret * ds / dur_ret
+            _emit(
+                bend_idx=bend_idx, phase="Returning", sub_phase="FastReturn",
+                trigger_mode=trigger_mode,
+                label=f"Bend {bend_idx}: FastReturn",
+                y_tip=y_curr, y1_corr=0.0, y2_corr=0.0,
+                x_val=curr_x, r_val=curr_r, z1_val=curr_z1, z2_val=curr_z2, crown_val=curr_crown,
+                ctrl_y1=ctrl_y, ctrl_y2=ctrl_y, ram_vel=vel_curr,
+                pen_d=0.0, angle_deg=unloaded_angle,
+                pedal="DownBend", sto=False, aopd_active=False, is_bending=False, is_rapid=True,
+                comp_mm=0.0, force_ton=0.0, i2t_pct=15.0 * (1.0 - s),
+                sf_enabled=sf_enabled, sf_angle_deg=wing_unloaded * (1.0 - s),
+                handshake=_make_hs(robot_permit=is_robot),
+            )
+
+        # 10. Completed + Multi-Step Commit marker
+        time_s += 0.02
+        _emit(
+            bend_idx=bend_idx, phase="Completed", sub_phase="None",
+            trigger_mode=trigger_mode,
+            label=f"Bend {bend_idx}: Completed ({unloaded_angle:.1f} deg)",
+            y_tip=y_open, y1_corr=0.0, y2_corr=0.0,
+            x_val=curr_x, r_val=curr_r, z1_val=curr_z1, z2_val=curr_z2, crown_val=curr_crown,
+            ctrl_y1=ctrl_y_open, ctrl_y2=ctrl_y_open, ram_vel=0.0,
+            pen_d=0.0, angle_deg=unloaded_angle,
+            pedal="ReadyMid", sto=False, aopd_active=False, is_bending=False, is_rapid=False,
+            comp_mm=0.0, force_ton=0.0, i2t_pct=0.0, sf_enabled=sf_enabled, sf_angle_deg=0.0,
+            handshake=_make_hs(ready_to_load=True, robot_permit=is_robot),
+            commit_after=True,
+            flip_after=flip_part,
+        )
+
+    return frames
+
+
 # ---------------------------------------------------------------------------
 # Articulated E22 Sheet-Metal Geometry Plugin (`IProcessPlugin`)
 # ---------------------------------------------------------------------------
@@ -1148,6 +1776,8 @@ class PressbrakeBendingPlugin(IProcessPlugin):
         self.front_flange_mm: float = 200.0
         self.rear_flange_mm: float = 100.0
         self.v_opening_mm: float = 24.0
+        self.front_chain: List[Dict[str, Any]] = []
+        self.rear_chain: List[Dict[str, Any]] = []
         self.prior_flanges: List[Dict[str, Any]] = []
         self.box_ears: List[Dict[str, Any]] = []
 
@@ -1187,6 +1817,8 @@ class PressbrakeBendingPlugin(IProcessPlugin):
         self.front_flange_mm = float(stock_params.get("front_flange_mm", self.front_flange_mm))
         self.rear_flange_mm = float(stock_params.get("rear_flange_mm", self.rear_flange_mm))
         self.v_opening_mm = float(stock_params.get("v_opening_mm", self.v_opening_mm))
+        self.front_chain = [dict(seg) for seg in stock_params.get("front_chain", ())]
+        self.rear_chain = [dict(seg) for seg in stock_params.get("rear_chain", ())]
         self.prior_flanges = [dict(pf) for pf in stock_params.get("prior_flanges", ())]
         self.box_ears = [dict(e) for e in stock_params.get("box_ears", ())]
 
@@ -1230,18 +1862,55 @@ class PressbrakeBendingPlugin(IProcessPlugin):
         self._binary_cache = None
         self._self_intersect_cache = None
 
+    def apply_committed_chains(
+        self,
+        *,
+        front_chain: Sequence[Mapping[str, Any]],
+        rear_chain: Sequence[Mapping[str, Any]],
+        front_flange_mm: Optional[float] = None,
+        rear_flange_mm: Optional[float] = None,
+    ) -> None:
+        """Apply permanently committed multi-step flange chains and reset active hinge to 180 deg."""
+        self.front_chain = [dict(seg) for seg in front_chain]
+        self.rear_chain = [dict(seg) for seg in rear_chain]
+        if front_flange_mm is not None:
+            self.front_flange_mm = max(10.0, float(front_flange_mm))
+        if rear_flange_mm is not None:
+            self.rear_flange_mm = max(10.0, float(rear_flange_mm))
+        self.penetration_depth_mm = 0.0
+        self.bend_angle_deg = 180.0
+        self.punch_tip_y_mm = float(self.thickness_mm)
+        self.mesh_version += 1
+        self._rebuild_geometry()
+        self._initial_volume_mm3 = float(self._manifold.volume())
+
     def _rebuild_geometry(self) -> None:
-        self._manifold, self._components = _build_articulated_sheet_manifolds(
-            thickness_mm=self.thickness_mm,
-            bend_length_mm=self.bend_length_mm,
-            front_flange_mm=self.front_flange_mm,
-            rear_flange_mm=self.rear_flange_mm,
-            v_opening_mm=self.v_opening_mm,
-            penetration_depth_mm=self.penetration_depth_mm,
-            bend_angle_deg=self.bend_angle_deg,
-            prior_flanges=self.prior_flanges,
-            box_ears=self.box_ears,
-        )
+        if self.front_chain or self.rear_chain:
+            self._manifold, self._components = build_multistep_sheet_manifolds(
+                thickness_mm=self.thickness_mm,
+                bend_length_mm=self.bend_length_mm,
+                front_flange_mm=self.front_flange_mm,
+                rear_flange_mm=self.rear_flange_mm,
+                v_opening_mm=self.v_opening_mm,
+                penetration_depth_mm=self.penetration_depth_mm,
+                bend_angle_deg=self.bend_angle_deg,
+                front_chain=self.front_chain,
+                rear_chain=self.rear_chain,
+                prior_flanges=self.prior_flanges,
+                box_ears=self.box_ears,
+            )
+        else:
+            self._manifold, self._components = _build_articulated_sheet_manifolds(
+                thickness_mm=self.thickness_mm,
+                bend_length_mm=self.bend_length_mm,
+                front_flange_mm=self.front_flange_mm,
+                rear_flange_mm=self.rear_flange_mm,
+                v_opening_mm=self.v_opening_mm,
+                penetration_depth_mm=self.penetration_depth_mm,
+                bend_angle_deg=self.bend_angle_deg,
+                prior_flanges=self.prior_flanges,
+                box_ears=self.box_ears,
+            )
         self._link_solid = None
         self._mesh_cache = None
         self._binary_cache = None
@@ -1351,8 +2020,8 @@ class PressbrakeBendingPlugin(IProcessPlugin):
             name_a, mf_a = self._components[i]
             for j in range(i + 1, n):
                 name_b, mf_b = self._components[j]
-                # Skip parent wing <-> its directly attached prior flange
-                if name_a.endswith(f"_{name_b}") or name_b.endswith(f"_{name_a}"):
+                # Skip parent wing <-> its directly attached prior flange or chain neighbor
+                if are_adjacent_sheet_components(name_a, name_b):
                     continue
                 hit, vol, pt = compute_manifold_overlap(mf_a, mf_b)
                 if hit:
@@ -1401,12 +2070,16 @@ def evaluate_pressbrake_safety(
     kin_state: KinematicState,
     plugin: PressbrakeBendingPlugin,
     cycle_phase: str = "Idle",
+    sub_phase: Optional[str] = None,
     punch: Optional[Any] = None,
     die: Optional[Any] = None,
     calibration: Optional[Any] = None,
     aopd_obstructed: bool = False,
     extra_obstructions: Optional[Mapping[str, Tuple[LinkSolid, np.ndarray]]] = None,
     min_finger_spacing_mm: float = MIN_FINGER_CENTER_DIST_MM,
+    t_work_override: Optional[np.ndarray] = None,
+    sf_angles_deg: Optional[Mapping[str, Optional[float]]] = None,
+    sf_drift_threshold_deg: float = 3.0,
 ) -> CollisionReport:
     """Evaluate all 12 mandatory pressbrake collision & guard rules (`collision-and-safety.v1.1.md` §4).
 
@@ -1427,20 +2100,45 @@ def evaluate_pressbrake_safety(
         y_punch_tip = 0.5 * (y1 + y2)
 
     y_mute = plugin.thickness_mm + mute_offset
-    is_bending_phase = cycle_phase in ("Bending", "Dwell", "Decompression")
-    is_rapid_phase = cycle_phase in ("FastApproach", "Returning")
+    sp = sub_phase if (sub_phase is not None and sub_phase != "None") else None
 
-    # AOPD active strictly BEFORE Mute Point when installed & descending; muted at/below Mute!
-    aopd_active = (
-        aopd_installed
-        and (y_punch_tip > y_mute - 1e-6)
-        and (cycle_phase in ("FastApproach", "MuteTransition", "Bending"))
-    )
-    # In 9-value Smc606FakeTransport baseline, "Bending" begins above Mute; treat below Mute as active bend
-    is_bending_contact = is_bending_phase and (y_punch_tip <= y_mute + 1e-6)
+    if sp is not None:
+        is_rapid_phase = sp in ("FastApproach", "FastReturn")
+        # Prioritize explicit v1.3 SubPhase for AOPD muting & bending contact!
+        aopd_active = (
+            aopd_installed
+            and sp in ("FastApproach", "MuteTransition")
+            and (sp == "FastApproach" or y_punch_tip > y_mute - 1e-6)
+        )
+        is_bending_contact = sp in (
+            "PinchPointClamp",
+            "BendingPress",
+            "Dwell",
+            "AngleCheckReHit",
+            "WaitUnloadHold",
+            "Decompression",
+        )
+    else:
+        is_bending_phase = cycle_phase in ("Bending", "Dwell", "Decompression")
+        is_rapid_phase = cycle_phase in ("FastApproach", "Returning")
+        # AOPD active strictly BEFORE Mute Point when installed & descending; muted at/below Mute!
+        aopd_active = (
+            aopd_installed
+            and (y_punch_tip > y_mute - 1e-6)
+            and (cycle_phase in ("FastApproach", "MuteTransition", "Bending"))
+        )
+        # In 9-value Smc606FakeTransport baseline, "Bending" begins above Mute; treat below Mute as active bend
+        is_bending_contact = is_bending_phase and (y_punch_tip <= y_mute + 1e-6)
 
     sheet_solid = plugin.get_link_solid()
-    t_work = kin_state.mount_poses.get("workpiece", np.eye(4, dtype=np.float64))
+    extra_poses: Dict[str, np.ndarray] = {}
+    if t_work_override is not None:
+        t_work = np.asarray(t_work_override, dtype=np.float64)
+        sheet_mount_name: Optional[str] = None
+        extra_poses[SHEET_BODY_ID] = t_work
+    else:
+        t_work = kin_state.mount_poses.get("workpiece", np.eye(4, dtype=np.float64))
+        sheet_mount_name = "workpiece"
 
     # Register dynamic E22 solid & any temporary obstruction solids cleanly on CollisionEngine
     # Note: remove WORKPIECE_STOCK alias if present during check to prevent duplicate sheet events
@@ -1451,9 +2149,8 @@ def evaluate_pressbrake_safety(
     if had_wp_stock:
         collision_engine.remove_dynamic_solid("WORKPIECE_STOCK")
 
-    collision_engine.set_dynamic_solid(SHEET_BODY_ID, sheet_solid, mount_name="workpiece")
+    collision_engine.set_dynamic_solid(SHEET_BODY_ID, sheet_solid, mount_name=sheet_mount_name)
 
-    extra_poses: Dict[str, np.ndarray] = {}
     temp_extra_ids: List[str] = []
     if extra_obstructions:
         for obs_id, (obs_solid, obs_pose) in extra_obstructions.items():
@@ -1668,6 +2365,30 @@ def evaluate_pressbrake_safety(
                     point=(0.0, y_punch_tip - 2.5, float(t_work[2, 3])),
                 )
             )
+
+    # --- Sheet Follower Cam Tracking Drift Advisory (> 3.0 deg) ---
+    if sf_angles_deg and is_bending_contact and plugin.bend_angle_deg < 179.9:
+        wing_deg = 0.5 * (180.0 - float(plugin.bend_angle_deg))
+        for sf_id, sf_ang in sf_angles_deg.items():
+            if sf_ang is None or not math.isfinite(float(sf_ang)):
+                continue
+            drift = abs(float(sf_ang) - wing_deg)
+            if drift > float(sf_drift_threshold_deg):
+                events.append(
+                    CollisionEvent(
+                        a=str(sf_id),
+                        b=SHEET_BODY_ID,
+                        level="ADVISORY",
+                        severity="ADVISORY",
+                        overlap_volume_mm3=0.0,
+                        message=(
+                            f"SF_CAM_TRACKING_DRIFT: {sf_id} ({float(sf_ang):.2f} deg) "
+                            f"drifts {drift:.2f} deg from sheet wing ({wing_deg:.2f} deg > "
+                            f"{float(sf_drift_threshold_deg):.1f} deg)"
+                        ),
+                        point=(0.0, float(t_work[1, 3]), float(t_work[2, 3])),
+                    )
+                )
 
     has_fatal = any(ev.level == "CRITICAL" for ev in events)
     has_guard = any(ev.level == "GUARD_TRIP" for ev in events)

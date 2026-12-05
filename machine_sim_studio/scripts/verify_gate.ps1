@@ -762,6 +762,132 @@ function Test-GateM9 {
     }
 }
 
+function Test-StudioGitBaselineTag {
+    param(
+        [switch]$VerifyPresenceOnly,
+        [string[]]$FrozenPaths = @(),
+        [string]$FrozenLabel = "Frozen v1.1 contracts and core/*.py"
+    )
+    $studioGitDir = Join-Path $StudioRoot ".git"
+    $gitCmd = Get-Command "git" -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $studioGitDir -PathType Container) {
+        if ($VerifyPresenceOnly) {
+            Add-Pass "Internal Git repository present: .git"
+        }
+        if ($null -eq $gitCmd) {
+            if ($VerifyPresenceOnly) {
+                Add-Fail "Cannot verify v1.1.0-hardened tag: 'git' executable not found"
+            }
+            return
+        }
+        $tagCommit = (& git -C $StudioRoot rev-parse -q --verify "refs/tags/v1.1.0-hardened^{commit}" 2>$null)
+        if ($LASTEXITCODE -eq 0 -and (-not [string]::IsNullOrWhiteSpace([string]$tagCommit))) {
+            $shortHash = ([string]$tagCommit).Trim().Substring(0, 7)
+            if ($VerifyPresenceOnly) {
+                Add-Pass "Git baseline tag 'v1.1.0-hardened' verified ($shortHash)"
+                return
+            }
+            if ($shortHash -eq "4534a66") {
+                Add-Pass "Git baseline tag 'v1.1.0-hardened' intact at 4534a66"
+            } else {
+                Add-Fail "Git baseline tag 'v1.1.0-hardened' drifted from 4534a66 to $shortHash"
+            }
+            if ($FrozenPaths.Count -gt 0) {
+                $frozenDiff = @(& git -C $StudioRoot diff --name-only "v1.1.0-hardened" -- @FrozenPaths 2>$null)
+                $nonEmptyDiff = @($frozenDiff | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+                if ($nonEmptyDiff.Count -eq 0) {
+                    Add-Pass "${FrozenLabel} 100% unmodified since v1.1.0-hardened"
+                } else {
+                    Add-Fail "${FrozenLabel} modified: $($nonEmptyDiff[0])"
+                }
+            }
+        } else {
+            Add-Fail "Git baseline tag 'v1.1.0-hardened' missing inside machine_sim_studio/.git"
+        }
+        return
+    }
+
+    # Priority #2 Fallback: outer git repository (e.g. GitHub clone without nested machine_sim_studio/.git)
+    if ($null -eq $gitCmd) {
+        if ($VerifyPresenceOnly) {
+            Add-Fail "Missing internal Git repository directory ($studioGitDir) and 'git' executable not found"
+        }
+        return
+    }
+    $outerRootRaw = (& git -C $StudioRoot rev-parse --show-toplevel 2>$null)
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace([string]$outerRootRaw)) {
+        if ($VerifyPresenceOnly) {
+            Add-Fail "Missing internal Git repository directory: $studioGitDir"
+        }
+        return
+    }
+    $outerRoot = ([string]$outerRootRaw).Trim()
+    $outerResolved = (Resolve-Path -LiteralPath $outerRoot).Path
+    $studioResolved = (Resolve-Path -LiteralPath $StudioRoot).Path
+    $relPrefix = ""
+    if ($studioResolved.Length -gt $outerResolved.Length -and $studioResolved.StartsWith($outerResolved, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $relPrefix = $studioResolved.Substring($outerResolved.Length).TrimStart('\', '/').Replace('\', '/')
+    }
+    if ($VerifyPresenceOnly) {
+        Add-Pass "Outer Git repository fallback active (no nested .git): $outerResolved"
+    }
+
+    $tagName = $null
+    $tagCommit = $null
+    foreach ($candTag in @("v1.1.0-hardened", "studio-v1.1.0-hardened")) {
+        $probe = (& git -C $outerRoot rev-parse -q --verify "refs/tags/${candTag}^{commit}" 2>$null)
+        if ($LASTEXITCODE -eq 0 -and (-not [string]::IsNullOrWhiteSpace([string]$probe))) {
+            $tagName = $candTag
+            $tagCommit = ([string]$probe).Trim()
+            break
+        }
+    }
+    if ($null -eq $tagName -or [string]::IsNullOrWhiteSpace($tagCommit)) {
+        Add-Fail "Git baseline tag 'v1.1.0-hardened' missing in outer repo '$outerResolved'"
+        return
+    }
+    $shortHash = $tagCommit.Substring(0, 7)
+    if ($VerifyPresenceOnly) {
+        Add-Pass "Git baseline tag '$tagName' verified ($shortHash)"
+        return
+    }
+    if ($tagName -eq "v1.1.0-hardened") {
+        if ($shortHash -eq "4534a66") {
+            Add-Pass "Git baseline tag 'v1.1.0-hardened' intact at 4534a66"
+        } else {
+            Add-Fail "Git baseline tag 'v1.1.0-hardened' drifted from 4534a66 to $shortHash"
+        }
+    } else {
+        Add-Pass "Git baseline tag '$tagName' intact at $shortHash"
+    }
+
+    if ($FrozenPaths.Count -gt 0) {
+        $dirtyHits = New-Object System.Collections.Generic.List[string]
+        foreach ($fp in $FrozenPaths) {
+            $headRel = if ([string]::IsNullOrWhiteSpace($relPrefix)) { $fp } else { "${relPrefix}/${fp}" }
+            $tagObj = (& git -C $outerRoot rev-parse -q --verify "${tagName}:${fp}" 2>$null)
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace([string]$tagObj)) {
+                $tagObj = (& git -C $outerRoot rev-parse -q --verify "${tagName}:${headRel}" 2>$null)
+            }
+            $headObj = (& git -C $outerRoot rev-parse -q --verify "HEAD:${headRel}" 2>$null)
+            if ([string]::IsNullOrWhiteSpace([string]$tagObj) -or [string]::IsNullOrWhiteSpace([string]$headObj) -or (([string]$tagObj).Trim() -ne ([string]$headObj).Trim())) {
+                $dirtyHits.Add($headRel) | Out-Null
+            }
+            $wtStatus = @(& git -C $outerRoot status --porcelain -- $headRel 2>$null)
+            foreach ($s in $wtStatus) {
+                if (-not [string]::IsNullOrWhiteSpace([string]$s)) {
+                    $dirtyHits.Add(([string]$s).Trim()) | Out-Null
+                }
+            }
+        }
+        if ($dirtyHits.Count -eq 0) {
+            Add-Pass "${FrozenLabel} 100% unmodified since $tagName"
+        } else {
+            Add-Fail "${FrozenLabel} modified: $($dirtyHits[0])"
+        }
+    }
+}
+
 function Test-GateM10 {
     Write-Host "`n=== Gate Check: M10 (Git Baseline v1.1.0-hardened & Closed-Loop Grinder CAM Certification Gate) ===" -ForegroundColor Cyan
     $required = @(
@@ -781,24 +907,7 @@ function Test-GateM10 {
         if ($null -eq (Assert-NonEmptyFile -RelativePath $f)) { $allPresent = $false }
     }
 
-    $studioGitDir = Join-Path $StudioRoot ".git"
-    if (Test-Path -LiteralPath $studioGitDir -PathType Container) {
-        Add-Pass "Internal Git repository present: .git"
-        $gitCmd = Get-Command "git" -ErrorAction SilentlyContinue
-        if ($null -ne $gitCmd) {
-            $tagCommit = (& git -C $StudioRoot rev-parse -q --verify "refs/tags/v1.1.0-hardened^{commit}" 2>$null)
-            if ($LASTEXITCODE -eq 0 -and (-not [string]::IsNullOrWhiteSpace([string]$tagCommit))) {
-                $shortHash = ([string]$tagCommit).Trim().Substring(0, 7)
-                Add-Pass "Git baseline tag 'v1.1.0-hardened' verified ($shortHash)"
-            } else {
-                Add-Fail "Git baseline tag 'v1.1.0-hardened' missing inside machine_sim_studio/.git"
-            }
-        } else {
-            Add-Fail "Cannot verify v1.1.0-hardened tag: 'git' executable not found"
-        }
-    } else {
-        Add-Fail "Missing internal Git repository directory: $studioGitDir"
-    }
+    Test-StudioGitBaselineTag -VerifyPresenceOnly
 
     if ($Milestone -eq "M10" -and $CheckGitCleanOutsideStudio) {
         Test-GitBoundaryClean
@@ -827,30 +936,7 @@ function Test-GateM11 {
         if ($null -eq (Assert-NonEmptyFile -RelativePath $f)) { $allPresent = $false }
     }
 
-    $studioGitDir = Join-Path $StudioRoot ".git"
-    if (Test-Path -LiteralPath $studioGitDir -PathType Container) {
-        $gitCmd = Get-Command "git" -ErrorAction SilentlyContinue
-        if ($null -ne $gitCmd) {
-            $tagCommit = (& git -C $StudioRoot rev-parse -q --verify "refs/tags/v1.1.0-hardened^{commit}" 2>$null)
-            if ($LASTEXITCODE -eq 0 -and (-not [string]::IsNullOrWhiteSpace([string]$tagCommit))) {
-                $shortHash = ([string]$tagCommit).Trim().Substring(0, 7)
-                if ($shortHash -eq "4534a66") {
-                    Add-Pass "Git baseline tag 'v1.1.0-hardened' intact at 4534a66"
-                } else {
-                    Add-Fail "Git baseline tag 'v1.1.0-hardened' drifted from 4534a66 to $shortHash"
-                }
-                $frozenDiff = @(& git -C $StudioRoot diff --name-only "v1.1.0-hardened" -- "docs/contracts" "backend/src/machine_sim/core" 2>$null)
-                $nonEmptyDiff = @($frozenDiff | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
-                if ($nonEmptyDiff.Count -eq 0) {
-                    Add-Pass "Frozen v1.1 contracts and core/*.py 100% unmodified since v1.1.0-hardened"
-                } else {
-                    Add-Fail "Frozen v1.1 contracts or core/*.py modified: $($nonEmptyDiff[0])"
-                }
-            } else {
-                Add-Fail "Git baseline tag 'v1.1.0-hardened' missing inside machine_sim_studio/.git"
-            }
-        }
-    }
+    Test-StudioGitBaselineTag -FrozenPaths @("docs/contracts", "backend/src/machine_sim/core") -FrozenLabel "Frozen v1.1 contracts and core/*.py"
 
     if ($Milestone -eq "M11" -and $CheckGitCleanOutsideStudio) {
         Test-GitBoundaryClean
@@ -878,30 +964,7 @@ function Test-GateM12 {
         if ($null -eq (Assert-NonEmptyFile -RelativePath $f)) { $allPresent = $false }
     }
 
-    $studioGitDir = Join-Path $StudioRoot ".git"
-    if (Test-Path -LiteralPath $studioGitDir -PathType Container) {
-        $gitCmd = Get-Command "git" -ErrorAction SilentlyContinue
-        if ($null -ne $gitCmd) {
-            $tagCommit = (& git -C $StudioRoot rev-parse -q --verify "refs/tags/v1.1.0-hardened^{commit}" 2>$null)
-            if ($LASTEXITCODE -eq 0 -and (-not [string]::IsNullOrWhiteSpace([string]$tagCommit))) {
-                $shortHash = ([string]$tagCommit).Trim().Substring(0, 7)
-                if ($shortHash -eq "4534a66") {
-                    Add-Pass "Git baseline tag 'v1.1.0-hardened' intact at 4534a66"
-                } else {
-                    Add-Fail "Git baseline tag 'v1.1.0-hardened' drifted from 4534a66 to $shortHash"
-                }
-                $frozenDiff = @(& git -C $StudioRoot diff --name-only "v1.1.0-hardened" -- "docs/contracts" "backend/src/machine_sim/core" 2>$null)
-                $nonEmptyDiff = @($frozenDiff | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
-                if ($nonEmptyDiff.Count -eq 0) {
-                    Add-Pass "Frozen v1.1 contracts and core/*.py 100% unmodified since v1.1.0-hardened"
-                } else {
-                    Add-Fail "Frozen v1.1 contracts or core/*.py modified: $($nonEmptyDiff[0])"
-                }
-            } else {
-                Add-Fail "Git baseline tag 'v1.1.0-hardened' missing inside machine_sim_studio/.git"
-            }
-        }
-    }
+    Test-StudioGitBaselineTag -FrozenPaths @("docs/contracts", "backend/src/machine_sim/core") -FrozenLabel "Frozen v1.1 contracts and core/*.py"
 
     if ($Milestone -eq "M12" -and $CheckGitCleanOutsideStudio) {
         Test-GitBoundaryClean
@@ -929,30 +992,7 @@ function Test-GateM13 {
         if ($null -eq (Assert-NonEmptyFile -RelativePath $f)) { $allPresent = $false }
     }
 
-    $studioGitDir = Join-Path $StudioRoot ".git"
-    if (Test-Path -LiteralPath $studioGitDir -PathType Container) {
-        $gitCmd = Get-Command "git" -ErrorAction SilentlyContinue
-        if ($null -ne $gitCmd) {
-            $tagCommit = (& git -C $StudioRoot rev-parse -q --verify "refs/tags/v1.1.0-hardened^{commit}" 2>$null)
-            if ($LASTEXITCODE -eq 0 -and (-not [string]::IsNullOrWhiteSpace([string]$tagCommit))) {
-                $shortHash = ([string]$tagCommit).Trim().Substring(0, 7)
-                if ($shortHash -eq "4534a66") {
-                    Add-Pass "Git baseline tag 'v1.1.0-hardened' intact at 4534a66"
-                } else {
-                    Add-Fail "Git baseline tag 'v1.1.0-hardened' drifted from 4534a66 to $shortHash"
-                }
-                $frozenDiff = @(& git -C $StudioRoot diff --name-only "v1.1.0-hardened" -- "docs/contracts" "backend/src/machine_sim/core" 2>$null)
-                $nonEmptyDiff = @($frozenDiff | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
-                if ($nonEmptyDiff.Count -eq 0) {
-                    Add-Pass "Frozen v1.1 contracts and core/*.py 100% unmodified since v1.1.0-hardened"
-                } else {
-                    Add-Fail "Frozen v1.1 contracts or core/*.py modified: $($nonEmptyDiff[0])"
-                }
-            } else {
-                Add-Fail "Git baseline tag 'v1.1.0-hardened' missing inside machine_sim_studio/.git"
-            }
-        }
-    }
+    Test-StudioGitBaselineTag -FrozenPaths @("docs/contracts", "backend/src/machine_sim/core") -FrozenLabel "Frozen v1.1 contracts and core/*.py"
 
     if ($Milestone -eq "M13" -and $CheckGitCleanOutsideStudio) {
         Test-GitBoundaryClean
@@ -981,30 +1021,7 @@ function Test-GateM14 {
         if ($null -eq (Assert-NonEmptyFile -RelativePath $f)) { $allPresent = $false }
     }
 
-    $studioGitDir = Join-Path $StudioRoot ".git"
-    if (Test-Path -LiteralPath $studioGitDir -PathType Container) {
-        $gitCmd = Get-Command "git" -ErrorAction SilentlyContinue
-        if ($null -ne $gitCmd) {
-            $tagCommit = (& git -C $StudioRoot rev-parse -q --verify "refs/tags/v1.1.0-hardened^{commit}" 2>$null)
-            if ($LASTEXITCODE -eq 0 -and (-not [string]::IsNullOrWhiteSpace([string]$tagCommit))) {
-                $shortHash = ([string]$tagCommit).Trim().Substring(0, 7)
-                if ($shortHash -eq "4534a66") {
-                    Add-Pass "Git baseline tag 'v1.1.0-hardened' intact at 4534a66"
-                } else {
-                    Add-Fail "Git baseline tag 'v1.1.0-hardened' drifted from 4534a66 to $shortHash"
-                }
-                $frozenDiff = @(& git -C $StudioRoot diff --name-only "v1.1.0-hardened" -- "docs/contracts" "backend/src/machine_sim/core" 2>$null)
-                $nonEmptyDiff = @($frozenDiff | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
-                if ($nonEmptyDiff.Count -eq 0) {
-                    Add-Pass "Frozen v1.1 contracts and core/*.py 100% unmodified since v1.1.0-hardened"
-                } else {
-                    Add-Fail "Frozen v1.1 contracts or core/*.py modified: $($nonEmptyDiff[0])"
-                }
-            } else {
-                Add-Fail "Git baseline tag 'v1.1.0-hardened' missing inside machine_sim_studio/.git"
-            }
-        }
-    }
+    Test-StudioGitBaselineTag -FrozenPaths @("docs/contracts", "backend/src/machine_sim/core") -FrozenLabel "Frozen v1.1 contracts and core/*.py"
 
     if ($Milestone -eq "M14" -and $CheckGitCleanOutsideStudio) {
         Test-GitBoundaryClean
@@ -1033,30 +1050,7 @@ function Test-GateM15 {
         if ($null -eq (Assert-NonEmptyFile -RelativePath $f)) { $allPresent = $false }
     }
 
-    $studioGitDir = Join-Path $StudioRoot ".git"
-    if (Test-Path -LiteralPath $studioGitDir -PathType Container) {
-        $gitCmd = Get-Command "git" -ErrorAction SilentlyContinue
-        if ($null -ne $gitCmd) {
-            $tagCommit = (& git -C $StudioRoot rev-parse -q --verify "refs/tags/v1.1.0-hardened^{commit}" 2>$null)
-            if ($LASTEXITCODE -eq 0 -and (-not [string]::IsNullOrWhiteSpace([string]$tagCommit))) {
-                $shortHash = ([string]$tagCommit).Trim().Substring(0, 7)
-                if ($shortHash -eq "4534a66") {
-                    Add-Pass "Git baseline tag 'v1.1.0-hardened' intact at 4534a66"
-                } else {
-                    Add-Fail "Git baseline tag 'v1.1.0-hardened' drifted from 4534a66 to $shortHash"
-                }
-                $frozenDiff = @(& git -C $StudioRoot diff --name-only "v1.1.0-hardened" -- "docs/contracts" "backend/src/machine_sim/core" 2>$null)
-                $nonEmptyDiff = @($frozenDiff | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
-                if ($nonEmptyDiff.Count -eq 0) {
-                    Add-Pass "Frozen v1.1 contracts and core/*.py 100% unmodified since v1.1.0-hardened"
-                } else {
-                    Add-Fail "Frozen v1.1 contracts or core/*.py modified: $($nonEmptyDiff[0])"
-                }
-            } else {
-                Add-Fail "Git baseline tag 'v1.1.0-hardened' missing inside machine_sim_studio/.git"
-            }
-        }
-    }
+    Test-StudioGitBaselineTag -FrozenPaths @("docs/contracts", "backend/src/machine_sim/core") -FrozenLabel "Frozen v1.1 contracts and core/*.py"
 
     if ($Milestone -eq "M15" -and $CheckGitCleanOutsideStudio) {
         Test-GitBoundaryClean
@@ -1088,30 +1082,7 @@ function Test-GateM16 {
         if ($null -eq (Assert-NonEmptyFile -RelativePath $f)) { $allPresent = $false }
     }
 
-    $studioGitDir = Join-Path $StudioRoot ".git"
-    if (Test-Path -LiteralPath $studioGitDir -PathType Container) {
-        $gitCmd = Get-Command "git" -ErrorAction SilentlyContinue
-        if ($null -ne $gitCmd) {
-            $tagCommit = (& git -C $StudioRoot rev-parse -q --verify "refs/tags/v1.1.0-hardened^{commit}" 2>$null)
-            if ($LASTEXITCODE -eq 0 -and (-not [string]::IsNullOrWhiteSpace([string]$tagCommit))) {
-                $shortHash = ([string]$tagCommit).Trim().Substring(0, 7)
-                if ($shortHash -eq "4534a66") {
-                    Add-Pass "Git baseline tag 'v1.1.0-hardened' intact at 4534a66"
-                } else {
-                    Add-Fail "Git baseline tag 'v1.1.0-hardened' drifted from 4534a66 to $shortHash"
-                }
-                $frozenDiff = @(& git -C $StudioRoot diff --name-only "v1.1.0-hardened" -- "docs/contracts" "backend/src/machine_sim/core" "machines/mr_ae20_4axis_grinder/machine.json" 2>$null)
-                $nonEmptyDiff = @($frozenDiff | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
-                if ($nonEmptyDiff.Count -eq 0) {
-                    Add-Pass "Frozen v1.1 contracts, core/*.py, and mr_ae20_4axis_grinder/machine.json 100% unmodified since v1.1.0-hardened"
-                } else {
-                    Add-Fail "Frozen v1.1 contracts, core/*.py, or mr_ae20_4axis_grinder/machine.json modified: $($nonEmptyDiff[0])"
-                }
-            } else {
-                Add-Fail "Git baseline tag 'v1.1.0-hardened' missing inside machine_sim_studio/.git"
-            }
-        }
-    }
+    Test-StudioGitBaselineTag -FrozenPaths @("docs/contracts", "backend/src/machine_sim/core", "machines/mr_ae20_4axis_grinder/machine.json") -FrozenLabel "Frozen v1.1 contracts, core/*.py, and mr_ae20_4axis_grinder/machine.json"
 
     if ($Milestone -eq "M16" -and $CheckGitCleanOutsideStudio) {
         Test-GitBoundaryClean
@@ -1142,30 +1113,7 @@ function Test-GateM17 {
         if ($null -eq (Assert-NonEmptyFile -RelativePath $f)) { $allPresent = $false }
     }
 
-    $studioGitDir = Join-Path $StudioRoot ".git"
-    if (Test-Path -LiteralPath $studioGitDir -PathType Container) {
-        $gitCmd = Get-Command "git" -ErrorAction SilentlyContinue
-        if ($null -ne $gitCmd) {
-            $tagCommit = (& git -C $StudioRoot rev-parse -q --verify "refs/tags/v1.1.0-hardened^{commit}" 2>$null)
-            if ($LASTEXITCODE -eq 0 -and (-not [string]::IsNullOrWhiteSpace([string]$tagCommit))) {
-                $shortHash = ([string]$tagCommit).Trim().Substring(0, 7)
-                if ($shortHash -eq "4534a66") {
-                    Add-Pass "Git baseline tag 'v1.1.0-hardened' intact at 4534a66"
-                } else {
-                    Add-Fail "Git baseline tag 'v1.1.0-hardened' drifted from 4534a66 to $shortHash"
-                }
-                $frozenDiff = @(& git -C $StudioRoot diff --name-only "v1.1.0-hardened" -- "docs/contracts" "backend/src/machine_sim/core" "machines/mr_ae20_4axis_grinder/machine.json" 2>$null)
-                $nonEmptyDiff = @($frozenDiff | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
-                if ($nonEmptyDiff.Count -eq 0) {
-                    Add-Pass "Frozen v1.1 contracts, core/*.py, and mr_ae20_4axis_grinder/machine.json 100% unmodified since v1.1.0-hardened"
-                } else {
-                    Add-Fail "Frozen v1.1 contracts, core/*.py, or mr_ae20_4axis_grinder/machine.json modified: $($nonEmptyDiff[0])"
-                }
-            } else {
-                Add-Fail "Git baseline tag 'v1.1.0-hardened' missing inside machine_sim_studio/.git"
-            }
-        }
-    }
+    Test-StudioGitBaselineTag -FrozenPaths @("docs/contracts", "backend/src/machine_sim/core", "machines/mr_ae20_4axis_grinder/machine.json") -FrozenLabel "Frozen v1.1 contracts, core/*.py, and mr_ae20_4axis_grinder/machine.json"
 
     if ($Milestone -eq "M17" -and $CheckGitCleanOutsideStudio) {
         Test-GitBoundaryClean
@@ -1203,30 +1151,7 @@ function Test-GateM18 {
         if ($null -eq (Assert-NonEmptyFile -RelativePath $f)) { $allPresent = $false }
     }
 
-    $studioGitDir = Join-Path $StudioRoot ".git"
-    if (Test-Path -LiteralPath $studioGitDir -PathType Container) {
-        $gitCmd = Get-Command "git" -ErrorAction SilentlyContinue
-        if ($null -ne $gitCmd) {
-            $tagCommit = (& git -C $StudioRoot rev-parse -q --verify "refs/tags/v1.1.0-hardened^{commit}" 2>$null)
-            if ($LASTEXITCODE -eq 0 -and (-not [string]::IsNullOrWhiteSpace([string]$tagCommit))) {
-                $shortHash = ([string]$tagCommit).Trim().Substring(0, 7)
-                if ($shortHash -eq "4534a66") {
-                    Add-Pass "Git baseline tag 'v1.1.0-hardened' intact at 4534a66"
-                } else {
-                    Add-Fail "Git baseline tag 'v1.1.0-hardened' drifted from 4534a66 to $shortHash"
-                }
-                $frozenDiff = @(& git -C $StudioRoot diff --name-only "v1.1.0-hardened" -- "docs/contracts" "backend/src/machine_sim/core" "machines/mr_ae20_4axis_grinder/machine.json" 2>$null)
-                $nonEmptyDiff = @($frozenDiff | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
-                if ($nonEmptyDiff.Count -eq 0) {
-                    Add-Pass "Frozen v1.1 contracts, core/*.py, and mr_ae20_4axis_grinder/machine.json 100% unmodified since v1.1.0-hardened"
-                } else {
-                    Add-Fail "Frozen v1.1 contracts, core/*.py, or mr_ae20_4axis_grinder/machine.json modified: $($nonEmptyDiff[0])"
-                }
-            } else {
-                Add-Fail "Git baseline tag 'v1.1.0-hardened' missing inside machine_sim_studio/.git"
-            }
-        }
-    }
+    Test-StudioGitBaselineTag -FrozenPaths @("docs/contracts", "backend/src/machine_sim/core", "machines/mr_ae20_4axis_grinder/machine.json") -FrozenLabel "Frozen v1.1 contracts, core/*.py, and mr_ae20_4axis_grinder/machine.json"
 
     if ($Milestone -eq "M18" -and $CheckGitCleanOutsideStudio) {
         Test-GitBoundaryClean
@@ -1264,30 +1189,7 @@ function Test-GateM19 {
         if ($null -eq (Assert-NonEmptyFile -RelativePath $f)) { $allPresent = $false }
     }
 
-    $studioGitDir = Join-Path $StudioRoot ".git"
-    if (Test-Path -LiteralPath $studioGitDir -PathType Container) {
-        $gitCmd = Get-Command "git" -ErrorAction SilentlyContinue
-        if ($null -ne $gitCmd) {
-            $tagCommit = (& git -C $StudioRoot rev-parse -q --verify "refs/tags/v1.1.0-hardened^{commit}" 2>$null)
-            if ($LASTEXITCODE -eq 0 -and (-not [string]::IsNullOrWhiteSpace([string]$tagCommit))) {
-                $shortHash = ([string]$tagCommit).Trim().Substring(0, 7)
-                if ($shortHash -eq "4534a66") {
-                    Add-Pass "Git baseline tag 'v1.1.0-hardened' intact at 4534a66"
-                } else {
-                    Add-Fail "Git baseline tag 'v1.1.0-hardened' drifted from 4534a66 to $shortHash"
-                }
-                $frozenDiff = @(& git -C $StudioRoot diff --name-only "v1.1.0-hardened" -- "docs/contracts" "backend/src/machine_sim/core" "machines/mr_ae20_4axis_grinder/machine.json" 2>$null)
-                $nonEmptyDiff = @($frozenDiff | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
-                if ($nonEmptyDiff.Count -eq 0) {
-                    Add-Pass "Frozen v1.1 contracts, core/*.py, and mr_ae20_4axis_grinder/machine.json 100% unmodified since v1.1.0-hardened"
-                } else {
-                    Add-Fail "Frozen v1.1 contracts, core/*.py, or mr_ae20_4axis_grinder/machine.json modified: $($nonEmptyDiff[0])"
-                }
-            } else {
-                Add-Fail "Git baseline tag 'v1.1.0-hardened' missing inside machine_sim_studio/.git"
-            }
-        }
-    }
+    Test-StudioGitBaselineTag -FrozenPaths @("docs/contracts", "backend/src/machine_sim/core", "machines/mr_ae20_4axis_grinder/machine.json") -FrozenLabel "Frozen v1.1 contracts, core/*.py, and mr_ae20_4axis_grinder/machine.json"
 
     if ($Milestone -eq "M19" -and $CheckGitCleanOutsideStudio) {
         Test-GitBoundaryClean

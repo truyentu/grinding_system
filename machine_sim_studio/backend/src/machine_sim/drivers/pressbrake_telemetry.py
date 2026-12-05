@@ -1,28 +1,30 @@
-"""Pressbrake.Contracts v1.2.0 camelCase DTOs & Live TelemetryFrame Driver (M5).
+"""Pressbrake.Contracts v1.3.0 (Backward-Compatible v1.2) DTOs & Shared Twin Driver (M5 + M4-U3).
 
-Implements frozen `wire-protocol.v1.1.schema.json` & Spec 01 §6:
-- Complete Pydantic v2 camelCase DTOs:
-  `TelemetryFrame`, `TelemetryAxisSample`, `MachineDriveConfigDto`, `MachineDriveAxisDto`,
-  `MachineCalibrationLimitsDto`, `PartProgramDto`, `BendStepDto`, `PunchDto`, `DieDto`,
-  `CyclePhase` (all 14 values + 9-value Smc606FakeTransport baseline), `PedalState` (all 4 values).
+Implements `M4-U3-shared-sim-studio-architecture.md` §2-§3 & frozen `wire-protocol.v1.1.schema.json`:
+- Complete Pydantic v2 camelCase + PascalCase-tolerant DTOs:
+  `TelemetryFrame`, `TelemetryAxisSample` (16 canonical slots, nullable coords for UNMAPPED/FAULT/STALE/NOT_INSTALLED),
+  `AutomationHandshakeDto`, `Smc606StepRecipeDto`, `MachineDriveConfigDto` (`SingleScrewY | DualScrewY1Y2`),
+  `MachineDriveAxisDto`, `MachineCalibrationLimitsDto`, `PartProgramDto`, `BendStepDto`, `PunchDto`, `DieDto`,
+  `CyclePhase` (all 14 M5 values + `Faulted`, `Unknown`), `SubPhase` (13 values), `PedalState` (+ `Unknown`).
 - `PressbrakeTelemetryDriver`:
-  - Dual-mode Digital Twin engine supporting both:
-    (1) Standalone 8-phase S-curve cycle playback (`configure_program` -> `evaluate_cycle_frame`)
-    (2) Live `TelemetryFrame` ingestion (`25-60 Hz` from `.NET Pressbrake.Core` / `SMC606-IEC`)
-  - Drives `KinematicTreeSolver`, `PressbrakeBendingPlugin` (`E22`), and `evaluate_pressbrake_safety`
-    (all 12 mandatory `E01..E26` collision & `AOPD` guard rules), emitting exact `SimStateFrame` v1.1
-    and `0x01` binary `E22` mesh payloads.
+  - Shared Digital Twin engine for Mode A (standalone 8/10-phase cycle), Mode B (HIL Modbus TCP),
+    and Mode C (RO live telemetry / blackbox `.jsonl` replay).
+  - Integrates `SheetMetalPlasticMemory` (Peak Penetration Memory — no rubber-band rebound on
+    `Decompression`/`AngleCheckReHit`, no auto-reset on `Idle`/`Positioning`/`Completed`) and
+    `WorkpieceHookerController` (Zero-Jump parent transfer syncing visual `E22` & CollisionEngine).
+  - Emits exact `SimStateFrame` v1.1 + 9 v1.3 `extra_pressbrake_fields` + `0x01` binary `E22` mesh.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Mapping, Optional, Tuple, Union
+from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from machine_sim.core.collision_engine import CollisionEngine, CollisionReport
 from machine_sim.core.geometry_builder import LinkSolid, build_link_solid
@@ -38,15 +40,54 @@ from machine_sim.plugins.pressbrake_bending import (
     SHEET_BODY_ID,
     PressbrakeBendingPlugin,
     PressbrakeCycleFrame,
-    compute_bend_angle_from_penetration,
     compute_no_scale_compliance_mm,
     compute_punch_tip_y_mm,
     estimate_bending_force_ton,
     evaluate_pressbrake_safety,
     generate_8phase_cycle,
+    generate_10phase_multistep_cycle,
 )
+from machine_sim.plugins.pressbrake_hooker import WorkpieceHookerController
+from machine_sim.plugins.pressbrake_plasticity import SheetMetalPlasticMemory
 
 WORKPIECE_STOCK_ID = "WORKPIECE_STOCK"
+
+CANONICAL_SLOT_IDS: Tuple[str, ...] = (
+    "Y1",
+    "Y2",
+    "X",
+    "R",
+    "Z1",
+    "Z2",
+    "CROWN",
+    "X2",
+    "R2",
+    "SF1",
+    "SF2",
+    "Y3",
+    "Y4",
+    "AUX1",
+    "AUX2",
+    "AUX3",
+)
+
+SUB_PHASES: Tuple[str, ...] = (
+    "None",
+    "WaitLoadAndTrigger",
+    "FastApproach",
+    "MuteTransition",
+    "PinchPointClamp",
+    "BendingPress",
+    "Dwell",
+    "AngleCheckReHit",
+    "WaitUnloadHold",
+    "Decompression",
+    "FastReturn",
+    "HoldAtPinch",
+    "FaultStop",
+)
+
+NULLABLE_AXIS_QUALITIES = frozenset({"UNMAPPED", "FAULT", "STALE", "NOT_INSTALLED"})
 
 CyclePhase = Literal[
     "Idle",
@@ -63,6 +104,40 @@ CyclePhase = Literal[
     "Stopped",
     "FaultStopped",
     "Homing",
+    "Faulted",
+    "Unknown",
+]
+
+SubPhase = Literal[
+    "None",
+    "WaitLoadAndTrigger",
+    "FastApproach",
+    "MuteTransition",
+    "PinchPointClamp",
+    "BendingPress",
+    "Dwell",
+    "AngleCheckReHit",
+    "WaitUnloadHold",
+    "Decompression",
+    "FastReturn",
+    "HoldAtPinch",
+    "FaultStop",
+]
+
+TriggerModeDto = Literal[
+    "OperatorPedal",
+    "TwoHandButton",
+    "RobotAutoCell",
+    "DryRunSim",
+]
+
+RamTopologyDto = Literal["SingleScrewY", "DualScrewY1Y2"]
+
+MotionSourceMode = Literal[
+    "SIM_INTERNAL",
+    "LIVE_TWIN_RO",
+    "HIL_LOOPBACK",
+    "REPLAY_JSONL",
 ]
 
 BASELINE_SMC606_CYCLE_PHASES: Tuple[str, ...] = (
@@ -94,62 +169,173 @@ EXTENDED_CYCLE_PHASES: Tuple[str, ...] = (
     "Homing",
 )
 
-PedalState = Literal["Released", "ReadyMid", "DownBend", "EmergencyStop"]
-TelemetryAxisId = Literal["Y1", "Y2", "X", "R", "Z1", "Z2", "CROWN"]
+V13_CYCLE_PHASES: Tuple[str, ...] = EXTENDED_CYCLE_PHASES + ("Faulted", "Unknown")
+
+PedalState = Literal["Released", "ReadyMid", "DownBend", "EmergencyStop", "Unknown"]
+TelemetryAxisId = Literal[
+    "Y1",
+    "Y2",
+    "X",
+    "R",
+    "Z1",
+    "Z2",
+    "CROWN",
+    "X2",
+    "R2",
+    "SF1",
+    "SF2",
+    "Y3",
+    "Y4",
+    "AUX1",
+    "AUX2",
+    "AUX3",
+]
 YFeedbackModeDto = Literal["WithLinearScale", "WithoutLinearScaleServoOaOb"]
 
 
 # ---------------------------------------------------------------------------
-# Pressbrake.Contracts v1.2.0 Canonical camelCase Pydantic v2 DTOs
+# Recursive PascalCase -> camelCase Normalizer (C# ContractJson Parity)
 # ---------------------------------------------------------------------------
 
 
-class TelemetryAxisSample(BaseModel):
+def _pascal_to_camel_key(key: str) -> str:
+    if len(key) > 1 and key[0].isupper() and not key.isupper():
+        return key[0].lower() + key[1:]
+    return key
+
+
+def _normalize_keys_to_camel(value: Any) -> Any:
+    """Recursively normalize PascalCase JSON keys from C# into canonical camelCase."""
+    if isinstance(value, Mapping):
+        out: Dict[str, Any] = {}
+        for k, v in value.items():
+            nk = _pascal_to_camel_key(k) if isinstance(k, str) else k
+            out[nk] = _normalize_keys_to_camel(v)
+        return out
+    if isinstance(value, list):
+        return [_normalize_keys_to_camel(item) for item in value]
+    return value
+
+
+class _CamelCasePressbrakeModel(BaseModel):
+    """Base Pydantic v2 model transparently accepting camelCase and C# PascalCase keys."""
+
     model_config = ConfigDict(extra="allow")
 
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_pascal_case(cls, data: Any) -> Any:
+        if isinstance(data, Mapping):
+            return _normalize_keys_to_camel(data)
+        return data
+
+
+# ---------------------------------------------------------------------------
+# Pressbrake.Contracts v1.3.0 Canonical camelCase Pydantic v2 DTOs
+# ---------------------------------------------------------------------------
+
+
+class AutomationHandshakeDto(_CamelCasePressbrakeModel):
+    readyToLoad: bool = False
+    partSeatedOnFingers: bool = False
+    atPinchPointClamped: bool = False
+    atBdcWaitRobotGrip: bool = False
+    robotPermitMotion: bool = False
+
+
+class TelemetryAxisSample(_CamelCasePressbrakeModel):
     axisId: TelemetryAxisId
-    commandMm: float
-    encoderMm: float
+    commandMm: Optional[float] = None
+    encoderMm: Optional[float] = None
     quality: str
 
+    @model_validator(mode="after")
+    def _validate_nullable_coordinates(self) -> "TelemetryAxisSample":
+        q_norm = self.quality.strip().upper()
+        for field_name, val in (("commandMm", self.commandMm), ("encoderMm", self.encoderMm)):
+            if val is None:
+                if q_norm not in NULLABLE_AXIS_QUALITIES:
+                    raise ValueError(
+                        f"Axis '{self.axisId}' cannot have {field_name}=None with quality='{self.quality}' "
+                        f"(nullable only for {sorted(NULLABLE_AXIS_QUALITIES)})"
+                    )
+            else:
+                if not math.isfinite(float(val)):
+                    raise ValueError(f"Axis '{self.axisId}' {field_name} must be finite, got {val!r}")
+        return self
 
-class TelemetryFrame(BaseModel):
-    model_config = ConfigDict(extra="allow")
 
+class TelemetryFrame(_CamelCasePressbrakeModel):
     bootCounter: int = Field(ge=0)
     sequence: int = Field(ge=0)
     sourceMonoMs: int = Field(ge=0)
+    receiveMonoMs: Optional[int] = Field(default=None, ge=0)
     clockQuality: str
     cyclePhase: CyclePhase
+    subPhase: Optional[SubPhase] = None
+    triggerMode: Optional[TriggerModeDto] = None
     stoppedEvidence: bool
-    pedal: PedalState
+    pedal: Optional[PedalState] = None
     safetyStoLatched: bool
-    y1Y2SkewMm: float
+    y1Y2SkewMm: Optional[float] = None
+    automationHandshake: Optional[AutomationHandshakeDto] = None
     activeFaultCodes: List[str] = Field(default_factory=list)
-    axes: List[TelemetryAxisSample] = Field(min_length=1)
+    axes: List[TelemetryAxisSample] = Field(min_length=1, max_length=16)
+
+    @field_validator("activeFaultCodes", mode="before")
+    @classmethod
+    def _coerce_null_fault_codes(cls, v: Any) -> Any:
+        return [] if v is None else v
+
+    @field_validator("y1Y2SkewMm")
+    @classmethod
+    def _validate_skew_finite(cls, v: Optional[float]) -> Optional[float]:
+        if v is not None and not math.isfinite(float(v)):
+            raise ValueError(f"y1Y2SkewMm must be finite, got {v!r}")
+        return v
 
 
-class MachineDriveAxisDto(BaseModel):
-    model_config = ConfigDict(extra="allow")
+class Smc606StepRecipeDto(_CamelCasePressbrakeModel):
+    """Exact parity with `Smc606StepRecipeDtos.cs` for Mode A & Mode B HIL."""
 
+    recipeSeqId: int = Field(default=1, ge=1)
+    expectedCrc32: int = Field(default=0, ge=0)
+    triggerMode: TriggerModeDto = "OperatorPedal"
+    muteYUm: int = 154_000
+    pinchPointYUm: int = 150_000
+    pinchPauseEnable: bool = False
+    backgaugeRetractXUm: int = 0
+    pressSpeedUmS: int = 10_000
+    dwellMs: int = 200
+    decompDistUm: int = 600
+    decompSpeedUmS: int = 4_000
+    returnYUm: int = 230_000
+    torqueLimitPermille: int = 1000
+    sheetThicknessUm: int = 3_000
+    dieVOpeningUm: int = 24_000
+    slotTargetPosUm: List[int] = Field(default_factory=lambda: [0] * 16, min_length=1, max_length=16)
+    angleCheckReHitEnable: bool = False
+    sheetFollowerEnable: bool = False
+    flipPart: bool = False
+
+
+class MachineDriveAxisDto(_CamelCasePressbrakeModel):
     axisId: str
-    enabled: bool
-    channel: str
-    motorPulsesPerRev: int = Field(ge=1)
-    gearboxNum: float = Field(gt=0.0)
-    gearboxDenom: float = Field(gt=0.0)
-    pulleyTeethMotor: float = Field(gt=0.0)
-    pulleyTeethScrew: float = Field(gt=0.0)
-    screwLeadUm: float = Field(gt=0.0)
-    invertPulseDir: bool
+    enabled: bool = True
+    channel: str = "CH0"
+    motorPulsesPerRev: int = Field(default=10000, ge=1)
+    gearboxNum: float = Field(default=5.0, gt=0.0)
+    gearboxDenom: float = Field(default=1.0, gt=0.0)
+    pulleyTeethMotor: float = Field(default=24.0, gt=0.0)
+    pulleyTeethScrew: float = Field(default=48.0, gt=0.0)
+    screwLeadUm: float = Field(default=16000.0, gt=0.0)
+    invertPulseDir: bool = False
 
 
-class MachineDriveConfigDto(BaseModel):
-    model_config = ConfigDict(extra="allow")
-
+class MachineDriveConfigDto(_CamelCasePressbrakeModel):
     schemaId: Literal["MACHINE_DRIVE/1"] = "MACHINE_DRIVE/1"
     revision: int = Field(default=1, ge=1)
-    ramTopology: Literal["DualScrewY1Y2"] = "DualScrewY1Y2"
+    ramTopology: RamTopologyDto = "DualScrewY1Y2"
     bendingLengthMm: float = 2500.0
     screwCenterDistanceMm: float = 2150.0
     scaleCenterDistanceMm: float = 2050.0
@@ -166,9 +352,7 @@ class MachineDriveConfigDto(BaseModel):
     axes: List[MachineDriveAxisDto] = Field(default_factory=list)
 
 
-class MachineCalibrationLimitsDto(BaseModel):
-    model_config = ConfigDict(extra="allow")
-
+class MachineCalibrationLimitsDto(_CamelCasePressbrakeModel):
     schemaId: Literal["MACHINE_CALIB/1"] = "MACHINE_CALIB/1"
     revision: int = Field(default=1, ge=1)
     noScaleComplianceMmPerTon: float = 0.014
@@ -190,9 +374,7 @@ class MachineCalibrationLimitsDto(BaseModel):
     criticalSkewTripMm: float = 1.0
 
 
-class BendCalculationDto(BaseModel):
-    model_config = ConfigDict(extra="allow")
-
+class BendCalculationDto(_CamelCasePressbrakeModel):
     status: Optional[str] = "CalculatedSim"
     unloadedAngleDeg: Optional[float] = None
     penetrationDepthMm: Optional[float] = None
@@ -201,9 +383,7 @@ class BendCalculationDto(BaseModel):
     crowningMm: Optional[float] = None
 
 
-class BendStepDto(BaseModel):
-    model_config = ConfigDict(extra="allow")
-
+class BendStepDto(_CamelCasePressbrakeModel):
     bendIndex: int = Field(ge=1)
     targetAngleDeg: float
     bendLengthMm: float
@@ -216,12 +396,23 @@ class BendStepDto(BaseModel):
     dwellMs: float
     y1IndepCorrMm: float = 0.0
     y2IndepCorrMm: float = 0.0
+    backgaugeRetractXMm: float = 0.0
+    pinchPauseEnable: bool = False
+    angleCheckReHitEnable: bool = False
+    sheetFollowerEnable: bool = False
+    triggerMode: TriggerModeDto = "OperatorPedal"
+    flipPart: bool = False
+    backgaugeX2Mm: Optional[float] = None
+    backgaugeR2Mm: Optional[float] = None
     calculation: Optional[BendCalculationDto] = None
 
+    @field_validator("y1IndepCorrMm", "y2IndepCorrMm", "backgaugeRetractXMm", mode="before")
+    @classmethod
+    def _coerce_null_corr(cls, v: Any) -> Any:
+        return 0.0 if v is None else v
 
-class PartProgramDto(BaseModel):
-    model_config = ConfigDict(extra="allow")
 
+class PartProgramDto(_CamelCasePressbrakeModel):
     partId: str
     name: str
     materialId: str
@@ -231,31 +422,25 @@ class PartProgramDto(BaseModel):
     bends: List[BendStepDto] = Field(min_length=1)
 
 
-class PunchDto(BaseModel):
-    model_config = ConfigDict(extra="allow")
-
+class PunchDto(_CamelCasePressbrakeModel):
     punchId: str
     heightMm: float = Field(gt=0.0)
     radiusMm: float = Field(ge=0.0)
     angleDeg: float = Field(gt=0.0)
-    maxLoadTonPerMeter: float = Field(gt=0.0)
+    maxLoadTonPerMeter: Optional[float] = Field(default=None, gt=0.0)
 
 
-class DieDto(BaseModel):
-    model_config = ConfigDict(extra="allow")
-
+class DieDto(_CamelCasePressbrakeModel):
     dieId: str
     vOpeningMm: float = Field(gt=0.0)
     heightMm: float = Field(gt=0.0)
     radiusMm: float = Field(ge=0.0)
     angleDeg: float = Field(gt=0.0)
-    maxLoadTonPerMeter: float = Field(gt=0.0)
+    maxLoadTonPerMeter: Optional[float] = Field(default=None, gt=0.0)
 
 
-class PressbrakeProgramRequest(BaseModel):
+class PressbrakeProgramRequest(_CamelCasePressbrakeModel):
     """Canonical payload for `POST /api/machines/{machine_id}/program` & `sample_program.json`."""
-
-    model_config = ConfigDict(extra="allow")
 
     part: PartProgramDto
     punch: PunchDto
@@ -265,7 +450,7 @@ class PressbrakeProgramRequest(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# SimStateFrame v1.1 Builder for Pressbrake
+# SimStateFrame v1.1 Builder for Pressbrake (v1.3.0 Extended Fields)
 # ---------------------------------------------------------------------------
 
 
@@ -286,6 +471,7 @@ def build_pressbrake_sim_state_frame(
     active_fault_codes: List[str],
     workpiece_deform: Dict[str, Any],
     mesh_version: int = 0,
+    sheet_world_pose: Optional[np.ndarray] = None,
     extra_pressbrake_fields: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Assemble an exact `wire-protocol.v1.1.schema.json` compliant `SimStateFrame`."""
@@ -293,7 +479,11 @@ def build_pressbrake_sim_state_frame(
         lid: matrix_to_column_major_list(mat)
         for lid, mat in kin_state.link_poses.items()
     }
-    if "workpiece" in kin_state.mount_poses:
+    if sheet_world_pose is not None:
+        wp_mat = matrix_to_column_major_list(sheet_world_pose)
+        link_matrices[WORKPIECE_STOCK_ID] = wp_mat
+        link_matrices[SHEET_BODY_ID] = wp_mat
+    elif "workpiece" in kin_state.mount_poses:
         wp_mat = matrix_to_column_major_list(kin_state.mount_poses["workpiece"])
         link_matrices[WORKPIECE_STOCK_ID] = wp_mat
         link_matrices[SHEET_BODY_ID] = wp_mat
@@ -377,7 +567,7 @@ def build_pressbrake_sim_state_frame(
 
 
 # ---------------------------------------------------------------------------
-# PressbrakeTelemetryDriver (Live 25-60 Hz Telemetry + 8-Phase Cycle)
+# PressbrakeTelemetryDriver (Mode A / Mode B HIL / Mode C Replay & Live Twin)
 # ---------------------------------------------------------------------------
 
 
@@ -434,7 +624,7 @@ def _default_sample_program() -> PressbrakeProgramRequest:
 
 
 class PressbrakeTelemetryDriver:
-    """Thread-safe 7-Axis Pressbrake Digital Twin driver for Live Telemetry & 8-Phase Cycle."""
+    """Thread-safe Pressbrake Digital Twin driver for Mode A, Mode B HIL & Mode C Live/Replay."""
 
     def __init__(
         self,
@@ -455,15 +645,20 @@ class PressbrakeTelemetryDriver:
         self.solver = KinematicTreeSolver(self.manifest)
         self.collision = CollisionEngine(self.manifest, self.solids)
         self.plugin = PressbrakeBendingPlugin()
+        self.plastic_memory = SheetMetalPlasticMemory()
+
+        home_state = self.solver.solve(enforce_limits=False)
+        t_die = home_state.mount_poses.get("workpiece", np.eye(4, dtype=np.float64))
+        self.hooker = WorkpieceHookerController(initial_world_pose=t_die)
 
         self.program: PressbrakeProgramRequest = _default_sample_program()
         self.cycle_frames: List[PressbrakeCycleFrame] = []
         self.pinch_y_mm: float = self._extract_manifest_pinch_y(manifest)
         self.last_sequence: int = 0
         self.telemetry_frame_count: int = 0
+        self.motion_source_mode: str = "SIM_INTERNAL"
         self._last_peak_bend_angle_deg: float = 180.0
 
-        # Auto-load sample_program.json if present and no explicit initial_program passed
         prog_to_load = initial_program
         if prog_to_load is None and self.base_dir is not None:
             sample_file = self.base_dir / "sample_program.json"
@@ -481,11 +676,131 @@ class PressbrakeTelemetryDriver:
                     return float(joint.dual_gantry.pinch_y_mm)
         return DEFAULT_PINCH_Y_MM
 
+    def _current_step(self) -> BendStepDto:
+        bends = self.program.part.bends
+        active_idx = self.plastic_memory.active.bend_index
+        for step in bends:
+            if step.bendIndex == active_idx:
+                return step
+        return bends[min(max(0, active_idx - 1), len(bends) - 1)]
+
+    def _step_params(self, step: BendStepDto) -> Tuple[float, float, float]:
+        calib = self.program.calibration or MachineCalibrationLimitsDto()
+        d_max = (
+            float(step.calculation.penetrationDepthMm)
+            if (step.calculation and step.calculation.penetrationDepthMm)
+            else 5.42
+        )
+        unloaded_target = (
+            float(step.calculation.unloadedAngleDeg)
+            if (step.calculation and step.calculation.unloadedAngleDeg)
+            else float(step.targetAngleDeg)
+        )
+        decomp_dist = float(calib.decompressionDistanceMm)
+        return d_max, unloaded_target, decomp_dist
+
+    def reset_workpiece(self) -> Dict[str, Any]:
+        """Explicitly reset sheet plastic memory & E22 geometry to flat unbent blank (180 deg)."""
+        with self._lock:
+            step0 = self.program.part.bends[0]
+            d_max, unloaded_target, decomp_dist = self._step_params(step0)
+            self.plastic_memory.reset(
+                bend_index=step0.bendIndex,
+                d_max_mm=d_max,
+                target_unloaded_angle_deg=unloaded_target,
+            )
+            self.plastic_memory.active.decomp_dist_mm = decomp_dist
+            self._last_peak_bend_angle_deg = 180.0
+            self.plugin.initialize_workpiece(
+                {
+                    "thickness_mm": float(self.program.part.thicknessMm),
+                    "bend_length_mm": float(step0.bendLengthMm),
+                    "front_flange_mm": max(120.0, float(step0.backgaugeXMm) * 2.0),
+                    "rear_flange_mm": float(step0.backgaugeXMm),
+                    "v_opening_mm": float(self.program.die.vOpeningMm),
+                }
+            )
+            home_state = self.solver.solve(enforce_limits=False)
+            t_die = home_state.mount_poses.get("workpiece", np.eye(4, dtype=np.float64))
+            self.hooker.reset_to_die_shoulder(t_die)
+            return {
+                "ok": True,
+                "bend_angle_deg": float(self.plugin.bend_angle_deg),
+                "active_bend_index": self.plastic_memory.active.bend_index,
+                "committed_bends": [],
+                "mesh_version": self.plugin.mesh_version,
+            }
+
+    def commit_step(
+        self,
+        bend_index: int,
+        *,
+        side: str = "rear",
+        flip_part: bool = False,
+        next_rear_flange_mm: Optional[float] = None,
+        next_front_flange_mm: Optional[float] = None,
+        direction: str = "up",
+    ) -> Dict[str, Any]:
+        """Commit active bend into multi-step chains and advance active hinge for `bend_index`."""
+        with self._lock:
+            step = self._current_step()
+            flange_len = float(step.backgaugeXMm) if side == "rear" else float(self.plugin.front_flange_mm)
+            # Determine next step index (if caller passes bend_index explicitly, honor it)
+            next_idx = int(bend_index)
+            if next_idx == self.plastic_memory.active.bend_index:
+                # Commit current bend and remain/advance cleanly
+                seg = self.plastic_memory.commit_active_bend(
+                    side=side,
+                    flange_length_mm=flange_len,
+                    direction=direction,
+                    flip_part=flip_part,
+                    next_bend_index=next_idx,
+                )
+            else:
+                seg = self.plastic_memory.commit_active_bend(
+                    side=side,
+                    flange_length_mm=flange_len,
+                    direction=direction,
+                    flip_part=flip_part,
+                    next_bend_index=next_idx,
+                )
+            self.plugin.apply_committed_chains(
+                front_chain=self.plastic_memory.front_chain,
+                rear_chain=self.plastic_memory.rear_chain,
+                front_flange_mm=next_front_flange_mm,
+                rear_flange_mm=next_rear_flange_mm,
+            )
+            return {
+                "ok": True,
+                "committed": seg.to_dict(),
+                "active_bend_index": self.plastic_memory.active.bend_index,
+                "committed_bends": [cb.to_dict() for cb in self.plastic_memory.committed_bends],
+                "bend_angle_deg": float(self.plugin.bend_angle_deg),
+                "mesh_version": self.plugin.mesh_version,
+            }
+
+    def update_tooling_solids(
+        self,
+        *,
+        upper_punch_solid: Optional[LinkSolid] = None,
+        lower_die_solid: Optional[LinkSolid] = None,
+    ) -> None:
+        """Hot-swap `E14_upper_punch` and/or `E16_lower_vdie` LinkSolids on CollisionEngine."""
+        with self._lock:
+            if upper_punch_solid is not None:
+                self.solids["E14_upper_punch"] = upper_punch_solid
+            if lower_die_solid is not None:
+                self.solids["E16_lower_vdie"] = lower_die_solid
+            self.collision = CollisionEngine(self.manifest, self.solids)
+
     def configure_program(
         self,
         program_req: Union[PressbrakeProgramRequest, Mapping[str, Any]],
+        *,
+        use_10phase: bool = False,
+        step_recipes: Optional[Sequence[Any]] = None,
     ) -> Dict[str, Any]:
-        """Validate Pressbrake program DTOs, rebuild E22 blank & 8-phase cycle, and return summary."""
+        """Validate Pressbrake program DTOs, reset plastic memory & E22 blank, and generate cycle."""
         req = (
             program_req
             if isinstance(program_req, PressbrakeProgramRequest)
@@ -496,7 +811,6 @@ class PressbrakeTelemetryDriver:
             drive = req.drive or MachineDriveConfigDto()
             calib = req.calibration or MachineCalibrationLimitsDto()
 
-            # Sync feature-flagged hardware options (LinearScale, AOPD) onto manifest & CollisionEngine
             manifest_data = self.manifest.model_dump()
             manifest_data.setdefault("runtime_options", {})
             manifest_data["runtime_options"]["y_feedback_mode"] = drive.yFeedbackMode
@@ -519,6 +833,15 @@ class PressbrakeTelemetryDriver:
             else:
                 self.pinch_y_mm = self._extract_manifest_pinch_y(self.manifest)
 
+            d_max, unloaded_target, decomp_dist = self._step_params(step0)
+            self.plastic_memory.reset(
+                bend_index=step0.bendIndex,
+                d_max_mm=d_max,
+                target_unloaded_angle_deg=unloaded_target,
+            )
+            self.plastic_memory.active.decomp_dist_mm = decomp_dist
+            self._last_peak_bend_angle_deg = 180.0
+
             self.plugin.initialize_workpiece(
                 {
                     "thickness_mm": float(req.part.thicknessMm),
@@ -528,16 +851,30 @@ class PressbrakeTelemetryDriver:
                     "v_opening_mm": float(req.die.vOpeningMm),
                 }
             )
-            self._last_peak_bend_angle_deg = 180.0
-
-            self.cycle_frames = generate_8phase_cycle(
-                part=req.part,
-                punch=req.punch,
-                die=req.die,
-                drive=drive,
-                calibration=calib,
-                pinch_y_mm=self.pinch_y_mm,
+            home_state = self.solver.solve(enforce_limits=False)
+            self.hooker.reset_to_die_shoulder(
+                home_state.mount_poses.get("workpiece", np.eye(4, dtype=np.float64))
             )
+
+            if use_10phase or step_recipes:
+                self.cycle_frames = generate_10phase_multistep_cycle(
+                    part=req.part if not step_recipes else None,
+                    punch=req.punch,
+                    die=req.die,
+                    drive=drive,
+                    calibration=calib,
+                    step_recipes=step_recipes,
+                    pinch_y_mm=self.pinch_y_mm,
+                )
+            else:
+                self.cycle_frames = generate_8phase_cycle(
+                    part=req.part,
+                    punch=req.punch,
+                    die=req.die,
+                    drive=drive,
+                    calibration=calib,
+                    pinch_y_mm=self.pinch_y_mm,
+                )
 
             phases_ordered: List[str] = []
             for cf in self.cycle_frames:
@@ -561,7 +898,7 @@ class PressbrakeTelemetryDriver:
         self,
         frame_index: int,
     ) -> Tuple[Dict[str, Any], bool]:
-        """Evaluate a discrete frame from the active 8-phase cycle; returns `(SimStateFrame, mesh_modified)`."""
+        """Evaluate a discrete frame from the active cycle; returns `(SimStateFrame, mesh_modified)`."""
         with self._lock:
             if not self.cycle_frames:
                 raise IndexError("No pressbrake cycle frames generated")
@@ -574,6 +911,18 @@ class PressbrakeTelemetryDriver:
                 punch_tip_y_mm=cf.punch_tip_y_mm,
             )
             kin_state = self.solver.solve(cf.axes, enforce_limits=False)
+            t_die = kin_state.mount_poses.get("workpiece", np.eye(4, dtype=np.float64))
+            t_sheet = self.hooker.sync_for_sub_phase(
+                sub_phase=cf.sub_phase,
+                kin_link_poses=kin_state.link_poses,
+                t_world_die_mount=t_die,
+                sf_enabled=("SF1" in cf.axes or "SF2" in cf.axes),
+            )
+            sf_map = (
+                {"SF1": cf.sf1_angle_deg, "SF2": cf.sf2_angle_deg}
+                if ("SF1" in cf.axes or "SF2" in cf.axes)
+                else None
+            )
             calib = self.program.calibration or MachineCalibrationLimitsDto()
             report = evaluate_pressbrake_safety(
                 manifest=self.manifest,
@@ -581,15 +930,18 @@ class PressbrakeTelemetryDriver:
                 kin_state=kin_state,
                 plugin=self.plugin,
                 cycle_phase=cf.cycle_phase,
+                sub_phase=cf.sub_phase if cf.sub_phase != "None" else None,
                 punch=self.program.punch,
                 die=self.program.die,
                 calibration=calib,
+                t_work_override=t_sheet if self.hooker.mode != "DIE_SHOULDER" else None,
+                sf_angles_deg=sf_map,
             )
 
             skew_val = (
                 float(kin_state.y1_y2_skew_mm)
                 if kin_state.y1_y2_skew_mm is not None
-                else float(cf.axes["Y2"] - cf.axes["Y1"])
+                else float(cf.axes.get("Y2", cf.axes["Y1"]) - cf.axes["Y1"])
             )
             frame = build_pressbrake_sim_state_frame(
                 manifest=self.manifest,
@@ -607,6 +959,7 @@ class PressbrakeTelemetryDriver:
                 active_fault_codes=list(cf.active_fault_codes),
                 workpiece_deform=self.plugin.workpiece_deform,
                 mesh_version=self.plugin.mesh_version,
+                sheet_world_pose=t_sheet,
                 extra_pressbrake_fields={
                     "controller_y1_mm": round(cf.controller_y1_mm, 4),
                     "controller_y2_mm": round(cf.controller_y2_mm, 4),
@@ -614,6 +967,15 @@ class PressbrakeTelemetryDriver:
                     "force_ton": round(cf.force_ton, 3),
                     "i2t_load_pct": round(cf.i2t_load_pct, 2),
                     "compliance_comp_mm": round(cf.compliance_comp_mm, 4),
+                    "sub_phase": cf.sub_phase,
+                    "trigger_mode": cf.trigger_mode,
+                    "automation_handshake": cf.automation_handshake,
+                    "sf1_angle_deg": round(cf.sf1_angle_deg, 3),
+                    "sf2_angle_deg": round(cf.sf2_angle_deg, 3),
+                    "active_bend_index": int(cf.bend_index),
+                    "committed_bends": [cb.to_dict() for cb in self.plastic_memory.committed_bends],
+                    "hooker_mode": self.hooker.mode,
+                    "motion_source_mode": self.motion_source_mode,
                 },
             )
             return frame, modified
@@ -624,8 +986,9 @@ class PressbrakeTelemetryDriver:
         *,
         aopd_obstructed: bool = False,
         extra_obstructions: Optional[Mapping[str, Tuple[LinkSolid, np.ndarray]]] = None,
+        motion_source_mode: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], Optional[bytes]]:
-        """Ingest a live `.NET Pressbrake.Core` `TelemetryFrame` (25-60 Hz) and return `(SimStateFrame, bin_mesh)`."""
+        """Ingest a v1.2/v1.3 `TelemetryFrame` (camelCase or PascalCase) and return `(SimStateFrame, bin_mesh)`."""
         tf = (
             frame_input
             if isinstance(frame_input, TelemetryFrame)
@@ -634,48 +997,59 @@ class PressbrakeTelemetryDriver:
         with self._lock:
             self.last_sequence = tf.sequence
             self.telemetry_frame_count += 1
+            if motion_source_mode is not None:
+                self.motion_source_mode = str(motion_source_mode)
 
             drive = self.program.drive or MachineDriveConfigDto()
             calib = self.program.calibration or MachineCalibrationLimitsDto()
-            step0 = self.program.part.bends[0]
+            step0 = self._current_step()
             thickness = float(self.program.part.thicknessMm)
             v_opening = float(self.program.die.vOpeningMm)
-            d_max = (
-                float(step0.calculation.penetrationDepthMm)
-                if (step0.calculation and step0.calculation.penetrationDepthMm)
-                else 5.42
+            d_max, unloaded_target, decomp_dist = self._step_params(step0)
+            self.plastic_memory.configure_step(
+                bend_index=step0.bendIndex,
+                d_max_mm=d_max,
+                target_unloaded_angle_deg=unloaded_target,
+                springback_deg=DEFAULT_SPRINGBACK_DEG,
+                decomp_dist_mm=decomp_dist,
+                preserve_peak=True,
             )
-            unloaded_target = (
-                float(step0.calculation.unloadedAngleDeg)
-                if (step0.calculation and step0.calculation.unloadedAngleDeg)
-                else float(step0.targetAngleDeg)
-            )
-            loaded_target = max(15.0, unloaded_target - DEFAULT_SPRINGBACK_DEG)
 
-            axis_by_id: Dict[str, float] = {
-                sample.axisId: float(sample.encoderMm) for sample in tf.axes
-            }
-            y1_enc = axis_by_id.get("Y1", self.pinch_y_mm + float(step0.openingMm))
-            y2_enc = axis_by_id.get("Y2", y1_enc)
-            x_enc = axis_by_id.get("X", float(step0.backgaugeXMm))
-            r_enc = axis_by_id.get("R", float(step0.backgaugeRMm))
-            z1_enc = axis_by_id.get("Z1", float(step0.fingerZ1Mm))
-            z2_enc = axis_by_id.get("Z2", float(step0.fingerZ2Mm))
-            crown_enc = axis_by_id.get(
+            # Skip UNMAPPED / FAULT / STALE / NOT_INSTALLED or None/non-finite axis coordinates!
+            valid_axes: Dict[str, float] = {}
+            explicitly_invalid: set[str] = set()
+            for sample in tf.axes:
+                q_upper = sample.quality.strip().upper()
+                if (
+                    sample.encoderMm is None
+                    or q_upper in NULLABLE_AXIS_QUALITIES
+                    or not math.isfinite(float(sample.encoderMm))
+                ):
+                    explicitly_invalid.add(sample.axisId)
+                    continue
+                valid_axes[sample.axisId] = float(sample.encoderMm)
+
+            y1_enc = valid_axes.get("Y1", self.pinch_y_mm + float(step0.openingMm))
+            y2_enc = valid_axes.get("Y2", y1_enc)
+            x_enc = valid_axes.get("X", float(step0.backgaugeXMm))
+            r_enc = valid_axes.get("R", float(step0.backgaugeRMm))
+            z1_enc = valid_axes.get("Z1", float(step0.fingerZ1Mm))
+            z2_enc = valid_axes.get("Z2", float(step0.fingerZ2Mm))
+            crown_enc = valid_axes.get(
                 "CROWN",
                 float(step0.calculation.crowningMm)
                 if (step0.calculation and step0.calculation.crowningMm is not None)
                 else 0.0,
             )
 
-            # Determine signed skew (Y2 - Y1)
+            tf_skew = float(tf.y1Y2SkewMm) if tf.y1Y2SkewMm is not None else 0.0
             skew_signed = y2_enc - y1_enc
-            if abs(skew_signed) < 1e-9 and abs(tf.y1Y2SkewMm) > 1e-9:
-                skew_signed = float(tf.y1Y2SkewMm)
+            if abs(skew_signed) < 1e-9 and abs(tf_skew) > 1e-9:
+                skew_signed = tf_skew
 
             y_enc_center = 0.5 * (y1_enc + y2_enc)
 
-            # Convert controller datum -> penetration depth d & bend angle alpha(t)
+            # Controller datum -> effective penetration d_eff -> Peak Penetration Memory!
             raw_d = max(0.0, self.pinch_y_mm - y_enc_center)
             compliance_mm = 0.0
             if raw_d > 0.0 and drive.yFeedbackMode == "WithoutLinearScaleServoOaOb":
@@ -694,25 +1068,9 @@ class PressbrakeTelemetryDriver:
                 )
             d_eff = max(0.0, raw_d - compliance_mm)
 
-            if tf.cyclePhase in ("Idle", "Preparing", "Positioning", "Homing"):
-                self._last_peak_bend_angle_deg = 180.0
-                alpha_curr = 180.0
-                d_sheet = 0.0
-            elif d_eff > 0.0:
-                alpha_curr = compute_bend_angle_from_penetration(d_eff, d_max, loaded_target)
-                self._last_peak_bend_angle_deg = min(self._last_peak_bend_angle_deg, alpha_curr)
-                d_sheet = d_eff
-            elif tf.cyclePhase in ("Decompression", "Returning", "Completed"):
-                # Sheet retains permanent unloaded bend angle after punch lifts
-                alpha_curr = (
-                    unloaded_target
-                    if self._last_peak_bend_angle_deg < 179.5
-                    else 180.0
-                )
-                d_sheet = 0.0
-            else:
-                alpha_curr = 180.0
-                d_sheet = 0.0
+            # Plastic Memory Invariant: NEVER auto-reset on Idle/Positioning/Completed!
+            alpha_curr, d_sheet = self.plastic_memory.update(d_eff)
+            self._last_peak_bend_angle_deg = self.plastic_memory.active.alpha_loaded_min_deg
 
             if d_eff > 0.0:
                 y_tip_world = compute_punch_tip_y_mm(thickness, d_eff, alpha_curr)
@@ -722,15 +1080,27 @@ class PressbrakeTelemetryDriver:
                     thickness, 0.0, 180.0, opening_mm=opening_above_sheet
                 )
 
-            world_axes = {
-                "Y1": float(y_tip_world - 0.5 * skew_signed),
-                "Y2": float(y_tip_world + 0.5 * skew_signed),
-                "X": float(x_enc),
-                "R": float(r_enc),
-                "Z1": float(z1_enc),
-                "Z2": float(z2_enc),
-                "CROWN": float(crown_enc),
-            }
+            manifest_axes = set(self.manifest.axis_mapping.keys())
+            world_axes: Dict[str, float] = {}
+            if "Y1" not in explicitly_invalid:
+                world_axes["Y1"] = float(y_tip_world - 0.5 * skew_signed)
+            if "Y2" in manifest_axes and "Y2" not in explicitly_invalid:
+                world_axes["Y2"] = float(y_tip_world + 0.5 * skew_signed)
+            if "X" in manifest_axes and "X" not in explicitly_invalid:
+                world_axes["X"] = float(x_enc)
+            if "R" in manifest_axes and "R" not in explicitly_invalid:
+                world_axes["R"] = float(r_enc)
+            if "Z1" in manifest_axes and "Z1" not in explicitly_invalid:
+                world_axes["Z1"] = float(z1_enc)
+            if "Z2" in manifest_axes and "Z2" not in explicitly_invalid:
+                world_axes["Z2"] = float(z2_enc)
+            if "CROWN" in manifest_axes and "CROWN" not in explicitly_invalid:
+                world_axes["CROWN"] = float(crown_enc)
+
+            # Extended canonical axes (X2, R2, SF1, SF2, Y3, Y4, AUX1..3) ONLY when valid!
+            for ext_ax in ("X2", "R2", "SF1", "SF2", "Y3", "Y4", "AUX1", "AUX2", "AUX3"):
+                if ext_ax in valid_axes and ext_ax not in explicitly_invalid:
+                    world_axes[ext_ax] = float(valid_axes[ext_ax])
 
             mesh_modified = self.plugin.set_bend_state(
                 penetration_depth_mm=d_sheet,
@@ -738,27 +1108,51 @@ class PressbrakeTelemetryDriver:
                 punch_tip_y_mm=y_tip_world,
             )
             kin_state = self.solver.solve(world_axes, enforce_limits=False)
+
+            t_die = kin_state.mount_poses.get("workpiece", np.eye(4, dtype=np.float64))
+            sf1_val = valid_axes.get("SF1")
+            sf2_val = valid_axes.get("SF2")
+            t_sheet = self.hooker.sync_for_sub_phase(
+                sub_phase=tf.subPhase,
+                kin_link_poses=kin_state.link_poses,
+                t_world_die_mount=t_die,
+                sf_enabled=(sf1_val is not None or sf2_val is not None),
+            )
+
+            sf_angles_arg: Optional[Dict[str, Optional[float]]] = None
+            if sf1_val is not None or sf2_val is not None:
+                sf_angles_arg = {"SF1": sf1_val, "SF2": sf2_val}
+
             report = evaluate_pressbrake_safety(
                 manifest=self.manifest,
                 collision_engine=self.collision,
                 kin_state=kin_state,
                 plugin=self.plugin,
                 cycle_phase=tf.cyclePhase,
+                sub_phase=tf.subPhase,
                 punch=self.program.punch,
                 die=self.program.die,
                 calibration=calib,
                 aopd_obstructed=aopd_obstructed,
                 extra_obstructions=extra_obstructions,
+                t_work_override=t_sheet if self.hooker.mode != "DIE_SHOULDER" else None,
+                sf_angles_deg=sf_angles_arg,
             )
 
-            # Latch STO & fault codes when EmergencyStop pedal is depressed
-            effective_sto = bool(tf.safetyStoLatched or tf.pedal == "EmergencyStop")
-            fault_codes = list(tf.activeFaultCodes)
-            if tf.pedal == "EmergencyStop":
+            effective_pedal = tf.pedal if tf.pedal is not None else "Released"
+            effective_sto = bool(tf.safetyStoLatched or effective_pedal == "EmergencyStop")
+            fault_codes = list(tf.activeFaultCodes or [])
+            if effective_pedal == "EmergencyStop":
                 if "SAFETY_STO_LATCHED" not in fault_codes:
                     fault_codes.append("SAFETY_STO_LATCHED")
                 if "PEDAL_EMERGENCY_STOP" not in fault_codes:
                     fault_codes.append("PEDAL_EMERGENCY_STOP")
+
+            hs_dict = (
+                tf.automationHandshake.model_dump()
+                if tf.automationHandshake is not None
+                else None
+            )
 
             sim_frame = build_pressbrake_sim_state_frame(
                 manifest=self.manifest,
@@ -769,18 +1163,29 @@ class PressbrakeTelemetryDriver:
                 total_frames=len(self.cycle_frames),
                 frame_index=0,
                 cycle_phase=tf.cyclePhase,
-                pedal=tf.pedal,
+                pedal=effective_pedal,
                 safety_sto_latched=effective_sto,
                 y1_y2_skew_mm=skew_signed,
                 crowning_mm=crown_enc,
                 active_fault_codes=fault_codes,
                 workpiece_deform=self.plugin.workpiece_deform,
                 mesh_version=self.plugin.mesh_version,
+                sheet_world_pose=t_sheet,
                 extra_pressbrake_fields={
                     "sequence": int(tf.sequence),
                     "source_mono_ms": int(tf.sourceMonoMs),
+                    "receive_mono_ms": int(tf.receiveMonoMs) if tf.receiveMonoMs is not None else None,
                     "stopped_evidence": bool(tf.stoppedEvidence),
                     "compliance_comp_mm": round(compliance_mm, 4),
+                    "sub_phase": tf.subPhase or "None",
+                    "trigger_mode": tf.triggerMode or "OperatorPedal",
+                    "automation_handshake": hs_dict,
+                    "sf1_angle_deg": round(float(sf1_val), 3) if sf1_val is not None else 0.0,
+                    "sf2_angle_deg": round(float(sf2_val), 3) if sf2_val is not None else 0.0,
+                    "active_bend_index": int(self.plastic_memory.active.bend_index),
+                    "committed_bends": [cb.to_dict() for cb in self.plastic_memory.committed_bends],
+                    "hooker_mode": self.hooker.mode,
+                    "motion_source_mode": self.motion_source_mode,
                 },
             )
             mesh_bytes = self.plugin.get_mesh_binary() if mesh_modified else None

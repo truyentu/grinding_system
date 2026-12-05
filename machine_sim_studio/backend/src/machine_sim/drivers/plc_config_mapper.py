@@ -32,6 +32,8 @@ PlcDataType = Literal[
     "HOLDING_INT16",
     "HOLDING_UINT16",
     "HOLDING_INT32_BE",
+    "HOLDING_INT32_CDAB",
+    "HOLDING_UINT32_CDAB",
     "HOLDING_FLOAT32_BE",
     "HOLDING_FLOAT32_CDAB",
     "HOLDING_BITMASK",
@@ -44,7 +46,15 @@ PlcBindingKind = Literal[
     "sim_feedback",
 ]
 
-_TWO_REG_TYPES = frozenset({"HOLDING_INT32_BE", "HOLDING_FLOAT32_BE", "HOLDING_FLOAT32_CDAB"})
+_TWO_REG_TYPES = frozenset(
+    {
+        "HOLDING_INT32_BE",
+        "HOLDING_INT32_CDAB",
+        "HOLDING_UINT32_CDAB",
+        "HOLDING_FLOAT32_BE",
+        "HOLDING_FLOAT32_CDAB",
+    }
+)
 _BOOL_TYPES = frozenset({"COIL", "HOLDING_BITMASK"})
 _MAX_MODBUS_READ_REGS = 120
 _MAX_MODBUS_READ_COILS = 1000
@@ -310,6 +320,17 @@ def encode_holding_registers(
         hi, lo = struct.unpack(">HH", struct.pack(">i", i32))
         return [int(hi), int(lo)]
 
+    if data_type == "HOLDING_INT32_CDAB":
+        raw_int = int(value) if (isinstance(value, int) and not isinstance(value, bool)) else int(round(num))
+        i32 = max(-2147483648, min(2147483647, raw_int))
+        u32 = i32 & 0xFFFFFFFF
+        return [int(u32 & 0xFFFF), int((u32 >> 16) & 0xFFFF)]
+
+    if data_type == "HOLDING_UINT32_CDAB":
+        raw_int = int(value) if (isinstance(value, int) and not isinstance(value, bool)) else int(round(num))
+        u32 = max(0, min(0xFFFFFFFF, raw_int))
+        return [int(u32 & 0xFFFF), int((u32 >> 16) & 0xFFFF)]
+
     if data_type == "HOLDING_FLOAT32_BE":
         hi, lo = struct.unpack(">HH", struct.pack(">f", num))
         return [int(hi), int(lo)]
@@ -348,6 +369,11 @@ def decode_holding_registers(
     r1 = int(registers[1]) & 0xFFFF
     if data_type == "HOLDING_INT32_BE":
         return int(struct.unpack(">i", struct.pack(">HH", r0, r1))[0])
+    if data_type == "HOLDING_INT32_CDAB":
+        u32 = ((r1 & 0xFFFF) << 16) | (r0 & 0xFFFF)
+        return int(u32 - 0x100000000) if (u32 & 0x80000000) else int(u32)
+    if data_type == "HOLDING_UINT32_CDAB":
+        return int(((r1 & 0xFFFF) << 16) | (r0 & 0xFFFF))
     if data_type == "HOLDING_FLOAT32_BE":
         val = float(struct.unpack(">f", struct.pack(">HH", r0, r1))[0])
         return val if math.isfinite(val) else 0.0
@@ -381,7 +407,13 @@ def apply_rule_scaling(
     # sim_feedback
     if rule.data_type in _BOOL_TYPES:
         return _to_bool(raw_value)
-    if rule.data_type in ("HOLDING_INT16", "HOLDING_UINT16", "HOLDING_INT32_BE"):
+    if rule.data_type in (
+        "HOLDING_INT16",
+        "HOLDING_UINT16",
+        "HOLDING_INT32_BE",
+        "HOLDING_INT32_CDAB",
+        "HOLDING_UINT32_CDAB",
+    ):
         return int(raw_value)
     return float(raw_value)
 

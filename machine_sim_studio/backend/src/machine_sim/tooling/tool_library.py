@@ -314,10 +314,14 @@ def tool_to_geometry_spec(tool: ToolDefinition) -> RevolvedProfileGeometrySpec:
     )
 
 
-def build_tool_link_solid(tool: ToolDefinition) -> LinkSolid:
+def build_tool_link_solid(
+    tool: ToolDefinition,
+    *,
+    base_dir: Optional[Path] = None,
+) -> LinkSolid:
     """Construct a watertight `LinkSolid` (`manifold3d` + `trimesh`) from `ToolDefinition`."""
     spec = tool_to_geometry_spec(tool)
-    return build_link_solid(spec)
+    return build_link_solid(spec, base_dir=base_dir)
 
 
 class ToolLibraryStore:

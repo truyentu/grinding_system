@@ -565,9 +565,15 @@ export const App: React.FC = () => {
       let matchedAnyAxis = false;
 
       for (const sample of telemetry.axes) {
-        const val = Number.isFinite(sample.encoderMm)
-          ? sample.encoderMm
-          : sample.commandMm;
+        const val =
+          typeof sample.encoderMm === "number" && Number.isFinite(sample.encoderMm)
+            ? sample.encoderMm
+            : typeof sample.commandMm === "number" && Number.isFinite(sample.commandMm)
+              ? sample.commandMm
+              : null;
+        if (val === null) {
+          continue;
+        }
         if (!allowedAxes || allowedAxes.has(sample.axisId)) {
           mergedAxes[sample.axisId] = val;
           matchedAnyAxis = true;
@@ -583,10 +589,19 @@ export const App: React.FC = () => {
           cycle_phase: telemetry.cyclePhase,
           pressbrake_state: {
             ...(prev.pressbrake_state ?? {}),
-            pedal: telemetry.pedal,
+            pedal: telemetry.pedal ?? "Released",
             safety_sto_latched: telemetry.safetyStoLatched,
-            y1_y2_skew_mm: telemetry.y1Y2SkewMm,
-            active_fault_codes: telemetry.activeFaultCodes,
+            y1_y2_skew_mm:
+              typeof telemetry.y1Y2SkewMm === "number" &&
+              Number.isFinite(telemetry.y1Y2SkewMm)
+                ? telemetry.y1Y2SkewMm
+                : 0,
+            active_fault_codes: Array.isArray(telemetry.activeFaultCodes)
+              ? telemetry.activeFaultCodes
+              : [],
+            sub_phase: telemetry.subPhase ?? null,
+            trigger_mode: telemetry.triggerMode ?? "OperatorPedal",
+            automation_handshake: telemetry.automationHandshake ?? null,
           },
         };
       });

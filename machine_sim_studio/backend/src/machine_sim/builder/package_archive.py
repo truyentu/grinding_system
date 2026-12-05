@@ -37,6 +37,13 @@ from machine_sim.tooling.tool_library import (
 MAX_ARCHIVE_UNCOMPRESSED_BYTES = 200 * 1024 * 1024  # 200 MB zip-bomb cap
 _READ_CHUNK_BYTES = 256 * 1024
 _S_IFLNK = 0o120000
+_OPTIONAL_PRESSBRAKE_FILES: Tuple[str, ...] = (
+    "pressbrake_tools.json",
+    "pressbrake_tooling.json",
+    "pressbrake_program.json",
+    "machine_drive_config.json",
+    "machine_calibration_limits.json",
+)
 
 
 def _validate_zip_entry_path(raw_name: str, *, allow_dir: bool = False) -> Optional[str]:
@@ -126,10 +133,19 @@ def export_msim_archive(
         json.dumps(data, indent=2, ensure_ascii=False) + "\n"
     ).encode("utf-8")
 
-    for aux_name in ("sample_cycle.json", "sample_program.json"):
+    for aux_name in ("sample_cycle.json", "sample_program.json", *_OPTIONAL_PRESSBRAKE_FILES):
         aux_path = m_dir / aux_name
         if aux_path.is_file():
             entries[aux_name] = aux_path.read_bytes()
+
+    tools_meshes_dir = m_dir / "tools_meshes"
+    if tools_meshes_dir.is_dir():
+        for tm_file in sorted(tools_meshes_dir.rglob("*")):
+            if tm_file.is_symlink() or not tm_file.is_file():
+                continue
+            rel_posix = tm_file.relative_to(m_dir).as_posix()
+            _validate_zip_entry_path(rel_posix, allow_dir=False)
+            entries[rel_posix] = tm_file.read_bytes()
 
     if plc_mapping is not None:
         normalized_plc = plc_mapping.model_copy(update={"machine_id": manifest.machine_id})
@@ -330,8 +346,6 @@ def import_msim_archive(
             if not isinstance(tools_raw, list):
                 raise ValueError("tools.json must be a JSON array of ToolDefinition objects")
             imported_tools = [ToolDefinition.model_validate(item) for item in tools_raw]
-            for t_def in imported_tools:
-                build_tool_link_solid(t_def)
         except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, ValueError) as exc:
             raise ValueError(f"Invalid tools.json in .msim archive: {exc}") from exc
 
@@ -401,6 +415,10 @@ def import_msim_archive(
 
         for link in manifest.links:
             build_link_solid(link, base_dir=staging_dir)
+
+        if imported_tools is not None:
+            for t_def in imported_tools:
+                build_tool_link_solid(t_def, base_dir=staging_dir)
 
         if not persist:
             committed_ephemeral = True
