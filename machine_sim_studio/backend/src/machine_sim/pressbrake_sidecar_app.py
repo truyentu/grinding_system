@@ -905,9 +905,17 @@ class PressbrakeSimSession:
                 "sf1_angle_deg": float(self.axes.get("SF1", 0.0)),
                 "sf2_angle_deg": float(self.axes.get("SF2", 0.0)),
                 "active_bend_index": int(drv.plastic_memory.active.bend_index),
-                "committed_bends": [cb.to_dict() for cb in drv.plastic_memory.committed_bends],
+                "committed_bends": (
+                    list(drv._cycle_committed_override)
+                    if drv._cycle_committed_override is not None
+                    else [cb.to_dict() for cb in drv.plastic_memory.committed_bends]
+                ),
                 "hooker_mode": drv.hooker.mode,
                 "motion_source_mode": drv.motion_source_mode,
+                "ghost_upper_tool": bool(drv.ghost_upper_tool),
+                "crease_highlight": bool(drv.crease_highlight),
+                "active_crease_hex": "#FF6D00",
+                "completed_crease_hex": "#00BFA5",
             },
         )
 

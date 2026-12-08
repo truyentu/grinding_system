@@ -59,6 +59,7 @@ from machine_sim.plugins.base_plugin import (
     manifold_to_mesh_data,
 )
 from machine_sim.plugins.pressbrake_bending import SHEET_BODY_ID, SHEET_COLOR_HEX
+from machine_sim.routers.pressbrake_v2 import register_pressbrake_v2_routes
 from machine_sim.tooling.pressbrake_tooling import (
     DieToolDef,
     PressbrakeToolCatalog,
@@ -932,3 +933,9 @@ def register_pressbrake_routes(
             worker.start()
 
         return res
+
+    register_pressbrake_v2_routes(
+        app,
+        pb_manager=pb_manager,
+        sim_subscribers=sim_subscribers,
+    )

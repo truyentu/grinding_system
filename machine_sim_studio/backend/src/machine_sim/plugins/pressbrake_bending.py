@@ -288,6 +288,18 @@ def generate_8phase_cycle(
     curr_z2 = float(_attr_or_key(first_step, "fingerZ2Mm", 1950.0))
     curr_crown = 0.0
 
+    phase_to_sub_phase = {
+        "Preparing": "WaitLoadAndTrigger",
+        "Positioning": "WaitLoadAndTrigger",
+        "FastApproach": "FastApproach",
+        "MuteTransition": "MuteTransition",
+        "Bending": "BendingPress",
+        "Dwell": "Dwell",
+        "Decompression": "Decompression",
+        "Returning": "FastReturn",
+        "Completed": "WaitUnloadHold",
+    }
+
     def _append_frame(
         *,
         bend_idx: int,
@@ -315,6 +327,8 @@ def generate_8phase_cycle(
         force_ton: float,
         i2t_pct: float,
         faults: Optional[List[str]] = None,
+        commit_after: bool = False,
+        flip_after: bool = False,
     ) -> None:
         frames.append(
             PressbrakeCycleFrame(
@@ -348,6 +362,9 @@ def generate_8phase_cycle(
                 force_ton=float(force_ton),
                 i2t_load_pct=float(i2t_pct),
                 active_fault_codes=list(faults) if faults else [],
+                sub_phase=phase_to_sub_phase.get(phase, "None"),
+                commit_bend_after_frame=commit_after,
+                flip_part_after_commit=flip_after,
             )
         )
 
@@ -923,6 +940,8 @@ def generate_8phase_cycle(
             comp_mm=0.0,
             force_ton=0.0,
             i2t_pct=0.0,
+            commit_after=True,
+            flip_after=bool(_attr_or_key(step, "flipPart", False)),
         )
 
     return frames
@@ -1526,7 +1545,7 @@ def generate_10phase_multistep_cycle(
         # 10. Completed + Multi-Step Commit marker
         time_s += 0.02
         _emit(
-            bend_idx=bend_idx, phase="Completed", sub_phase="None",
+            bend_idx=bend_idx, phase="Completed", sub_phase="WaitUnloadHold",
             trigger_mode=trigger_mode,
             label=f"Bend {bend_idx}: Completed ({unloaded_angle:.1f} deg)",
             y_tip=y_open, y1_corr=0.0, y2_corr=0.0,

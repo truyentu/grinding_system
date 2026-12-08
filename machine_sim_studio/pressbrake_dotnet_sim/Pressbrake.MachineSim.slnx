@@ -1,0 +1,13 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Pressbrake.Contracts/Pressbrake.Contracts.csproj" />
+    <Project Path="src/Pressbrake.Domain/Pressbrake.Domain.csproj" />
+    <Project Path="src/Pressbrake.Calculation/Pressbrake.Calculation.csproj" />
+    <Project Path="src/Pressbrake.Simulation.Geometry/Pressbrake.Simulation.Geometry.csproj" />
+    <Project Path="src/Pressbrake.SimViewer.Avalonia/Pressbrake.SimViewer.Avalonia.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Pressbrake.Calculation.Tests/Pressbrake.Calculation.Tests.csproj" />
+    <Project Path="tests/Pressbrake.Simulation.Tests/Pressbrake.Simulation.Tests.csproj" />
+  </Folder>
+</Solution>

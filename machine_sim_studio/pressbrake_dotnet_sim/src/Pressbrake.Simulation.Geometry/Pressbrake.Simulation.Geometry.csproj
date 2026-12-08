@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Pressbrake.Contracts\Pressbrake.Contracts.csproj" />
+    <ProjectReference Include="..\Pressbrake.Domain\Pressbrake.Domain.csproj" />
+    <ProjectReference Include="..\Pressbrake.Calculation\Pressbrake.Calculation.csproj" />
+  </ItemGroup>
+</Project>

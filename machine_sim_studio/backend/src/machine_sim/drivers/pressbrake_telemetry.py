@@ -659,6 +659,9 @@ class PressbrakeTelemetryDriver:
         self.telemetry_frame_count: int = 0
         self.motion_source_mode: str = "SIM_INTERNAL"
         self._last_peak_bend_angle_deg: float = 180.0
+        self._cycle_committed_override: Optional[List[Dict[str, Any]]] = None
+        self.ghost_upper_tool: bool = False
+        self.crease_highlight: bool = False
 
         prog_to_load = initial_program
         if prog_to_load is None and self.base_dir is not None:
@@ -712,6 +715,7 @@ class PressbrakeTelemetryDriver:
             )
             self.plastic_memory.active.decomp_dist_mm = decomp_dist
             self._last_peak_bend_angle_deg = 180.0
+            self._cycle_committed_override = None
             self.plugin.initialize_workpiece(
                 {
                     "thickness_mm": float(self.program.part.thicknessMm),
@@ -842,6 +846,7 @@ class PressbrakeTelemetryDriver:
             )
             self.plastic_memory.active.decomp_dist_mm = decomp_dist
             self._last_peak_bend_angle_deg = 180.0
+            self._cycle_committed_override = None
 
             self.plugin.initialize_workpiece(
                 {
@@ -880,15 +885,11 @@ class PressbrakeTelemetryDriver:
 
             # Precompute per-frame committed flange chains for multi-step playback & timeline scrub
             self._frame_chains = []
+            self._cycle_committed_override = None
             sim_mem = SheetMetalPlasticMemory()
             for cf in self.cycle_frames:
-                self._frame_chains.append(
-                    (
-                        [dict(s) for s in sim_mem.front_chain],
-                        [dict(s) for s in sim_mem.rear_chain],
-                        [cb.to_dict() for cb in sim_mem.committed_bends],
-                    )
-                )
+                pre_front = [dict(s) for s in sim_mem.front_chain]
+                pre_rear = [dict(s) for s in sim_mem.rear_chain]
                 if cf.commit_bend_after_frame:
                     sim_mem.active.bend_index = int(cf.bend_index)
                     sim_mem.active.d_peak_mm = max(1.0, float(cf.penetration_depth_mm))
@@ -901,6 +902,8 @@ class PressbrakeTelemetryDriver:
                         flip_part=bool(cf.flip_part_after_commit),
                         next_bend_index=int(cf.bend_index) + 1,
                     )
+                post_committed = [cb.to_dict() for cb in sim_mem.committed_bends]
+                self._frame_chains.append((pre_front, pre_rear, post_committed))
 
             phases_ordered: List[str] = []
             for cf in self.cycle_frames:
@@ -939,6 +942,8 @@ class PressbrakeTelemetryDriver:
             if idx < len(self._frame_chains):
                 f_chain, r_chain, c_bends = self._frame_chains[idx]
                 committed_bends_at_frame = list(c_bends)
+                self._cycle_committed_override = list(c_bends)
+                self.plastic_memory.active.bend_index = int(cf.bend_index)
                 if f_chain != self.plugin.front_chain or r_chain != self.plugin.rear_chain:
                     self.plugin.apply_committed_chains(
                         front_chain=f_chain,
@@ -1024,6 +1029,10 @@ class PressbrakeTelemetryDriver:
                     "committed_bends": committed_bends_at_frame,
                     "hooker_mode": self.hooker.mode,
                     "motion_source_mode": self.motion_source_mode,
+                    "ghost_upper_tool": bool(self.ghost_upper_tool),
+                    "crease_highlight": bool(self.crease_highlight),
+                    "active_crease_hex": "#FF6D00",
+                    "completed_crease_hex": "#00BFA5",
                 },
             )
             return frame, modified
@@ -1237,6 +1246,10 @@ class PressbrakeTelemetryDriver:
                     "committed_bends": [cb.to_dict() for cb in self.plastic_memory.committed_bends],
                     "hooker_mode": self.hooker.mode,
                     "motion_source_mode": self.motion_source_mode,
+                    "ghost_upper_tool": bool(self.ghost_upper_tool),
+                    "crease_highlight": bool(self.crease_highlight),
+                    "active_crease_hex": "#FF6D00",
+                    "completed_crease_hex": "#00BFA5",
                 },
             )
             mesh_bytes = self.plugin.get_mesh_binary() if mesh_modified else None

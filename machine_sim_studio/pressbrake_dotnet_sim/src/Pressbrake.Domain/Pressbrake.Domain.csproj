@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Pressbrake.Contracts\Pressbrake.Contracts.csproj" />
+    <EmbeddedResource Include="Tooling\amada_euro_catalog_seed.json" LogicalName="Pressbrake.Tooling.amada_euro_catalog_seed.json" />
+  </ItemGroup>
+</Project>

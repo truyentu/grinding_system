@@ -1,0 +1,71 @@
+{
+  "status": "DRAFT_PLAN_NOT_PHYSICAL_VALIDATION",
+  "cases": [
+    {
+      "id": "M01",
+      "kind": "linear_inverse",
+      "inputs": {
+        "angle": 100
+      },
+      "expected_depth": "16/3",
+      "source": "Exact rational construction:knots(4,120),(6,90),(8,60)",
+      "status": "EXPECTED_ONLY"
+    },
+    {
+      "id": "M02",
+      "kind": "linear_inverse",
+      "inputs": {
+        "angle": 90
+      },
+      "expected_depth": 6,
+      "source": "Exact knot",
+      "status": "EXPECTED_ONLY"
+    },
+    {
+      "id": "M03",
+      "kind": "ideal_zero_thickness_geometry",
+      "inputs": {
+        "V": 24,
+        "alpha": 90,
+        "t": 0,
+        "radii": 0
+      },
+      "expected_depth": 12,
+      "source": "Right triangle,point supports;not3mm bending",
+      "status": "EXPECTED_ONLY"
+    },
+    {
+      "id": "M04",
+      "kind": "correction",
+      "inputs": {
+        "target": 90,
+        "measured": 100,
+        "applied": 6,
+        "nominal": 6
+      },
+      "expected_total": "2/3",
+      "source": "Difference of exact inverse depths;DEMO",
+      "status": "EXPECTED_ONLY"
+    },
+    {
+      "id": "M05",
+      "kind": "step_chord",
+      "inputs": {
+        "radius": 100,
+        "turn": 60,
+        "count": 1
+      },
+      "expected_pitch": 100,
+      "source": "Chord of60degree circle",
+      "status": "EXPECTED_ONLY"
+    }
+  ],
+  "physical_calibration": [],
+  "physical_holdout": [],
+  "machine_tolerance": {
+    "angle_deg": null,
+    "depth_mm": null,
+    "source": "NOT_AGREED"
+  },
+  "numerical_demo_tolerance": 1e-09
+}
